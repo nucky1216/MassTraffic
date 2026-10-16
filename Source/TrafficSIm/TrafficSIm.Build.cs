@@ -50,8 +50,9 @@ public class TrafficSIm : ModuleRules
                 "CesiumRuntime",
 				"MassLOD",
                 "HTTP",
-				"JsonLibrary"
-				// ... add private dependencies that you statically link with here ...	
+				"JsonLibrary",
+				"UMG"
+				// ... add private dependencies that you statically link with here ...
 			}
 			);
 		

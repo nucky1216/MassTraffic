@@ -1,0 +1,190 @@
+#include "ZGVisualize/ZGVizEdgeListWidget.h"
+#include "Blueprint/WidgetTree.h"
+#include "Components/Border.h"
+#include "Components/BorderSlot.h"
+#include "Components/Button.h"
+#include "Components/CanvasPanel.h"
+#include "Components/CanvasPanelSlot.h"
+#include "Components/HorizontalBox.h"
+#include "Components/HorizontalBoxSlot.h"
+#include "Components/SizeBox.h"
+#include "Components/TextBlock.h"
+#include "Components/VerticalBox.h"
+#include "Components/VerticalBoxSlot.h"
+#include "ZGVisualize/ZGVizLaneRowWidget.h"
+
+void UZGVizEdgeListWidget::SetEdge(const int32 InZoneIndex, const FZGVisualizeEdgeEntry& InEdge)
+{
+	// 先把旧行撤掉。面板内容是按边整块换的，一条边也就几条车道，
+	// 池化省不下什么，反倒要维护一堆 Collapsed 的隐藏行。
+	for (UZGVizLaneRowWidget* LaneRow : LaneRows)
+	{
+		if (LaneRow != nullptr)
+		{
+			LaneRow->RemoveFromParent();
+		}
+	}
+	LaneRows.Reset();
+
+	if (ContentBox == nullptr)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("UZGVizEdgeListWidget: no ContentBox bound, cannot list the lanes."));
+		return;
+	}
+
+	if (TitleText != nullptr)
+	{
+		TitleText->SetText(FText::FromString(FString::Printf(
+			TEXT("Zone %d - Edge %d - %d lane(s)"), InZoneIndex, InEdge.EdgeIndex, InEdge.Lanes.Num())));
+	}
+
+	// 没指定行控件类时退回 C++ 基类。分两步写是因为 TSubclassOf 与 UClass* 在条件表达式里类型有歧义。
+	UClass* WidgetClass = LaneRowWidgetClass.Get();
+	if (WidgetClass == nullptr)
+	{
+		WidgetClass = UZGVizLaneRowWidget::StaticClass();
+	}
+
+	// Lanes 与 LaneTurnTypes 是平行数组，正常等长（GetZoneEdges() 保证）；
+	// 这里取短的，只是为了万一不等长时不要越界。
+	const int32 LaneCount = FMath::Min(InEdge.Lanes.Num(), InEdge.LaneTurnTypes.Num());
+	LaneRows.Reserve(LaneCount);
+
+	for (int32 Index = 0; Index < LaneCount; ++Index)
+	{
+		UZGVizLaneRowWidget* LaneRow = CreateWidget<UZGVizLaneRowWidget>(GetOwningPlayer(), WidgetClass);
+		if (LaneRow == nullptr)
+		{
+			continue;
+		}
+
+		LaneRow->OnTurnTypeChanged.AddUObject(this, &UZGVizEdgeListWidget::HandleLaneTurnTypeChanged);
+
+		if (UVerticalBoxSlot* LaneSlot = ContentBox->AddChildToVerticalBox(LaneRow))
+		{
+			LaneSlot->SetPadding(FMargin(0.0f, 0.0f, 0.0f, 2.0f));
+			LaneSlot->SetHorizontalAlignment(HAlign_Fill);
+		}
+
+		// 兜底的下拉框是加进树时才建出来的，选项要等到这之后才填得上。
+		LaneRow->Configure(InEdge.Lanes[Index], InEdge.LaneTurnTypes[Index]);
+
+		LaneRows.Add(LaneRow);
+	}
+}
+
+void UZGVizEdgeListWidget::HandleLaneTurnTypeChanged(const int32 LaneIndex, const FZoneLaneSlotType NewType)
+{
+	OnLaneTurnTypeChanged.Broadcast(LaneIndex, NewType);
+}
+
+TSharedRef<SWidget> UZGVizEdgeListWidget::RebuildWidget()
+{
+	// 有 WBP 子类时 RootWidget 已经存在，这里跳过，改用 WBP 里那套
+	// （名字对上的 ContentBox / TitleText / CloseButton）。
+	if (WidgetTree != nullptr && WidgetTree->RootWidget == nullptr)
+	{
+		BuildFallbackTree();
+	}
+
+	return Super::RebuildWidget();
+}
+
+void UZGVizEdgeListWidget::NativeConstruct()
+{
+	Super::NativeConstruct();
+
+	// 按钮可能来自 WBP，也可能是兜底树里建的，统一在这里接上点击。
+	if (CloseButton != nullptr)
+	{
+		CloseButton->OnClicked.AddUniqueDynamic(this, &UZGVizEdgeListWidget::HandleCloseClicked);
+	}
+	else
+	{
+		UE_LOG(LogTemp, Warning, TEXT("UZGVizEdgeListWidget: no close button bound. Name the button exactly 'CloseButton' in the widget blueprint, otherwise the panel cannot be closed from the UI."));
+	}
+}
+
+void UZGVizEdgeListWidget::HandleCloseClicked()
+{
+	OnCloseRequested.Broadcast();
+}
+
+void UZGVizEdgeListWidget::BuildFallbackTree()
+{
+	UCanvasPanel* RootCanvas = WidgetTree->ConstructWidget<UCanvasPanel>(UCanvasPanel::StaticClass(), TEXT("RootCanvas"));
+	USizeBox* PanelSize = WidgetTree->ConstructWidget<USizeBox>(USizeBox::StaticClass(), TEXT("PanelSize"));
+	UBorder* Backdrop = WidgetTree->ConstructWidget<UBorder>(UBorder::StaticClass(), TEXT("Backdrop"));
+	UVerticalBox* PanelColumn = WidgetTree->ConstructWidget<UVerticalBox>(UVerticalBox::StaticClass(), TEXT("PanelColumn"));
+	UHorizontalBox* HeaderRow = WidgetTree->ConstructWidget<UHorizontalBox>(UHorizontalBox::StaticClass(), TEXT("HeaderRow"));
+	TitleText = WidgetTree->ConstructWidget<UTextBlock>(UTextBlock::StaticClass(), TEXT("TitleText"));
+	CloseButton = WidgetTree->ConstructWidget<UButton>(UButton::StaticClass(), TEXT("CloseButton"));
+	UTextBlock* CloseLabel = WidgetTree->ConstructWidget<UTextBlock>(UTextBlock::StaticClass(), TEXT("CloseLabel"));
+	ContentBox = WidgetTree->ConstructWidget<UVerticalBox>(UVerticalBox::StaticClass(), TEXT("ContentBox"));
+
+	if (RootCanvas == nullptr || PanelSize == nullptr || Backdrop == nullptr
+		|| PanelColumn == nullptr || HeaderRow == nullptr || ContentBox == nullptr)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("UZGVizEdgeListWidget: failed to build the fallback widget tree."));
+		return;
+	}
+
+	// 根画布铺满屏幕，但自身不吃点击：面板以外的空白处要让给游戏。
+	// 面板本体仍然正常接受点击（SelfHitTestInvisible 只影响控件自身，不影响子控件）。
+	RootCanvas->SetVisibility(ESlateVisibility::SelfHitTestInvisible);
+
+	// 面板钉在屏幕右侧、垂直居中。宽度写死，免得文字长短让面板忽宽忽窄。
+	PanelSize->SetWidthOverride(PanelWidth);
+	if (UCanvasPanelSlot* PanelSlot = RootCanvas->AddChildToCanvas(PanelSize))
+	{
+		PanelSlot->SetAnchors(FAnchors(1.0f, 0.5f));
+		PanelSlot->SetAlignment(FVector2D(1.0f, 0.5f));
+		PanelSlot->SetAutoSize(true);
+		PanelSlot->SetPosition(FVector2D(-24.0f, 0.0f));
+	}
+
+	// SizeBox 只装一个孩子：背景板。背景板里才是竖排的内容（标题行 + 各行）。
+	PanelSize->AddChild(Backdrop);
+	Backdrop->SetBrushColor(FLinearColor(0.0f, 0.0f, 0.0f, 0.6f));
+
+	// 标题行：标题占满剩余宽度，关闭按钮按自身尺寸靠右。
+	if (TitleText != nullptr)
+	{
+		TitleText->SetText(FText::FromString(TEXT("Lanes")));
+
+		if (UHorizontalBoxSlot* TitleSlot = HeaderRow->AddChildToHorizontalBox(TitleText))
+		{
+			TitleSlot->SetSize(FSlateChildSize(ESlateSizeRule::Fill));
+			TitleSlot->SetVerticalAlignment(VAlign_Center);
+		}
+	}
+
+	if (CloseButton != nullptr)
+	{
+		if (CloseLabel != nullptr)
+		{
+			CloseLabel->SetText(FText::FromString(TEXT("X")));
+			CloseButton->AddChild(CloseLabel);
+		}
+
+		if (UHorizontalBoxSlot* CloseSlot = HeaderRow->AddChildToHorizontalBox(CloseButton))
+		{
+			CloseSlot->SetSize(FSlateChildSize(ESlateSizeRule::Automatic));
+			CloseSlot->SetVerticalAlignment(VAlign_Center);
+		}
+	}
+
+	if (UVerticalBoxSlot* HeaderSlot = PanelColumn->AddChildToVerticalBox(HeaderRow))
+	{
+		HeaderSlot->SetPadding(FMargin(0.0f, 0.0f, 0.0f, 6.0f));
+	}
+
+	PanelColumn->AddChildToVerticalBox(ContentBox);
+
+	if (UBorderSlot* ColumnSlot = Cast<UBorderSlot>(Backdrop->AddChild(PanelColumn)))
+	{
+		ColumnSlot->SetPadding(FMargin(10.0f));
+	}
+
+	WidgetTree->RootWidget = RootCanvas;
+}

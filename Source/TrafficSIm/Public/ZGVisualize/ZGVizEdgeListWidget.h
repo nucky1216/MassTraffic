@@ -1,0 +1,86 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Blueprint/UserWidget.h"
+#include "ZGVisualize/ZGVisualizeTypes.h"
+#include "ZGVizEdgeListWidget.generated.h"
+
+class UButton;
+class UTextBlock;
+class UVerticalBox;
+class UZGVizLaneRowWidget;
+
+/** 面板上的关闭按钮被按下了。 */
+DECLARE_MULTICAST_DELEGATE(FOnZGVizEdgePanelClosed);
+
+/**
+ * 车道面板：显示**一条边**的车道列表，每行一个转向下拉框。
+ *
+ * 它只服务"边视图" —— 用户点了某个边图标之后，这里列出那条边的车道。
+ * 面板自己不读 ZoneGraph 存储、也不决定选中语义，那些都在 AZoneGraphDrawActor 里。
+ *
+ * 挂在 viewport 上（CreateWidget + AddToViewport），不随相机走，所以不涉及
+ * 一级标记那套世界投影 / Pivot 对齐的讲究。
+ *
+ * 没有 WBP 子类时自建一棵兜底树：
+ *   CanvasPanel（根，铺满屏幕但空白处穿透）
+ *     SizeBox（钉住面板宽度，锚在屏幕右侧、垂直居中）
+ *       Border（半透明背景）
+ *         VerticalBox
+ *           HorizontalBox（标题行：TitleText + CloseButton）
+ *           VerticalBox（ContentBox：车道行加在这里）
+ */
+UCLASS()
+class TRAFFICSIM_API UZGVizEdgeListWidget : public UUserWidget
+{
+	GENERATED_BODY()
+
+public:
+	/** 用一条边的车道填充面板；重复调用会先撤掉旧行再重建。 */
+	void SetEdge(int32 InZoneIndex, const FZGVisualizeEdgeEntry& InEdge);
+
+	/** 关闭按钮出口。 */
+	FOnZGVizEdgePanelClosed OnCloseRequested;
+
+	/** 某条车道的转向被用户改了，绘制 Actor 订阅它。 */
+	FOnZGVizLaneTurnTypeChanged OnLaneTurnTypeChanged;
+
+	/** 车道行用哪个控件类；留空表示用 UZGVizLaneRowWidget 基类。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "ZGVisualize")
+	TSubclassOf<UZGVizLaneRowWidget> LaneRowWidgetClass;
+
+	/** 兜底树里面板的宽度（像素），钉住避免文字长短让面板忽宽忽窄。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "ZGVisualize")
+	float PanelWidth = 240.0f;
+
+protected:
+	virtual TSharedRef<SWidget> RebuildWidget() override;
+	virtual void NativeConstruct() override;
+
+	UFUNCTION()
+	void HandleCloseClicked();
+
+	void HandleLaneTurnTypeChanged(int32 LaneIndex, FZoneLaneSlotType NewType);
+
+	/** 标题文字（"Zone 12 - Edge 3 - 2 lane(s)"）。 */
+	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
+	TObjectPtr<UTextBlock> TitleText = nullptr;
+
+	/** 车道行挂在这个竖排里。WBP 子类里放一个叫 ContentBox 的 VerticalBox 即可，只放行、别塞别的东西。 */
+	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
+	TObjectPtr<UVerticalBox> ContentBox = nullptr;
+
+	/** 关闭按钮。WBP 子类里放一个叫 CloseButton 的按钮即可。 */
+	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
+	TObjectPtr<UButton> CloseButton = nullptr;
+
+private:
+	/** 搭纯 C++ 兜底树。只有 WidgetTree 里还没有根控件时才会被调用。 */
+	void BuildFallbackTree();
+
+	/**
+	 * 当前挂着的车道行。控件本身由 ContentBox 持有（是它的子控件），
+	 * 这里记一份只是为了刷新时能整批撤掉。
+	 */
+	TArray<TObjectPtr<UZGVizLaneRowWidget>> LaneRows;
+};
