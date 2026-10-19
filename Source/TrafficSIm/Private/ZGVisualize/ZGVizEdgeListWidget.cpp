@@ -15,6 +15,10 @@
 
 void UZGVizEdgeListWidget::SetEdge(const int32 InZoneIndex, const FZGVisualizeEdgeEntry& InEdge)
 {
+	// 记下来：行控件只知道自己对应哪个 Slot，转发事件时要补上 Zone / Edge。
+	CurrentZoneIndex = InZoneIndex;
+	CurrentEdgeIndex = InEdge.EdgeIndex;
+
 	// 先把旧行撤掉。面板内容是按边整块换的，一条边也就几条车道，
 	// 池化省不下什么，反倒要维护一堆 Collapsed 的隐藏行。
 	for (UZGVizLaneRowWidget* LaneRow : LaneRows)
@@ -35,7 +39,7 @@ void UZGVizEdgeListWidget::SetEdge(const int32 InZoneIndex, const FZGVisualizeEd
 	if (TitleText != nullptr)
 	{
 		TitleText->SetText(FText::FromString(FString::Printf(
-			TEXT("Zone %d - Edge %d - %d lane(s)"), InZoneIndex, InEdge.EdgeIndex, InEdge.Lanes.Num())));
+			TEXT("Zone %d - Edge %d - %d 个入口车道"), InZoneIndex, InEdge.EdgeIndex, InEdge.Slots.Num())));
 	}
 
 	// 没指定行控件类时退回 C++ 基类。分两步写是因为 TSubclassOf 与 UClass* 在条件表达式里类型有歧义。
@@ -45,12 +49,12 @@ void UZGVizEdgeListWidget::SetEdge(const int32 InZoneIndex, const FZGVisualizeEd
 		WidgetClass = UZGVizLaneRowWidget::StaticClass();
 	}
 
-	// Lanes 与 LaneTurnTypes 是平行数组，正常等长（GetZoneEdges() 保证）；
-	// 这里取短的，只是为了万一不等长时不要越界。
-	const int32 LaneCount = FMath::Min(InEdge.Lanes.Num(), InEdge.LaneTurnTypes.Num());
-	LaneRows.Reserve(LaneCount);
+	// 按**物理入口车道**建行，而不是按连接路径：一条物理车道会分叉成多条 FZoneLaneData
+	// （直行/左转/右转各一条），按路径列会让用户误以为是不同车道，而且改任一行实际改的是
+	// 同一条物理车道的约束 —— 多行会一起变。
+	LaneRows.Reserve(InEdge.Slots.Num());
 
-	for (int32 Index = 0; Index < LaneCount; ++Index)
+	for (const FZGVisualizeSlotEntry& SlotEntry : InEdge.Slots)
 	{
 		UZGVizLaneRowWidget* LaneRow = CreateWidget<UZGVizLaneRowWidget>(GetOwningPlayer(), WidgetClass);
 		if (LaneRow == nullptr)
@@ -58,7 +62,7 @@ void UZGVizEdgeListWidget::SetEdge(const int32 InZoneIndex, const FZGVisualizeEd
 			continue;
 		}
 
-		LaneRow->OnTurnTypeChanged.AddUObject(this, &UZGVizEdgeListWidget::HandleLaneTurnTypeChanged);
+		LaneRow->OnTurnTypeChanged.AddUObject(this, &UZGVizEdgeListWidget::HandleSlotTurnTypeChanged);
 
 		if (UVerticalBoxSlot* LaneSlot = ContentBox->AddChildToVerticalBox(LaneRow))
 		{
@@ -67,15 +71,16 @@ void UZGVizEdgeListWidget::SetEdge(const int32 InZoneIndex, const FZGVisualizeEd
 		}
 
 		// 兜底的下拉框是加进树时才建出来的，选项要等到这之后才填得上。
-		LaneRow->Configure(InEdge.Lanes[Index], InEdge.LaneTurnTypes[Index]);
+		LaneRow->Configure(SlotEntry);
 
 		LaneRows.Add(LaneRow);
 	}
 }
 
-void UZGVizEdgeListWidget::HandleLaneTurnTypeChanged(const int32 LaneIndex, const FZoneLaneSlotType NewType)
+void UZGVizEdgeListWidget::HandleSlotTurnTypeChanged(const int32 SlotIndex, const FZoneLaneSlotType NewType)
 {
-	OnLaneTurnTypeChanged.Broadcast(LaneIndex, NewType);
+	// 行控件只知道自己对应哪个 Slot，Zone / Edge 是面板在 SetEdge() 时记下的。
+	OnSlotTurnTypeChanged.Broadcast(CurrentZoneIndex, CurrentEdgeIndex, SlotIndex, NewType);
 }
 
 TSharedRef<SWidget> UZGVizEdgeListWidget::RebuildWidget()

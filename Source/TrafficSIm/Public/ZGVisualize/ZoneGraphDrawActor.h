@@ -129,6 +129,15 @@ public:
 	bool SetLaneTurnType(int32 LaneIndex, FZoneLaneSlotType NewType);
 
 	/**
+	 * 直接改某条边上的**物理入口车道**（Slot）的转向约束。
+	 *
+	 * 这是面板实际使用的接口：面板按物理车道建行，而不是按连接路径建行 ——
+	 * 一条物理车道会分叉成多条 FZoneLaneData，按路径改会让用户以为改的是不同的车道。
+	 */
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|ZGVisualize|Selection")
+	bool SetSlotTurnType(int32 ZoneIndex, int32 EntryId, int32 SlotIndex, FZoneLaneSlotType NewType);
+
+	/**
 	 * 用当前作者层快照重建 ZoneGraph storage 并提交，随后重建面板模型并重画连线。
 	 *
 	 * 提交是**逐字段替换**（保留 DataHandle），不是整体赋值 —— 后者会用局部 storage 的无效句柄
@@ -302,7 +311,7 @@ private:
 	void HandleEdgePanelCloseRequested();
 
 	/** 面板上的车道转向被改了：写进存储，再把面板刷一遍。 */
-	void HandleLaneTurnTypeChanged(int32 LaneIndex, FZoneLaneSlotType NewType);
+	void HandleSlotTurnTypeChanged(int32 ZoneIndex, int32 EntryId, int32 SlotIndex, FZoneLaneSlotType NewType);
 
 	/** 一个路口一个标记组件，键是 Zone 索引。只在路口视图下非空。 */
 	UPROPERTY(Transient)

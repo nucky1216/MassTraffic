@@ -26,10 +26,10 @@ class TRAFFICSIM_API UZGVizLaneRowWidget : public UUserWidget
 	GENERATED_BODY()
 
 public:
-	/** 设这条行代表哪条车道、当前转向是什么。重复调用会把下拉框刷成新值。 */
-	void Configure(int32 InLaneIndex, FZoneLaneSlotType InTurnType);
+	/** 设这一行代表哪条**物理入口车道**（Slot）。重复调用会把下拉框刷成新值。 */
+	void Configure(const FZGVisualizeSlotEntry& InSlot);
 
-	int32 GetLaneIndex() const { return LaneIndex; }
+	int32 GetSlotIndex() const { return SlotIndex; }
 
 	/** 用户在下拉框里改了转向。 */
 	FOnZGVizLaneTurnTypeChanged OnTurnTypeChanged;
@@ -63,7 +63,9 @@ private:
 	 */
 	TArray<FZoneLaneSlotType> OptionValues;
 
-	int32 LaneIndex = INDEX_NONE;
+	int32 SlotIndex = INDEX_NONE;
+	int32 LaneCount = 0;
+	bool bConfigured = true;
 	FZoneLaneSlotType TurnType = FZoneLaneSlotType::Straight;
 	bool bOptionsFilled = false;
 };

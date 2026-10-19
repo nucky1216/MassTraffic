@@ -134,6 +134,38 @@ struct TRAFFICSIM_API FZGVisualizeSettings
 };
 
 /**
+ * 某条边上的一条**物理入口车道**（即 SlotTypes[EdgeIndex].LaneSlots 里的一项）。
+ *
+ * 面板按这个建行，而不是按连接路径 —— 一条物理车道会分叉成多条 FZoneLaneData
+ * （直行/左转/右转各一条），按路径列会让用户以为那是多条车道，而且改其中一行
+ * 实际改的是同一条物理车道的约束，多行会一起变。
+ */
+USTRUCT(BlueprintType)
+struct TRAFFICSIM_API FZGVisualizeSlotEntry
+{
+	GENERATED_BODY()
+
+	/** 在 SlotTypes[EdgeIndex].LaneSlots 里的下标。 */
+	UPROPERTY(BlueprintReadOnly, Category = "Slot")
+	int32 SlotIndex = INDEX_NONE;
+
+	/** 该槽在 SlotTypes 里是否有对应条目。false 表示物理上确实有这条进车道，
+	 *  但作者层没配够约束 —— 烘焙时会走 ZoneShapeUtilities.cpp:1257 的越界分支
+	 *  （不赋值也不过滤，直接放行）。面板应把这种槽标出来。 */
+	UPROPERTY(BlueprintReadOnly, Category = "Slot")
+	bool bConfigured = true;
+
+	/** 当前约束（FSlotInfor::Type）。改它并重建，才会影响 TurnType 与连接拓扑。
+	 *  bConfigured 为 false 时这个值是占位的 Straight，不代表真实约束。 */
+	UPROPERTY(BlueprintReadOnly, Category = "Slot")
+	FZoneLaneSlotType SlotType = FZoneLaneSlotType::Straight;
+
+	/** 这条物理车道当前产生了多少条连接路径，仅供显示。 */
+	UPROPERTY(BlueprintReadOnly, Category = "Slot")
+	int32 LaneCount = 0;
+};
+
+/**
  * 一条边 == 多边形的一个点索引 == FZoneLaneData::StartEntryId，
  * 与 FIntersectionData::Sides[] 用的是同一个下标。Lanes 是从该点出发/进站的那组车道。
  */
@@ -144,6 +176,13 @@ struct TRAFFICSIM_API FZGVisualizeEdgeEntry
 
 	UPROPERTY(BlueprintReadOnly, Category = "Edge")
 	int32 EdgeIndex = INDEX_NONE;
+
+	/**
+	 * 该边的物理入口车道，按 SlotIndex 升序。面板按它建行。
+	 * 来自 ShapeSnapshots 里对应形状的 SlotTypes[EdgeIndex]，不是 storage。
+	 */
+	UPROPERTY(BlueprintReadOnly, Category = "Edge")
+	TArray<FZGVisualizeSlotEntry> Slots;
 
 	UPROPERTY(BlueprintReadOnly, Category = "Edge")
 	TArray<int32> Lanes;
@@ -205,7 +244,11 @@ struct TRAFFICSIM_API FZGVisualizePick
 DECLARE_MULTICAST_DELEGATE_OneParam(FOnZGVizPick, const FZGVisualizePick&);
 
 /** 车道转向被改了：UI 层只回传"哪条车道改成了什么"，写不写、写到哪由 Actor 决定。 */
-DECLARE_MULTICAST_DELEGATE_TwoParams(FOnZGVizLaneTurnTypeChanged, int32 /*LaneIndex*/, FZoneLaneSlotType /*NewType*/);
+/** 行控件 → 面板：某条物理入口车道的转向约束被用户改了。参数：Slot 下标、新约束。 */
+DECLARE_MULTICAST_DELEGATE_TwoParams(FOnZGVizLaneTurnTypeChanged, int32 /*SlotIndex*/, FZoneLaneSlotType /*NewType*/);
+
+/** 面板 → 绘制 Actor：某条边上的某条物理入口车道被改了。参数：Zone 下标、边（入口点）下标、Slot 下标、新约束。 */
+DECLARE_MULTICAST_DELEGATE_FourParams(FOnZGVizSlotTurnTypeChanged, int32 /*ZoneIndex*/, int32 /*EntryIndex*/, int32 /*SlotIndex*/, FZoneLaneSlotType /*NewType*/);
 
 /**
  * ULineBatchComponent 的批次布局。

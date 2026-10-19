@@ -20,7 +20,11 @@
 namespace
 {
 	/** 在快照数组里按 zone 下标找形状。
-	 *  烘焙时每个形状产出一个 zone，被跳过的形状（空 SlotTypes）记 ZoneIndex = INDEX_NONE。 */
+	 *  烘焙时每个形状产出一个 zone，被跳过的形状（空 SlotTypes）记 ZoneIndex = INDEX_NONE。
+	 *
+	 *  兼容旧快照：ZoneIndex 是后加的字段，早于它烘焙的关卡里所有快照都是 INDEX_NONE。
+	 *  检测到「全未填」时退回「快照下标 == zone 下标」的同序映射 —— 这在没有形状被跳过时成立，
+	 *  一旦关卡里存在空 SlotTypes 的形状就会错位，所以打警告提示重新烘焙。 */
 	int32 FindSnapshotIndexByZone(const TArray<FZoneShapeSnapshot>& Snapshots, const int32 ZoneIndex)
 	{
 		if (ZoneIndex == INDEX_NONE)
@@ -28,12 +32,26 @@ namespace
 			return INDEX_NONE;
 		}
 
+		bool bAnyZoneIndexSet = false;
 		for (int32 i = 0; i < Snapshots.Num(); ++i)
 		{
+			if (Snapshots[i].ZoneIndex != INDEX_NONE)
+			{
+				bAnyZoneIndexSet = true;
+			}
 			if (Snapshots[i].ZoneIndex == ZoneIndex)
 			{
 				return i;
 			}
+		}
+
+		if (!bAnyZoneIndexSet && Snapshots.IsValidIndex(ZoneIndex))
+		{
+			UE_LOG(LogTemp, Warning,
+				TEXT("AZoneGraphDrawActor: 形状快照缺少 ZoneIndex（旧版本烘焙），按同序映射退回 zone %d → 快照 %d。"
+					 "建议在编辑器里重新 Build ZoneGraph 建立准确映射。"),
+				ZoneIndex, ZoneIndex);
+			return ZoneIndex;
 		}
 
 		return INDEX_NONE;
@@ -599,7 +617,7 @@ void AZoneGraphDrawActor::ShowEdgePanel(const int32 ZoneIndex, const int32 EdgeI
 
 		// 车道转向也走同一个模式：面板只回传"哪条车道改成了什么"，写不写、写到哪由这里决定。
 		Panel->OnCloseRequested.AddUObject(this, &AZoneGraphDrawActor::HandleEdgePanelCloseRequested);
-		Panel->OnLaneTurnTypeChanged.AddUObject(this, &AZoneGraphDrawActor::HandleLaneTurnTypeChanged);
+		Panel->OnSlotTurnTypeChanged.AddUObject(this, &AZoneGraphDrawActor::HandleSlotTurnTypeChanged);
 		Panel->AddToViewport(EdgePanelZOrder);
 
 		EdgeListWidget = Panel;
@@ -609,7 +627,12 @@ void AZoneGraphDrawActor::ShowEdgePanel(const int32 ZoneIndex, const int32 EdgeI
 
 	EdgeListWidget->SetEdge(ZoneIndex, *Edge);
 
-	UE_LOG(LogTemp, Verbose, TEXT("AZoneGraphDrawActor: lane panel filled with edge %d of zone %d (%d lane(s))."), EdgeIndex, ZoneIndex, Edge->Lanes.Num());
+	// 面板按物理入口车道建行，所以同时打印两个数：入口车道数（= 面板行数）与连接路径数
+	// （这些车道分叉出来的 FZoneLaneData 总数）。两者常常不等 —— 一条车道若同时允许
+	// 直行与左转，就会产生两条路径。
+	UE_LOG(LogTemp, Log,
+		TEXT("AZoneGraphDrawActor: 面板填充 zone %d 边 %d —— %d 个入口车道 / %d 条连接路径。"),
+		ZoneIndex, EdgeIndex, Edge->Slots.Num(), Edge->Lanes.Num());
 }
 
 void AZoneGraphDrawActor::HideEdgePanel()
@@ -910,6 +933,12 @@ bool AZoneGraphDrawActor::GetZoneEdges(const int32 ZoneIndex, TArray<FZGVisualiz
 		FScopeLock Lock(&ZoneGraphData->GetStorageLock());
 		const FZoneGraphStorage& Storage = ZoneGraphData->GetStorage();
 
+		// 物理入口车道（Slot）列表来自作者层快照，不是 storage ——
+		// storage 里只有连接路径，同一物理车道会分叉成多条（直行/左转/右转各一条）。
+		const TArray<FZoneShapeSnapshot>& Snapshots = ZoneGraphData->GetShapeSnapshots();
+		const int32 SnapshotIndex = FindSnapshotIndexByZone(Snapshots, ZoneIndex);
+		const FZoneShapeSnapshot* Snapshot = Snapshots.IsValidIndex(SnapshotIndex) ? &Snapshots[SnapshotIndex] : nullptr;
+
 		for (FZGVisualizeEdgeEntry& Edge : OutEdges)
 		{
 			Edge.LaneTurnTypes.Reset(Edge.Lanes.Num());
@@ -919,6 +948,55 @@ bool AZoneGraphDrawActor::GetZoneEdges(const int32 ZoneIndex, TArray<FZGVisualiz
 				Edge.LaneTurnTypes.Add(Storage.Lanes.IsValidIndex(LaneIndex)
 					? Storage.Lanes[LaneIndex].TurnType
 					: FZoneLaneSlotType::Straight);
+			}
+
+			// 先统计每条物理车道产生了多少条连接路径，仅供面板显示
+			TMap<int32, int32> LaneCountBySlot;
+			for (const int32 LaneIndex : Edge.Lanes)
+			{
+				if (Storage.Lanes.IsValidIndex(LaneIndex))
+				{
+					LaneCountBySlot.FindOrAdd(Storage.Lanes[LaneIndex].SourceSlotIndex)++;
+				}
+			}
+
+			Edge.Slots.Reset();
+			if (Snapshot != nullptr && Snapshot->Points.IsValidIndex(Edge.EdgeIndex))
+			{
+				// 入口车道数由**该点 lane profile 里 Forward 方向的车道数**决定 ——
+				// 这正是烘焙时 BuildLanesBetweenPoints 往 SourceSlots 里塞的口径。
+				// 不能用 SlotTypes[...].LaneSlots.Num()：那是作者配的约束条数，
+				// 可以少于实际车辆数（越界分支）或多于（多余条目用不上）。
+				const FZoneLaneProfile EffectiveProfile = Snapshot->GetEffectiveLaneProfile(Edge.EdgeIndex);
+				int32 ForwardLaneCount = 0;
+				for (const FZoneLaneDesc& LaneDesc : EffectiveProfile.Lanes)
+				{
+					if (LaneDesc.Direction == EZoneLaneDirection::Forward)
+					{
+						++ForwardLaneCount;
+					}
+				}
+
+				const TArray<FSlotInfor>* LaneSlots = Snapshot->SlotTypes.IsValidIndex(Edge.EdgeIndex)
+					? &Snapshot->SlotTypes[Edge.EdgeIndex].LaneSlots
+					: nullptr;
+
+				for (int32 SlotIndex = 0; SlotIndex < ForwardLaneCount; ++SlotIndex)
+				{
+					FZGVisualizeSlotEntry& SlotEntry = Edge.Slots.AddDefaulted_GetRef();
+					SlotEntry.SlotIndex = SlotIndex;
+					SlotEntry.bConfigured = LaneSlots != nullptr && LaneSlots->IsValidIndex(SlotIndex);
+					// 未配置的槽没有约束可读，先按 Straight 占位，面板会标出「未配置」。
+					SlotEntry.SlotType = SlotEntry.bConfigured ? (*LaneSlots)[SlotIndex].Type : FZoneLaneSlotType::Straight;
+					SlotEntry.LaneCount = LaneCountBySlot.FindRef(SlotIndex);
+				}
+			}
+			else
+			{
+				// 拿不到 Snapshot 时面板会显示 0 条车道。明确报出来，别让它静默成空面板。
+				UE_LOG(LogTemp, Warning,
+					TEXT("AZoneGraphDrawActor: zone %d edge %d 的快照里没有对应的点或 profile，面板将不显示车道。"),
+					ZoneIndex, Edge.EdgeIndex);
 			}
 		}
 	}
@@ -973,9 +1051,19 @@ bool AZoneGraphDrawActor::SetLaneTurnType(const int32 LaneIndex, const FZoneLane
 		const int32 SnapshotIndex = FindSnapshotIndexByZone(Snapshots, Lane.ZoneIndex);
 		if (SnapshotIndex == INDEX_NONE)
 		{
+			int32 FilledZoneIndexCount = 0;
+			for (const FZoneShapeSnapshot& Snapshot : Snapshots)
+			{
+				FilledZoneIndexCount += (Snapshot.ZoneIndex != INDEX_NONE) ? 1 : 0;
+			}
+
 			UE_LOG(LogTemp, Warning,
-				TEXT("AZoneGraphDrawActor: no shape snapshot for zone %d (lane %d), cannot write author-level data."),
-				Lane.ZoneIndex, LaneIndex);
+				TEXT("AZoneGraphDrawActor: 找不到 zone %d 对应的形状快照（lane %d）。快照数 %d，其中已填 ZoneIndex 的 %d 个。"),
+				Lane.ZoneIndex, LaneIndex, Snapshots.Num(), FilledZoneIndexCount);
+			UE_LOG(LogTemp, Warning,
+				TEXT("  快照数为 0 → 该 AZoneGraphData 没有快照，需在编辑器里 Build > Build ZoneGraph。")
+				TEXT("  快照数非 0 但 ZoneIndex 全为 -1 → 快照早于该字段，重新烘焙即可。")
+				TEXT("  其它情况 → 该 zone 可能由被跳过的形状产生（空 SlotTypes）。"));
 			return false;
 		}
 
@@ -994,6 +1082,58 @@ bool AZoneGraphDrawActor::SetLaneTurnType(const int32 LaneIndex, const FZoneLane
 
 	UE_LOG(LogTemp, Verbose, TEXT("AZoneGraphDrawActor: lane %d turn type set to %s."), LaneIndex, *SlotTypeToString(NewType));
 
+	return true;
+}
+
+bool AZoneGraphDrawActor::SetSlotTurnType(const int32 ZoneIndex, const int32 EntryId, const int32 SlotIndex, const FZoneLaneSlotType NewType)
+{
+	if (ZoneGraphData == nullptr)
+	{
+		return false;
+	}
+
+	// 与 SetLaneTurnType 同一套值域校验：防蓝图传入 _MAX 或非法字节。
+	const UEnum* EnumPtr = StaticEnum<FZoneLaneSlotType>();
+	const int32 EnumIndex = EnumPtr != nullptr ? EnumPtr->GetIndexByValue((int64)NewType) : INDEX_NONE;
+	if (EnumPtr == nullptr || EnumIndex == INDEX_NONE || EnumIndex >= EnumPtr->NumEnums() - 1)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("AZoneGraphDrawActor: %d is not a usable FZoneLaneSlotType, ignoring."), (int32)NewType);
+		return false;
+	}
+
+	FScopeLock Lock(&ZoneGraphData->GetStorageLock());
+
+	TArray<FZoneShapeSnapshot>& Snapshots = ZoneGraphData->GetShapeSnapshotsMutable();
+	const int32 SnapshotIndex = FindSnapshotIndexByZone(Snapshots, ZoneIndex);
+	if (SnapshotIndex == INDEX_NONE)
+	{
+		UE_LOG(LogTemp, Warning,
+			TEXT("AZoneGraphDrawActor: 找不到 zone %d 对应的形状快照，无法写入入口 %d 槽 %d。"), ZoneIndex, EntryId, SlotIndex);
+		return false;
+	}
+
+	FZoneShapeSnapshot& Snapshot = Snapshots[SnapshotIndex];
+	if (!Snapshot.SlotTypes.IsValidIndex(EntryId))
+	{
+		UE_LOG(LogTemp, Warning,
+			TEXT("AZoneGraphDrawActor: zone %d 没有入口 %d（该形状只有 %d 个入口），无法写入。"),
+			ZoneIndex, EntryId, Snapshot.SlotTypes.Num());
+		return false;
+	}
+
+	// 物理进车道数可能多于作者配的约束条目（SlotTypes 没配够，烘焙时会走越界分支）。
+	// 用户第一次改这种槽时把约束补齐到该下标 —— 否则改动无处可写。
+	TArray<FSlotInfor>& LaneSlots = Snapshot.SlotTypes[EntryId].LaneSlots;
+	if (LaneSlots.Num() <= SlotIndex)
+	{
+		const int32 PreviousCount = LaneSlots.Num();
+		LaneSlots.SetNum(SlotIndex + 1);
+		UE_LOG(LogTemp, Log,
+			TEXT("AZoneGraphDrawActor: 入口 %d 的约束从 %d 条补齐到 %d 条（槽 %d 原先未配置）。"),
+			EntryId, PreviousCount, LaneSlots.Num(), SlotIndex);
+	}
+
+	LaneSlots[SlotIndex].Type = NewType;
 	return true;
 }
 
@@ -1042,7 +1182,7 @@ bool AZoneGraphDrawActor::RebuildAndApplyZoneGraph()
 	return true;
 }
 
-void AZoneGraphDrawActor::HandleLaneTurnTypeChanged(const int32 LaneIndex, const FZoneLaneSlotType NewType)
+void AZoneGraphDrawActor::HandleSlotTurnTypeChanged(const int32 ZoneIndex, const int32 EntryId, const int32 SlotIndex, const FZoneLaneSlotType NewType)
 {
 	// 这里**刻意不刷新面板**，两个原因：
 	//
@@ -1055,13 +1195,13 @@ void AZoneGraphDrawActor::HandleLaneTurnTypeChanged(const int32 LaneIndex, const
 	//    标题里也不含转向信息。
 	//
 	// 写失败时也不回刷（同样是上面的原因），日志里有 Warning 可查。
-	if (!SetLaneTurnType(LaneIndex, NewType))
+	if (!SetSlotTurnType(ZoneIndex, EntryId, SlotIndex, NewType))
 	{
 		return;
 	}
 
-	// 写入作者层后必须重建，新的 TurnType 与连接拓扑才会生效；
-	// 重建会改车道数，面板缓存的 Edge.Lanes 随之过期，所以连在一起刷新。
+	// 写入约束后必须重建，新的 TurnType 与连接拓扑才会生效；
+	// 重建会改车道数与连接路径数，面板缓存的 Slots / Edge.Lanes 随之过期，所以连在一起刷新。
 	// 推迟一帧的理由同上 —— 不能在这个回调栈里拆控件。
 	GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(this, [this]()
 	{
@@ -1275,6 +1415,20 @@ void AZoneGraphDrawActor::RebuildModel()
 			Entry.Edges[EdgeSlot].Lanes.Add(LaneIndex);
 		}
 
+		// 标记位置优先取作者画的入口点（ZoneShape 的 Point），而不是连接车道起点的平均值 ——
+		// 车道起点可能被吸附移动或落在路缘，平均值会偏离入口。
+		// Point.Position 是形状局部坐标，必须用快照的 Transform 转成世界坐标。
+		const FZoneShapeSnapshot* ZoneSnapshot = nullptr;
+		if (ZoneGraphData != nullptr)
+		{
+			const TArray<FZoneShapeSnapshot>& Snapshots = ZoneGraphData->GetShapeSnapshots();
+			const int32 SnapshotIndex = FindSnapshotIndexByZone(Snapshots, Entry.ZoneIndex);
+			if (Snapshots.IsValidIndex(SnapshotIndex))
+			{
+				ZoneSnapshot = &Snapshots[SnapshotIndex];
+			}
+		}
+
 		for (FZGVisualizeEdgeEntry& Edge : Entry.Edges)
 		{
 			FVector PositionSum = FVector::ZeroVector;
@@ -1300,9 +1454,16 @@ void AZoneGraphDrawActor::RebuildModel()
 				++ValidLaneCount;
 			}
 
-			if (ValidLaneCount > 0)
+			if (ZoneSnapshot != nullptr && ZoneSnapshot->Points.IsValidIndex(Edge.EdgeIndex))
 			{
-				// 专门取平均：单条车道的起点可能落在中央分隔带里。
+				// 用作者画的那个入口点（ZoneShape 的 Point），与编辑器里看到的位置一致。
+				const FZoneShapePoint& EntryPoint = ZoneSnapshot->Points[Edge.EdgeIndex];
+				Edge.Anchor = ZoneSnapshot->Transform.TransformPosition(EntryPoint.Position);
+				Edge.Direction = ZoneSnapshot->Transform.TransformVectorNoScale(EntryPoint.Rotation.Vector()).GetSafeNormal();
+			}
+			else if (ValidLaneCount > 0)
+			{
+				// 快照缺失时退回车道起点平均值（旧行为）。
 				Edge.Anchor = PositionSum / (double)ValidLaneCount;
 				Edge.Direction = TangentSum.GetSafeNormal();
 			}

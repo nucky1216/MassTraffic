@@ -42,8 +42,8 @@ public:
 	/** 关闭按钮出口。 */
 	FOnZGVizEdgePanelClosed OnCloseRequested;
 
-	/** 某条车道的转向被用户改了，绘制 Actor 订阅它。 */
-	FOnZGVizLaneTurnTypeChanged OnLaneTurnTypeChanged;
+	/** 某条物理入口车道的转向被用户改了，绘制 Actor 订阅它。 */
+	FOnZGVizSlotTurnTypeChanged OnSlotTurnTypeChanged;
 
 	/** 车道行用哪个控件类；留空表示用 UZGVizLaneRowWidget 基类。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "ZGVisualize")
@@ -60,7 +60,7 @@ protected:
 	UFUNCTION()
 	void HandleCloseClicked();
 
-	void HandleLaneTurnTypeChanged(int32 LaneIndex, FZoneLaneSlotType NewType);
+	void HandleSlotTurnTypeChanged(int32 SlotIndex, FZoneLaneSlotType NewType);
 
 	/** 标题文字（"Zone 12 - Edge 3 - 2 lane(s)"）。 */
 	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
@@ -83,4 +83,9 @@ private:
 	 * 这里记一份只是为了刷新时能整批撤掉。
 	 */
 	TArray<TObjectPtr<UZGVizLaneRowWidget>> LaneRows;
+
+	/** 当前面板显示的是哪个 zone / 哪条边。行控件只知道自己对应哪个 Slot，
+	 *  向上转发时要靠这两个补全。 */
+	int32 CurrentZoneIndex = INDEX_NONE;
+	int32 CurrentEdgeIndex = INDEX_NONE;
 };
