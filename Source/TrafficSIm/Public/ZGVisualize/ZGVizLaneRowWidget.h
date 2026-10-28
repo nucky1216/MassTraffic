@@ -64,6 +64,7 @@ private:
 	TArray<FZoneLaneSlotType> OptionValues;
 
 	int32 SlotIndex = INDEX_NONE;
+	int32 DisplayIndex = INDEX_NONE;
 	int32 LaneCount = 0;
 	bool bConfigured = true;
 	FZoneLaneSlotType TurnType = FZoneLaneSlotType::Straight;

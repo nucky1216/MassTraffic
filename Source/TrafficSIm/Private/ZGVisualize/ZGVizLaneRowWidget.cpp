@@ -23,6 +23,7 @@ namespace
 void UZGVizLaneRowWidget::Configure(const FZGVisualizeSlotEntry& InSlot)
 {
 	SlotIndex = InSlot.SlotIndex;
+	DisplayIndex = InSlot.DisplayIndex;
 	LaneCount = InSlot.LaneCount;
 	bConfigured = InSlot.bConfigured;
 	TurnType = InSlot.SlotType;
@@ -31,9 +32,11 @@ void UZGVizLaneRowWidget::Configure(const FZGVisualizeSlotEntry& InSlot)
 	{
 		// 标签写「车道 N」而不是 storage 里的 lane 下标：用户看到的是物理入口车道。
 		// 括号里是它分叉出的路径数；未配置约束时标出来，因为那时下拉框显示的是占位值。
+		// 用 DisplayIndex 而不是 SlotIndex+1：后者是从右往左数的数据下标，
+		// 而面板按驾驶习惯从左往右编号。
 		LaneLabel->SetText(FText::FromString(bConfigured
-			? FString::Printf(TEXT("车道 %d（%d 条路径）"), SlotIndex + 1, LaneCount)
-			: FString::Printf(TEXT("车道 %d（未配置约束）"), SlotIndex + 1)));
+			? FString::Printf(TEXT("车道 %d（%d 条路径）"), DisplayIndex, LaneCount)
+			: FString::Printf(TEXT("车道 %d（未配置约束）"), DisplayIndex)));
 	}
 
 	if (TurnTypeCombo != nullptr)

@@ -70,6 +70,17 @@ protected:
 
 	virtual void OnSelectedChanged_Implementation(bool bInSelected);
 
+	/**
+	 * 蓝图可重载：把**边标识**格式化成右上角显示的序号文本。
+	 *
+	 * 默认返回十进制数字；蓝图子类可改成 "E3"、补零 "03"、带前缀等任意格式。
+	 * 只有 Kind == Edge 的芯片会调用它 —— 一级路口标记没有边序号的概念。
+	 */
+	UFUNCTION(BlueprintNativeEvent, Category = "ZGVisualize")
+	FText FormatEdgeIndexLabel(int32 EdgeIndex) const;
+
+	virtual FText FormatEdgeIndexLabel_Implementation(int32 EdgeIndex) const;
+
 	/** WBP 子类里放一个叫 ClickButton 的按钮即可；没有的话由 C++ 建一个默认的。 */
 	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
 	TObjectPtr<UButton> ClickButton = nullptr;
@@ -77,6 +88,12 @@ protected:
 	/** 显示文字用。可选：图标型芯片（一级标记）不绑它，纯 C++ 兜底时由 RebuildWidget 建一个。 */
 	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
 	TObjectPtr<UTextBlock> LabelText = nullptr;
+
+	/** 右上角的边序号文本。WBP 子类里放一个叫 EdgeIndexText 的 TextBlock，
+	 *  在蓝图里摆到右上角即可 —— 位置与样式都由 WBP 决定，C++ 只负责填内容。
+	 *  内容由 FormatEdgeIndexLabel() 生成，蓝图可重载它改格式。 */
+	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
+	TObjectPtr<UTextBlock> EdgeIndexText = nullptr;
 
 	/** 纯 C++ 兜底时用的按钮尺寸（像素）。用 WBP 时尺寸由 WBP 决定，可忽略。 */
 	UPROPERTY(EditDefaultsOnly, BlueprintReadWrite, Category = "ZGVisualize")

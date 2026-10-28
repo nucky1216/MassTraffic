@@ -6,6 +6,7 @@
 #include "ZGVizEdgeListWidget.generated.h"
 
 class UButton;
+class UComboBoxString;
 class UTextBlock;
 class UVerticalBox;
 class UZGVizLaneRowWidget;
@@ -45,6 +46,9 @@ public:
 	/** 某条物理入口车道的转向被用户改了，绘制 Actor 订阅它。 */
 	FOnZGVizSlotTurnTypeChanged OnSlotTurnTypeChanged;
 
+	/** 用户想换这条边所在整段路的 lane profile，绘制 Actor 订阅它。 */
+	FOnZGVizEdgeProfileChanged OnProfileChanged;
+
 	/** 车道行用哪个控件类；留空表示用 UZGVizLaneRowWidget 基类。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "ZGVisualize")
 	TSubclassOf<UZGVizLaneRowWidget> LaneRowWidgetClass;
@@ -62,6 +66,9 @@ protected:
 
 	void HandleSlotTurnTypeChanged(int32 SlotIndex, FZoneLaneSlotType NewType);
 
+	UFUNCTION()
+	void HandleProfileSelectionChanged(FString SelectedItem, ESelectInfo::Type SelectionType);
+
 	/** 标题文字（"Zone 12 - Edge 3 - 2 lane(s)"）。 */
 	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
 	TObjectPtr<UTextBlock> TitleText = nullptr;
@@ -73,6 +80,10 @@ protected:
 	/** 关闭按钮。WBP 子类里放一个叫 CloseButton 的按钮即可。 */
 	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
 	TObjectPtr<UButton> CloseButton = nullptr;
+
+	/** lane profile 下拉框。WBP 子类里放一个叫 ProfileCombo 的 ComboBox 即可。 */
+	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
+	TObjectPtr<UComboBoxString> ProfileCombo = nullptr;
 
 private:
 	/** 搭纯 C++ 兜底树。只有 WidgetTree 里还没有根控件时才会被调用。 */
@@ -88,4 +99,10 @@ private:
 	 *  向上转发时要靠这两个补全。 */
 	int32 CurrentZoneIndex = INDEX_NONE;
 	int32 CurrentEdgeIndex = INDEX_NONE;
+
+	/** 与 ProfileCombo 的选项一一对应（按 AddOption 的顺序）。 */
+	TArray<FGuid> ProfileIDs;
+
+	/** 程序设置下拉框期间为 true，用来挡掉那次自身的回调。 */
+	bool bSuppressProfileChanged = false;
 };

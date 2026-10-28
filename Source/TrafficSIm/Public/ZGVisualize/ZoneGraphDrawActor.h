@@ -138,6 +138,24 @@ public:
 	bool SetSlotTurnType(int32 ZoneIndex, int32 EntryId, int32 SlotIndex, FZoneLaneSlotType NewType);
 
 	/**
+	 * 把某条边所在**整段路**的 lane profile 换成指定的一份。
+	 *
+	 * 「整段路」= 该入口点 + 与它相接的路段 + 路段另一端连接的路口点。
+	 * 只改一端会让另一端因车道数不匹配而断开 —— ConnectLanes 是 2cm 精确匹配，
+	 * 连不上时不报错，表现为「车开到那儿就没了」。
+	 *
+	 * 改 profile 的同时会把路口点上的 SlotTypes 调整到新的朝内车道数。
+	 *
+	 * @param ProfileID UZoneGraphSettings 里某份 profile 的 ID
+	 */
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|ZGVisualize|Selection")
+	bool SetEdgeLaneProfile(int32 ZoneIndex, int32 EdgeIndex, FGuid ProfileID);
+
+	/** 取当前可选的 lane profile 列表（来自 UZoneGraphSettings），供面板初始化下拉框。 */
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|ZGVisualize|Selection")
+	void GetAvailableLaneProfiles(TArray<FGuid>& OutIDs, TArray<FString>& OutNames) const;
+
+	/**
 	 * 用当前作者层快照重建 ZoneGraph storage 并提交，随后重建面板模型并重画连线。
 	 *
 	 * 提交是**逐字段替换**（保留 DataHandle），不是整体赋值 —— 后者会用局部 storage 的无效句柄
@@ -312,6 +330,8 @@ private:
 
 	/** 面板上的车道转向被改了：写进存储，再把面板刷一遍。 */
 	void HandleSlotTurnTypeChanged(int32 ZoneIndex, int32 EntryId, int32 SlotIndex, FZoneLaneSlotType NewType);
+
+	void HandleEdgeProfileChanged(int32 ZoneIndex, int32 EdgeIndex, FGuid ProfileID);
 
 	/** 一个路口一个标记组件，键是 Zone 索引。只在路口视图下非空。 */
 	UPROPERTY(Transient)

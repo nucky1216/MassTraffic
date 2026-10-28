@@ -5,6 +5,7 @@
 #include "Components/Button.h"
 #include "Components/CanvasPanel.h"
 #include "Components/CanvasPanelSlot.h"
+#include "Components/ComboBoxString.h"
 #include "Components/HorizontalBox.h"
 #include "Components/HorizontalBoxSlot.h"
 #include "Components/SizeBox.h"
@@ -12,6 +13,7 @@
 #include "Components/VerticalBox.h"
 #include "Components/VerticalBoxSlot.h"
 #include "ZGVisualize/ZGVizLaneRowWidget.h"
+#include "ZoneGraphSettings.h"
 
 void UZGVizEdgeListWidget::SetEdge(const int32 InZoneIndex, const FZGVisualizeEdgeEntry& InEdge)
 {
@@ -40,6 +42,34 @@ void UZGVizEdgeListWidget::SetEdge(const int32 InZoneIndex, const FZGVisualizeEd
 	{
 		TitleText->SetText(FText::FromString(FString::Printf(
 			TEXT("Zone %d - Edge %d - %d 个入口车道"), InZoneIndex, InEdge.EdgeIndex, InEdge.Slots.Num())));
+	}
+
+	// 填 profile 下拉框：选项来自 UZoneGraphSettings，并选中当前这一份。
+	if (ProfileCombo != nullptr)
+	{
+		ProfileIDs.Reset();
+		ProfileCombo->ClearOptions();
+
+		if (const UZoneGraphSettings* Settings = GetDefault<UZoneGraphSettings>())
+		{
+			int32 SelectedIndex = INDEX_NONE;
+			for (const FZoneLaneProfile& Profile : Settings->GetLaneProfiles())
+			{
+				if (Profile.ID == InEdge.CurrentProfileID)
+				{
+					SelectedIndex = ProfileIDs.Num();
+				}
+				ProfileIDs.Add(Profile.ID);
+				ProfileCombo->AddOption(Profile.Name.ToString());
+			}
+
+			if (ProfileIDs.IsValidIndex(SelectedIndex))
+			{
+				// 程序设置选中项也会触发 OnSelectionChanged，挡掉，否则一打开面板就被当成用户在换 profile。
+				TGuardValue<bool> SuppressChanged(bSuppressProfileChanged, true);
+				ProfileCombo->SetSelectedIndex(SelectedIndex);
+			}
+		}
 	}
 
 	// 没指定行控件类时退回 C++ 基类。分两步写是因为 TSubclassOf 与 UClass* 在条件表达式里类型有歧义。
@@ -108,6 +138,28 @@ void UZGVizEdgeListWidget::NativeConstruct()
 	{
 		UE_LOG(LogTemp, Warning, TEXT("UZGVizEdgeListWidget: no close button bound. Name the button exactly 'CloseButton' in the widget blueprint, otherwise the panel cannot be closed from the UI."));
 	}
+
+	if (ProfileCombo != nullptr)
+	{
+		ProfileCombo->OnSelectionChanged.AddUniqueDynamic(this, &UZGVizEdgeListWidget::HandleProfileSelectionChanged);
+	}
+}
+
+void UZGVizEdgeListWidget::HandleProfileSelectionChanged(FString SelectedItem, ESelectInfo::Type SelectionType)
+{
+	// 与行控件里的下拉框同理：程序设置选中项期间也会触发这个回调，靠标志挡掉。
+	if (bSuppressProfileChanged)
+	{
+		return;
+	}
+
+	const int32 SelectedIndex = ProfileCombo != nullptr ? ProfileCombo->GetSelectedIndex() : INDEX_NONE;
+	if (!ProfileIDs.IsValidIndex(SelectedIndex))
+	{
+		return;
+	}
+
+	OnProfileChanged.Broadcast(CurrentZoneIndex, CurrentEdgeIndex, ProfileIDs[SelectedIndex]);
 }
 
 void UZGVizEdgeListWidget::HandleCloseClicked()
@@ -126,6 +178,9 @@ void UZGVizEdgeListWidget::BuildFallbackTree()
 	CloseButton = WidgetTree->ConstructWidget<UButton>(UButton::StaticClass(), TEXT("CloseButton"));
 	UTextBlock* CloseLabel = WidgetTree->ConstructWidget<UTextBlock>(UTextBlock::StaticClass(), TEXT("CloseLabel"));
 	ContentBox = WidgetTree->ConstructWidget<UVerticalBox>(UVerticalBox::StaticClass(), TEXT("ContentBox"));
+	UHorizontalBox* ProfileRow = WidgetTree->ConstructWidget<UHorizontalBox>(UHorizontalBox::StaticClass(), TEXT("ProfileRow"));
+	UTextBlock* ProfileLabel = WidgetTree->ConstructWidget<UTextBlock>(UTextBlock::StaticClass(), TEXT("ProfileLabel"));
+	ProfileCombo = WidgetTree->ConstructWidget<UComboBoxString>(UComboBoxString::StaticClass(), TEXT("ProfileCombo"));
 
 	if (RootCanvas == nullptr || PanelSize == nullptr || Backdrop == nullptr
 		|| PanelColumn == nullptr || HeaderRow == nullptr || ContentBox == nullptr)
@@ -182,6 +237,28 @@ void UZGVizEdgeListWidget::BuildFallbackTree()
 	if (UVerticalBoxSlot* HeaderSlot = PanelColumn->AddChildToVerticalBox(HeaderRow))
 	{
 		HeaderSlot->SetPadding(FMargin(0.0f, 0.0f, 0.0f, 6.0f));
+	}
+
+	// profile 行：标签 + 下拉框。放在车道行上方 —— 换 profile 会重建整份车道列表。
+	if (ProfileRow != nullptr && ProfileLabel != nullptr && ProfileCombo != nullptr)
+	{
+		ProfileLabel->SetText(FText::FromString(TEXT("Profile")));
+		if (UHorizontalBoxSlot* LabelSlot = ProfileRow->AddChildToHorizontalBox(ProfileLabel))
+		{
+			LabelSlot->SetSize(FSlateChildSize(ESlateSizeRule::Automatic));
+			LabelSlot->SetVerticalAlignment(VAlign_Center);
+		}
+
+		if (UHorizontalBoxSlot* ComboSlot = ProfileRow->AddChildToHorizontalBox(ProfileCombo))
+		{
+			ComboSlot->SetSize(FSlateChildSize(ESlateSizeRule::Fill));
+			ComboSlot->SetVerticalAlignment(VAlign_Center);
+		}
+
+		if (UVerticalBoxSlot* ProfileSlot = PanelColumn->AddChildToVerticalBox(ProfileRow))
+		{
+			ProfileSlot->SetPadding(FMargin(0.0f, 0.0f, 0.0f, 6.0f));
+		}
 	}
 
 	PanelColumn->AddChildToVerticalBox(ContentBox);

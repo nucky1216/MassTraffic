@@ -145,9 +145,16 @@ struct TRAFFICSIM_API FZGVisualizeSlotEntry
 {
 	GENERATED_BODY()
 
-	/** 在 SlotTypes[EdgeIndex].LaneSlots 里的下标。 */
+	/** 在 SlotTypes[EdgeIndex].LaneSlots 里的下标 —— **数据下标**，写回约束时用它。
+	 *  注意它的几何顺序是从右往左：ZoneShapeUtilities.cpp 里车道位置按
+	 *  Lerp(SourceLaneRight, SourceLaneLeft, frac) 铺，frac 从 0 递增，所以下标 0 在最右侧。 */
 	UPROPERTY(BlueprintReadOnly, Category = "Slot")
 	int32 SlotIndex = INDEX_NONE;
+
+	/** 面板上显示的序号，从 1 开始、**从左往右**数（与驾驶习惯一致）。
+	 *  它与 SlotIndex 相反：DisplayIndex = 该入口的车道总数 - SlotIndex。 */
+	UPROPERTY(BlueprintReadOnly, Category = "Slot")
+	int32 DisplayIndex = INDEX_NONE;
 
 	/** 该槽在 SlotTypes 里是否有对应条目。false 表示物理上确实有这条进车道，
 	 *  但作者层没配够约束 —— 烘焙时会走 ZoneShapeUtilities.cpp:1257 的越界分支
@@ -183,6 +190,13 @@ struct TRAFFICSIM_API FZGVisualizeEdgeEntry
 	 */
 	UPROPERTY(BlueprintReadOnly, Category = "Edge")
 	TArray<FZGVisualizeSlotEntry> Slots;
+
+	/** 该入口当前使用的 lane profile。面板用它初始化下拉框，切换时按 ID 回查 settings。 */
+	UPROPERTY(BlueprintReadOnly, Category = "Edge")
+	FGuid CurrentProfileID;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Edge")
+	FString CurrentProfileName;
 
 	UPROPERTY(BlueprintReadOnly, Category = "Edge")
 	TArray<int32> Lanes;
@@ -249,6 +263,9 @@ DECLARE_MULTICAST_DELEGATE_TwoParams(FOnZGVizLaneTurnTypeChanged, int32 /*SlotIn
 
 /** 面板 → 绘制 Actor：某条边上的某条物理入口车道被改了。参数：Zone 下标、边（入口点）下标、Slot 下标、新约束。 */
 DECLARE_MULTICAST_DELEGATE_FourParams(FOnZGVizSlotTurnTypeChanged, int32 /*ZoneIndex*/, int32 /*EntryIndex*/, int32 /*SlotIndex*/, FZoneLaneSlotType /*NewType*/);
+
+/** 面板 → 绘制 Actor：用户想把某条边所在整段路的 lane profile 换成另一份。参数：Zone 下标、边下标、新 profile 的 ID。 */
+DECLARE_MULTICAST_DELEGATE_ThreeParams(FOnZGVizEdgeProfileChanged, int32 /*ZoneIndex*/, int32 /*EdgeIndex*/, FGuid /*ProfileID*/);
 
 /**
  * ULineBatchComponent 的批次布局。

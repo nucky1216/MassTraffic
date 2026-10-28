@@ -56,6 +56,7 @@ namespace
 
 		return INDEX_NONE;
 	}
+
 }
 
 AZoneGraphDrawActor::AZoneGraphDrawActor()
@@ -194,7 +195,7 @@ void AZoneGraphDrawActor::ScanIntersectionsInView()
 
 		for (const int32 ZoneIndex : VisibleIntersectionZones)
 		{
-			Renderer.SetZoneBoundaryHighlighted(Storage, ZoneIndex, true, DrawSettings, TagInfos);
+			Renderer.SetZoneBoundaryHighlighted(Storage, ZoneIndex, true, /*bIsIntersection*/ true, DrawSettings, TagInfos);
 		}
 	}
 
@@ -243,7 +244,7 @@ void AZoneGraphDrawActor::ClearScannedHighlights()
 			continue;
 		}
 
-		Renderer.SetZoneBoundaryHighlighted(Storage, ZoneIndex, false, DrawSettings, TagInfos);
+		Renderer.SetZoneBoundaryHighlighted(Storage, ZoneIndex, false, /*bIsIntersection*/ true, DrawSettings, TagInfos);
 	}
 }
 
@@ -618,6 +619,7 @@ void AZoneGraphDrawActor::ShowEdgePanel(const int32 ZoneIndex, const int32 EdgeI
 		// 车道转向也走同一个模式：面板只回传"哪条车道改成了什么"，写不写、写到哪由这里决定。
 		Panel->OnCloseRequested.AddUObject(this, &AZoneGraphDrawActor::HandleEdgePanelCloseRequested);
 		Panel->OnSlotTurnTypeChanged.AddUObject(this, &AZoneGraphDrawActor::HandleSlotTurnTypeChanged);
+		Panel->OnProfileChanged.AddUObject(this, &AZoneGraphDrawActor::HandleEdgeProfileChanged);
 		Panel->AddToViewport(EdgePanelZOrder);
 
 		EdgeListWidget = Panel;
@@ -960,6 +962,16 @@ bool AZoneGraphDrawActor::GetZoneEdges(const int32 ZoneIndex, TArray<FZGVisualiz
 				}
 			}
 
+			Edge.CurrentProfileID.Invalidate();
+			Edge.CurrentProfileName.Reset();
+			if (Snapshot != nullptr && Snapshot->LaneProfiles.IsValidIndex(Edge.EdgeIndex))
+			{
+				// 显示用的是原始 profile（未应用反向）—— 用户在下拉框里选的就是这一份。
+				const FZoneLaneProfile& RawProfile = Snapshot->LaneProfiles[Edge.EdgeIndex];
+				Edge.CurrentProfileID = RawProfile.ID;
+				Edge.CurrentProfileName = RawProfile.Name.ToString();
+			}
+
 			Edge.Slots.Reset();
 			if (Snapshot != nullptr && Snapshot->Points.IsValidIndex(Edge.EdgeIndex))
 			{
@@ -985,11 +997,21 @@ bool AZoneGraphDrawActor::GetZoneEdges(const int32 ZoneIndex, TArray<FZGVisualiz
 				{
 					FZGVisualizeSlotEntry& SlotEntry = Edge.Slots.AddDefaulted_GetRef();
 					SlotEntry.SlotIndex = SlotIndex;
+					// 显示序号从左往右数：SlotIndex 0 在车道组最右侧（profile 按 Lerp(Right, Left) 铺）。
+					SlotEntry.DisplayIndex = ForwardLaneCount - SlotIndex;
 					SlotEntry.bConfigured = LaneSlots != nullptr && LaneSlots->IsValidIndex(SlotIndex);
 					// 未配置的槽没有约束可读，先按 Straight 占位，面板会标出「未配置」。
 					SlotEntry.SlotType = SlotEntry.bConfigured ? (*LaneSlots)[SlotIndex].Type : FZoneLaneSlotType::Straight;
 					SlotEntry.LaneCount = LaneCountBySlot.FindRef(SlotIndex);
 				}
+
+				// 上面按 SlotIndex 升序建表，但 DisplayIndex 是倒序的（车道组最右侧的下标最小、编号最大），
+				// 面板照数组顺序建行就会从右往左排。这里按显示序号升序重排一次；
+				// 只影响行顺序，回写用的仍是每行自带的 SlotIndex。
+				Edge.Slots.Sort([](const FZGVisualizeSlotEntry& Lhs, const FZGVisualizeSlotEntry& Rhs)
+				{
+					return Lhs.DisplayIndex < Rhs.DisplayIndex;
+				});
 			}
 			else
 			{
@@ -1137,6 +1159,213 @@ bool AZoneGraphDrawActor::SetSlotTurnType(const int32 ZoneIndex, const int32 Ent
 	return true;
 }
 
+void AZoneGraphDrawActor::GetAvailableLaneProfiles(TArray<FGuid>& OutIDs, TArray<FString>& OutNames) const
+{
+	OutIDs.Reset();
+	OutNames.Reset();
+
+	const UZoneGraphSettings* Settings = GetDefault<UZoneGraphSettings>();
+	if (Settings == nullptr)
+	{
+		return;
+	}
+
+	for (const FZoneLaneProfile& Profile : Settings->GetLaneProfiles())
+	{
+		OutIDs.Add(Profile.ID);
+		OutNames.Add(Profile.Name.ToString());
+	}
+}
+
+bool AZoneGraphDrawActor::SetEdgeLaneProfile(const int32 ZoneIndex, const int32 EdgeIndex, const FGuid ProfileID)
+{
+	if (ZoneGraphData == nullptr)
+	{
+		return false;
+	}
+
+	const UZoneGraphSettings* Settings = GetDefault<UZoneGraphSettings>();
+	const FZoneLaneProfile* NewProfile = Settings != nullptr ? Settings->GetLaneProfileByID(ProfileID) : nullptr;
+	if (NewProfile == nullptr)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("AZoneGraphDrawActor: 找不到 ID 为 %s 的 lane profile。"), *ProfileID.ToString());
+		return false;
+	}
+
+	FScopeLock Lock(&ZoneGraphData->GetStorageLock());
+
+	TArray<FZoneShapeSnapshot>& Snapshots = ZoneGraphData->GetShapeSnapshotsMutable();
+
+	const int32 StartSnapshotIndex = FindSnapshotIndexByZone(Snapshots, ZoneIndex);
+	if (StartSnapshotIndex == INDEX_NONE)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("AZoneGraphDrawActor: zone %d 没有形状快照，无法更换 profile。"), ZoneIndex);
+		return false;
+	}
+
+	// 要改的目标集合：{快照下标, 入口下标}，用 TSet 去重。
+	TSet<TPair<int32, int32>> Targets;
+	Targets.Add(TPair<int32, int32>(StartSnapshotIndex, EdgeIndex));
+
+	// 相邻形状靠**几何端点重合**来找，不走 Storage.LaneLinks。
+	//
+	// 走 LaneLinks 的病根：它依赖上一次重建真的连上了。ConnectLanes 是 2cm 精确匹配，
+	// 断链不报错，所以只要断过一次，下一次就再也追不到邻居 —— 联动改 profile 直接失效。
+	// 而 AdjustedPoints 在烘焙时已经做过形状间端点吸附，相连形状的端点是精确重合的，
+	// 拿它做匹配与 link 通不通无关，断没断都追得到。
+	//
+	// 两跳：路口 → 与之相接的路段 → 路段另一端连接的路口。
+	constexpr double MatchTolerance = 5.0;   // cm
+
+	// 重建吃 AdjustedPoints（为空时退回 Points），匹配必须用同一份，否则坐标对不上。
+	auto GetMatchPoints = [](const FZoneShapeSnapshot& Snapshot) -> const TArray<FZoneShapePoint>&
+	{
+		return Snapshot.AdjustedPoints.Num() > 0 ? Snapshot.AdjustedPoints : Snapshot.Points;
+	};
+
+	auto ToWorld = [](const FZoneShapeSnapshot& Snapshot, const int32 PointIndex)
+	{
+		const TArray<FZoneShapePoint>& Points =
+			Snapshot.AdjustedPoints.Num() > 0 ? Snapshot.AdjustedPoints : Snapshot.Points;
+		return Snapshot.Transform.TransformPosition(Points[PointIndex].Position);
+	};
+
+	if (!GetMatchPoints(Snapshots[StartSnapshotIndex]).IsValidIndex(EdgeIndex))
+	{
+		UE_LOG(LogTemp, Warning, TEXT("AZoneGraphDrawActor: zone %d 的快照里没有入口点 %d，无法追踪相邻形状。"),
+			ZoneIndex, EdgeIndex);
+		return false;
+	}
+
+	// 第一跳：与起始入口点重合的其它形状（正常就是一条相接的路段）。
+	struct FReachedShape
+	{
+		int32 SnapshotIndex = INDEX_NONE;
+		int32 MatchedPointIndex = INDEX_NONE;
+	};
+
+	const FVector StartWorld = ToWorld(Snapshots[StartSnapshotIndex], EdgeIndex);
+
+	TArray<FReachedShape> Reached;
+	for (int32 OtherIndex = 0; OtherIndex < Snapshots.Num(); ++OtherIndex)
+	{
+		if (OtherIndex == StartSnapshotIndex)
+		{
+			continue;
+		}
+
+		const FZoneShapeSnapshot& Other = Snapshots[OtherIndex];
+		const TArray<FZoneShapePoint>& OtherPoints = GetMatchPoints(Other);
+
+		for (int32 PointIndex = 0; PointIndex < OtherPoints.Num(); ++PointIndex)
+		{
+			if (FVector::DistSquared(ToWorld(Other, PointIndex), StartWorld) > FMath::Square(MatchTolerance))
+			{
+				continue;
+			}
+
+			// 路段只有一份 profile；路口按匹配到的那个入口改。
+			const int32 EntryId = (Other.ShapeType == FZoneShapeType::Spline) ? 0 : PointIndex;
+			Targets.Add(TPair<int32, int32>(OtherIndex, EntryId));
+			Reached.Add({OtherIndex, PointIndex});
+			break;   // 一个形状只认最近的那个点，免得同形状的多个端点重复加
+		}
+	}
+
+	// 第二跳：从每条路段的**另一端**出发，找另一端连接的路口。
+	for (const FReachedShape& Hop : Reached)
+	{
+		const FZoneShapeSnapshot& Road = Snapshots[Hop.SnapshotIndex];
+		if (Road.ShapeType != FZoneShapeType::Spline)
+		{
+			continue;
+		}
+
+		const TArray<FZoneShapePoint>& RoadPoints = GetMatchPoints(Road);
+		if (RoadPoints.Num() < 2)
+		{
+			continue;
+		}
+
+		// 刚匹配上的这一端不动，用对端继续追。
+		const int32 FarEndIndex = (Hop.MatchedPointIndex == 0) ? RoadPoints.Num() - 1 : 0;
+		const FVector FarWorld = ToWorld(Road, FarEndIndex);
+
+		for (int32 OtherIndex = 0; OtherIndex < Snapshots.Num(); ++OtherIndex)
+		{
+			if (OtherIndex == Hop.SnapshotIndex || OtherIndex == StartSnapshotIndex)
+			{
+				continue;
+			}
+
+			const FZoneShapeSnapshot& Other = Snapshots[OtherIndex];
+			const TArray<FZoneShapePoint>& OtherPoints = GetMatchPoints(Other);
+
+			for (int32 PointIndex = 0; PointIndex < OtherPoints.Num(); ++PointIndex)
+			{
+				if (FVector::DistSquared(ToWorld(Other, PointIndex), FarWorld) > FMath::Square(MatchTolerance))
+				{
+					continue;
+				}
+
+				const int32 EntryId = (Other.ShapeType == FZoneShapeType::Spline) ? 0 : PointIndex;
+				Targets.Add(TPair<int32, int32>(OtherIndex, EntryId));
+				break;
+			}
+		}
+	}
+
+	// 应用：换 profile，并把路口点的 SlotTypes 调整到新的朝内车道数。
+	int32 AppliedCount = 0;
+
+	for (const TPair<int32, int32>& Target : Targets)
+	{
+		FZoneShapeSnapshot& Snapshot = Snapshots[Target.Key];
+		const int32 EntryId = Target.Value;
+
+		if (Snapshot.ShapeType == FZoneShapeType::Spline)
+		{
+			if (Snapshot.LaneProfiles.Num() == 0)
+			{
+				Snapshot.LaneProfiles.AddDefaulted();
+			}
+			Snapshot.LaneProfiles[0] = *NewProfile;
+			++AppliedCount;
+			continue;
+		}
+
+		if (!Snapshot.LaneProfiles.IsValidIndex(EntryId))
+		{
+			continue;
+		}
+
+		Snapshot.LaneProfiles[EntryId] = *NewProfile;
+
+		// 朝内车道数变了，SlotTypes 必须同步到同样条数，
+		// 否则该点会重新掉进 ZoneShapeUtilities.cpp:1257 的越界分支（不赋值也不过滤）。
+		if (Snapshot.SlotTypes.IsValidIndex(EntryId))
+		{
+			int32 ForwardLaneCount = 0;
+			for (const FZoneLaneDesc& LaneDesc : Snapshot.GetEffectiveLaneProfile(EntryId).Lanes)
+			{
+				if (LaneDesc.Direction == EZoneLaneDirection::Forward)
+				{
+					++ForwardLaneCount;
+				}
+			}
+			Snapshot.SlotTypes[EntryId].LaneSlots.SetNum(ForwardLaneCount);
+		}
+
+		++AppliedCount;
+	}
+
+	UE_LOG(LogTemp, Log,
+		TEXT("AZoneGraphDrawActor: 已把 zone %d 边 %d 所在整段路的 profile 换成「%s」，共改动 %d 个形状入口（几何追踪到 %d 个形状）。"),
+		ZoneIndex, EdgeIndex, *NewProfile->Name.ToString(), AppliedCount, Targets.Num());
+
+	return true;
+}
+
 bool AZoneGraphDrawActor::RebuildAndApplyZoneGraph()
 {
 	if (ZoneGraphData == nullptr)
@@ -1179,6 +1408,24 @@ bool AZoneGraphDrawActor::RebuildAndApplyZoneGraph()
 	RebuildModel();
 	RedrawLines();
 
+	// 如果边面板正开着，它显示的车道列表与 profile 下拉框也来自重建前的数据，
+	// 按新 storage 重填一次 —— 否则换完 profile 面板上还是旧车道。
+	if (EdgeListWidget != nullptr && SelectedZoneIndex != INDEX_NONE && SelectedEdgeIndex != INDEX_NONE)
+	{
+		TArray<FZGVisualizeEdgeEntry> Edges;
+		if (GetZoneEdges(SelectedZoneIndex, Edges))
+		{
+			for (const FZGVisualizeEdgeEntry& Edge : Edges)
+			{
+				if (Edge.EdgeIndex == SelectedEdgeIndex)
+				{
+					EdgeListWidget->SetEdge(SelectedZoneIndex, Edge);
+					break;
+				}
+			}
+		}
+	}
+
 	return true;
 }
 
@@ -1209,6 +1456,21 @@ void AZoneGraphDrawActor::HandleSlotTurnTypeChanged(const int32 ZoneIndex, const
 	}));
 }
 
+void AZoneGraphDrawActor::HandleEdgeProfileChanged(const int32 ZoneIndex, const int32 EdgeIndex, const FGuid ProfileID)
+{
+	if (!SetEdgeLaneProfile(ZoneIndex, EdgeIndex, ProfileID))
+	{
+		return;
+	}
+
+	// 与改转向同理：本函数跑在 SComboBox 的事件回调栈里，不能当场重建面板控件。
+	// 换 profile 还会改变车道数，所以 storage 与面板都必须重建。
+	GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(this, [this]()
+	{
+		RebuildAndApplyZoneGraph();
+	}));
+}
+
 void AZoneGraphDrawActor::ApplySelectionToLines(const int32 PreviousZoneIndex, const int32 PreviousEdgeIndex)
 {
 	const UZoneGraphSettings* ZoneGraphSettings = GetDefault<UZoneGraphSettings>();
@@ -1230,9 +1492,12 @@ void AZoneGraphDrawActor::ApplySelectionToLines(const int32 PreviousZoneIndex, c
 	// 先把上一次的选中恢复成普通外观。
 	if (PreviousZoneIndex != INDEX_NONE)
 	{
-		Renderer.SetZoneBoundaryHighlighted(Storage, PreviousZoneIndex, false, DrawSettings, TagInfos);
+		const FZGVisualizeZoneEntry* PreviousZone = FindZoneEntry(PreviousZoneIndex);
 
-		if (const FZGVisualizeZoneEntry* PreviousZone = FindZoneEntry(PreviousZoneIndex))
+		Renderer.SetZoneBoundaryHighlighted(Storage, PreviousZoneIndex, false,
+			PreviousZone != nullptr && PreviousZone->bIsIntersection, DrawSettings, TagInfos);
+
+		if (PreviousZone != nullptr)
 		{
 			if (const FZGVisualizeEdgeEntry* PreviousEdge = FindEdgeEntry(*PreviousZone, PreviousEdgeIndex))
 			{
@@ -1244,7 +1509,7 @@ void AZoneGraphDrawActor::ApplySelectionToLines(const int32 PreviousZoneIndex, c
 	// 再给当前选中上色。索引为 INDEX_NONE 时 Find 会返回 null，等于什么都不做。
 	if (const FZGVisualizeZoneEntry* Zone = FindZoneEntry(SelectedZoneIndex))
 	{
-		Renderer.SetZoneBoundaryHighlighted(Storage, SelectedZoneIndex, true, DrawSettings, TagInfos);
+		Renderer.SetZoneBoundaryHighlighted(Storage, SelectedZoneIndex, true, Zone->bIsIntersection, DrawSettings, TagInfos);
 
 		if (const FZGVisualizeEdgeEntry* Edge = FindEdgeEntry(*Zone, SelectedEdgeIndex))
 		{

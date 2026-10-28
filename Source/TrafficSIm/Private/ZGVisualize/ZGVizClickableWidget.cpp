@@ -10,10 +10,22 @@ void UZGVizClickableWidget::Configure(const FZGVisualizePick& InPick, const FTex
 {
 	Pick = InPick;
 
+	// 边的芯片在右上角显示序号（一级路口标记没有这个概念）。
+	// 格式交给 FormatEdgeIndexLabel()，蓝图子类重载它即可改。
+	if (Pick.Kind == EZGVisualizePickKind::Edge && EdgeIndexText != nullptr)
+	{
+		EdgeIndexText->SetText(FormatEdgeIndexLabel(Pick.EdgeIndex));
+	}
+
 	if (!InToolTip.IsEmpty())
 	{
 		SetToolTipText(InToolTip);
 	}
+}
+
+FText UZGVizClickableWidget::FormatEdgeIndexLabel_Implementation(const int32 EdgeIndex) const
+{
+	return FText::AsNumber(EdgeIndex);
 }
 
 void UZGVizClickableWidget::SetLabel(const FText& InLabel)
