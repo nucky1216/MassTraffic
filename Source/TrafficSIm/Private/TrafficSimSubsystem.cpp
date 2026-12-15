@@ -43,6 +43,12 @@ static TAutoConsoleVariable<int32> CVarTrafficAutoCalibrateVehicleLength(
 	TEXT("是否自动从静态网格体 Bounds 校准逻辑车长 (1=启用, 0=仅使用资产手填 VehicleLength)"),
 	ECVF_Default);
 
+static TAutoConsoleVariable<int32> CVarTrafficSplitCorridorAware(
+	TEXT("TrafficSim.Follow.SplitCorridorAware"),
+	1,
+	TEXT("分流同源及极近车道跟驰是否启用真实2D前向投影与2D OBB横向走廊检测 (1=启用, 0=禁用)"),
+	ECVF_Default);
+
 DEFINE_LOG_CATEGORY(LogTrafficSim);
 
 
@@ -147,6 +153,8 @@ void UTrafficSimSubsystem::Deinitialize()
 	FWorldDelegates::OnWorldInitializedActors.RemoveAll(this);
 	LaneToEntitiesMap.Empty();
 	AdjMergeLanes.Empty();
+	AdjSplitLanes.Empty();
+	AdjProximityLanes.Empty();
 	ZoneGraphStorage = nullptr;
 	mutableZoneGraphSotrage = nullptr;
 	ZoneGraphData = nullptr;
@@ -1127,124 +1135,333 @@ bool UTrafficSimSubsystem::FindFrontVehicle(int32 LaneIndex, int32 NextLaneIndex
 {
 	FrontVehicle = nullptr;
 
-	// 收集当前车道与其合并相邻车道的车辆指针
-	TArray<const FLaneVehicle*> VehiclesPtr;
-
 	const TArray<FLaneVehicle>* CurLaneVehicles = LaneToEntitiesMap.Find(LaneIndex);
-	if (CurLaneVehicles && CurLaneVehicles->Num() > 0)
+	const FLaneVehicle* CurLaneVehiclePtr = nullptr;
+	if (CurLaneVehicles)
 	{
-		VehiclesPtr.Reserve(VehiclesPtr.Num() + CurLaneVehicles->Num());
 		for (const FLaneVehicle& V : *CurLaneVehicles)
 		{
-			VehiclesPtr.Add(&V);
+			if (V.EntityHandle == CurVehicle)
+			{
+				CurLaneVehiclePtr = &V;
+				break;
+			}
 		}
 	}
-
-	// 找到当前车辆在降序序列中的位置（对于指针数组，参数类型必须是 const FLaneVehicle* const&）
-	int32 CurIndex = VehiclesPtr.IndexOfByPredicate([CurVehicle](const FLaneVehicle* const& V) {
-		return V->EntityHandle == CurVehicle;
-		});
-	if (CurIndex == INDEX_NONE)
+	if (!CurLaneVehiclePtr)
 	{
 		UE_LOG(LogTrafficSim, Warning, TEXT("FindFrontVehicle: Current vehicle not found in lane %d."), LaneIndex);
 		return false;
 	}
-	const FLaneVehicle* CurLaneVehiclePtr = VehiclesPtr[CurIndex];
 
-	
-	const TArray<int32>* AdjLanes = AdjMergeLanes.Find(LaneIndex);
-	if (AdjLanes)
+	const FMassVehicleMovementFragment& CurFrag = CurLaneVehiclePtr->VehicleMovementFragment;
+	const FVector2D CurPos2D(CurFrag.LaneLocation.Position.X, CurFrag.LaneLocation.Position.Y);
+	const FVector2D RawFwd2D(CurFrag.LaneLocation.Direction.X, CurFrag.LaneLocation.Direction.Y);
+	const FVector2D CurFwd2D = RawFwd2D.IsNearlyZero() ? FVector2D(1.0, 0.0) : RawFwd2D.GetSafeNormal();
+	const FVector2D CurRight2D(-CurFwd2D.Y, CurFwd2D.X);
+	const float CurHalfLen = FMath::Max(50.0f, CurFrag.VehicleLength * 0.5f);
+	const float CurHalfWidth = FMath::Max(40.0f, CurFrag.VehicleWidth * 0.5f);
+	const bool bSplitAware = (CVarTrafficSplitCorridorAware.GetValueOnAnyThread() != 0);
+
+	constexpr float LateralCorridorPaddingCm = 35.0f;
+	constexpr float MaxScanDistanceCm = 3500.0f;
+
+	auto Compute2DOBBProjection = [&CurPos2D, &CurFwd2D, &CurRight2D, CurHalfWidth](
+		const FMassVehicleMovementFragment& OtherFrag,
+		float& OutForwardProjCm,
+		float& OutLateralDistCm,
+		float& OutLateralThresholdCm,
+		float& OutOtherHalfLen,
+		float& OutOtherFwdExtent)
 	{
-		for (int32 AdjLane : *AdjLanes)
+		const FVector2D OtherPos2D(OtherFrag.LaneLocation.Position.X, OtherFrag.LaneLocation.Position.Y);
+		const FVector2D Delta = OtherPos2D - CurPos2D;
+		OutForwardProjCm = FVector2D::DotProduct(Delta, CurFwd2D);
+		OutLateralDistCm = FMath::Abs(FVector2D::DotProduct(Delta, CurRight2D));
+
+		const FVector2D RawOtherFwd(OtherFrag.LaneLocation.Direction.X, OtherFrag.LaneLocation.Direction.Y);
+		const FVector2D OtherFwd2D = RawOtherFwd.IsNearlyZero() ? CurFwd2D : RawOtherFwd.GetSafeNormal();
+		const FVector2D OtherRight2D(-OtherFwd2D.Y, OtherFwd2D.X);
+
+		OutOtherHalfLen = FMath::Max(50.0f, OtherFrag.VehicleLength * 0.5f);
+		const float OtherHalfWidth = FMath::Max(40.0f, OtherFrag.VehicleWidth * 0.5f);
+		const float OtherLatExtent = FMath::Abs(FVector2D::DotProduct(OtherFwd2D, CurRight2D)) * OutOtherHalfLen
+			+ FMath::Abs(FVector2D::DotProduct(OtherRight2D, CurRight2D)) * OtherHalfWidth;
+		OutOtherFwdExtent = FMath::Abs(FVector2D::DotProduct(OtherFwd2D, CurFwd2D)) * OutOtherHalfLen
+			+ FMath::Abs(FVector2D::DotProduct(OtherRight2D, CurFwd2D)) * OtherHalfWidth;
+		OutLateralThresholdCm = CurHalfWidth + OtherLatExtent + LateralCorridorPaddingCm;
+	};
+
+	const FLaneVehicle* BestCurFront = nullptr;
+	float BestCurGapCm = FLT_MAX;
+
+	auto TryUpdateBestCur = [&BestCurFront, &BestCurGapCm](const FLaneVehicle* Candidate, const float GapCm)
+	{
+		if (!BestCurFront || GapCm < BestCurGapCm)
 		{
-			const TArray<FLaneVehicle>* AdjLaneVehicles = LaneToEntitiesMap.Find(AdjLane);
-			if (!AdjLaneVehicles || AdjLaneVehicles->Num() == 0)
+			BestCurFront = Candidate;
+			BestCurGapCm = GapCm;
+		}
+	};
+
+	// 1. 同车道前车（优先按已行驶弧长 DistanceAlongLane 判前后，等值时回退 LeftDistance）
+	if (CurLaneVehicles)
+	{
+		for (const FLaneVehicle& V : *CurLaneVehicles)
+		{
+			if (V.EntityHandle == CurVehicle)
 			{
 				continue;
 			}
-			VehiclesPtr.Reserve(VehiclesPtr.Num() + AdjLaneVehicles->Num());
+			const FMassVehicleMovementFragment& OtherFrag = V.VehicleMovementFragment;
+			const float DistDiff = OtherFrag.LaneLocation.DistanceAlongLane - CurFrag.LaneLocation.DistanceAlongLane;
+			const float LeftDiff = CurFrag.LeftDistance - OtherFrag.LeftDistance;
+			const bool bAhead = (DistDiff > KINDA_SMALL_NUMBER)
+				|| (FMath::Abs(DistDiff) <= KINDA_SMALL_NUMBER && LeftDiff > KINDA_SMALL_NUMBER);
+			if (!bAhead)
+			{
+				continue;
+			}
+			const float OtherHalfLen = FMath::Max(50.0f, OtherFrag.VehicleLength * 0.5f);
+			const float ArcDist = (DistDiff > KINDA_SMALL_NUMBER) ? DistDiff : LeftDiff;
+			const float ArcGap = ArcDist - (CurHalfLen + OtherHalfLen);
+			TryUpdateBestCur(&V, ArcGap);
+		}
+	}
+
+	// 2. 分流同源 / 极近平行车道（消除短/长分支 LeftDistance 反转，改用 2D OBB 投影走廊判前车）
+	if (bSplitAware)
+	{
+		auto ScanCorridorSiblings = [&](const TArray<int32>* SiblingLanes)
+		{
+			if (!SiblingLanes)
+			{
+				return;
+			}
+			for (const int32 SiblingLane : *SiblingLanes)
+			{
+				if (SiblingLane == LaneIndex)
+				{
+					continue;
+				}
+				const TArray<FLaneVehicle>* SiblingVehs = LaneToEntitiesMap.Find(SiblingLane);
+				if (!SiblingVehs || SiblingVehs->IsEmpty())
+				{
+					continue;
+				}
+				for (const FLaneVehicle& V : *SiblingVehs)
+				{
+					if (V.EntityHandle == CurVehicle)
+					{
+						continue;
+					}
+					const FMassVehicleMovementFragment& OtherFrag = V.VehicleMovementFragment;
+					float ForwardProjCm = 0.0f, LateralDistCm = 0.0f, LateralThreshCm = 0.0f, OtherHalfLen = 0.0f, OtherFwdExtent = 0.0f;
+					Compute2DOBBProjection(OtherFrag, ForwardProjCm, LateralDistCm, LateralThreshCm, OtherHalfLen, OtherFwdExtent);
+
+					if (LateralDistCm > LateralThreshCm || ForwardProjCm > MaxScanDistanceCm)
+					{
+						continue;
+					}
+
+					bool bAhead = false;
+					if (ForwardProjCm > 10.0f)
+					{
+						bAhead = true;
+					}
+					else if (FMath::Abs(ForwardProjCm) <= 10.0f)
+					{
+						// 几乎并排在分流口：先按已行驶弧长破缺，仍相等时按 Entity Index 确定性破缺防止互让死锁
+						const float DistDiff = OtherFrag.LaneLocation.DistanceAlongLane - CurFrag.LaneLocation.DistanceAlongLane;
+						if (DistDiff > 1.0f)
+						{
+							bAhead = true;
+						}
+						else if (FMath::Abs(DistDiff) <= 1.0f && V.EntityHandle.Index < CurVehicle.Index)
+						{
+							bAhead = true;
+						}
+					}
+					if (!bAhead)
+					{
+						continue;
+					}
+
+					const float GapCm = ForwardProjCm - CurHalfLen - OtherFwdExtent;
+					TryUpdateBestCur(&V, GapCm);
+				}
+			}
+		};
+
+		ScanCorridorSiblings(AdjSplitLanes.Find(LaneIndex));
+		ScanCorridorSiblings(AdjProximityLanes.Find(LaneIndex));
+	}
+
+	// 3. 合流相邻车道（终点汇聚：以 LeftDistance 剩余距离对齐交汇点，兼顾物理前向投影）
+	if (const TArray<int32>* AdjLanes = AdjMergeLanes.Find(LaneIndex))
+	{
+		for (const int32 AdjLane : *AdjLanes)
+		{
+			if (AdjLane == LaneIndex)
+			{
+				continue;
+			}
+			const TArray<FLaneVehicle>* AdjLaneVehicles = LaneToEntitiesMap.Find(AdjLane);
+			if (!AdjLaneVehicles || AdjLaneVehicles->IsEmpty())
+			{
+				continue;
+			}
 			for (const FLaneVehicle& V : *AdjLaneVehicles)
 			{
-				
-				FVector PosVector = V.VehicleMovementFragment.LaneLocation.Position-CurLaneVehiclePtr->VehicleMovementFragment.LaneLocation.Position;
-				FVector CurVehRight = FVector::CrossProduct(CurLaneVehiclePtr->VehicleMovementFragment.LaneLocation.Direction, CurLaneVehiclePtr->VehicleMovementFragment.LaneLocation.Up).GetSafeNormal();
-				//横向距离小于130才算合并车道的前车
-				if(abs(PosVector.Dot(CurVehRight)) <= 180.f)
-					VehiclesPtr.Add(&V);
+				if (V.EntityHandle == CurVehicle)
+				{
+					continue;
+				}
+				const FMassVehicleMovementFragment& OtherFrag = V.VehicleMovementFragment;
+				float ForwardProjCm = 0.0f, LateralDistCm = 0.0f, LateralThreshCm = 0.0f, OtherHalfLen = 0.0f, OtherFwdExtent = 0.0f;
+				Compute2DOBBProjection(OtherFrag, ForwardProjCm, LateralDistCm, LateralThreshCm, OtherHalfLen, OtherFwdExtent);
+
+				if (LateralDistCm > LateralThreshCm || ForwardProjCm > MaxScanDistanceCm)
+				{
+					continue;
+				}
+
+				const float LeftDiff = CurFrag.LeftDistance - OtherFrag.LeftDistance;
+				if (LeftDiff < -10.0f && ForwardProjCm <= 10.0f)
+				{
+					continue;
+				}
+				const bool bAhead = (LeftDiff > KINDA_SMALL_NUMBER) || (ForwardProjCm > 10.0f);
+				if (!bAhead)
+				{
+					continue;
+				}
+
+				float MergeGap = LeftDiff - (CurHalfLen + OtherHalfLen);
+				if (ForwardProjCm > 0.0f)
+				{
+					const float ProjGap = ForwardProjCm - CurHalfLen - OtherFwdExtent;
+					MergeGap = FMath::Min(MergeGap, ProjGap);
+				}
+				TryUpdateBestCur(&V, MergeGap);
 			}
 		}
 	}
 
-	// 合并场景下按剩余距离 LeftDistance 降序排序（剩余距离越大越靠前）
-	VehiclesPtr.Sort([](const FLaneVehicle& A, const FLaneVehicle& B) {
-		return A.VehicleMovementFragment.LeftDistance > B.VehicleMovementFragment.LeftDistance;
-		});
-
-	// 找到当前车辆在降序序列中的位置
-	CurIndex = VehiclesPtr.IndexOfByPredicate([CurVehicle](const FLaneVehicle* const& V) {
-		return V->EntityHandle == CurVehicle;
-		});
-
-
-	if (CurIndex == INDEX_NONE)
+	if (BestCurFront)
 	{
-		UE_LOG(LogTrafficSim, Warning, TEXT("FindFrontVehicle: Current vehicle not found in merged list for lane %d."), LaneIndex);
-		return false;
+		FrontVehicle = &BestCurFront->VehicleMovementFragment;
+		return false; // 不是当前车道（含邻接走廊）第一辆
 	}
 
-	// 当前车道集合中是否存在前车（降序下标更大表示更靠前）
-	if (CurIndex < VehiclesPtr.Num() - 1)
-	{
-		FrontVehicle = &VehiclesPtr[CurIndex + 1]->VehicleMovementFragment; // 指向原数据
-		return false; // 不是第一辆
-	}
-
-	// 当前是集合中的最靠前车辆，检查下一车道及其合并相邻
+	// 4. 当前是本段第一辆车，跨车道前瞻 NextLane 及其分流/极近/合流邻接车道
 	if (NextLaneIndex < 0)
 	{
 		return false;
 	}
 
 	const FLaneVehicle* NextHead = nullptr;
+	float BestNextGapCm = FLT_MAX;
 
-	auto ConsiderLaneHeadByLeftDist = [&NextHead](const TArray<FLaneVehicle>* LaneVehicles)
+	auto TryUpdateNextHead = [&NextHead, &BestNextGapCm](const FLaneVehicle* Candidate, const float GapCm)
+	{
+		if (!NextHead || GapCm < BestNextGapCm)
 		{
-			if (!LaneVehicles || LaneVehicles->Num() == 0) return;
+			NextHead = Candidate;
+			BestNextGapCm = GapCm;
+		}
+	};
 
-			// 在该车道中选择 LeftDistance 最大的作为“队头”
-			const FLaneVehicle* Candidate = &(*LaneVehicles)[0];
-			for (const FLaneVehicle& V : *LaneVehicles)
+	if (const TArray<FLaneVehicle>* NextVehicles = LaneToEntitiesMap.Find(NextLaneIndex))
+	{
+		for (const FLaneVehicle& V : *NextVehicles)
+		{
+			const FMassVehicleMovementFragment& OtherFrag = V.VehicleMovementFragment;
+			const float OtherHalfLen = FMath::Max(50.0f, OtherFrag.VehicleLength * 0.5f);
+			const float EntryGap = CurFrag.LeftDistance + OtherFrag.LaneLocation.DistanceAlongLane - (CurHalfLen + OtherHalfLen);
+			TryUpdateNextHead(&V, EntryGap);
+		}
+	}
+
+	if (bSplitAware)
+	{
+		auto ScanNextSplitCorridor = [&](const TArray<int32>* NextSiblings)
+		{
+			if (!NextSiblings)
 			{
-				if (V.VehicleMovementFragment.LeftDistance > Candidate->VehicleMovementFragment.LeftDistance)
-				{
-					Candidate = &V;
-				}
+				return;
 			}
-
-			if (!NextHead || Candidate->VehicleMovementFragment.LeftDistance > NextHead->VehicleMovementFragment.LeftDistance)
+			for (const int32 SiblingLane : *NextSiblings)
 			{
-				NextHead = Candidate;
+				if (SiblingLane == NextLaneIndex)
+				{
+					continue;
+				}
+				const TArray<FLaneVehicle>* SiblingVehs = LaneToEntitiesMap.Find(SiblingLane);
+				if (!SiblingVehs || SiblingVehs->IsEmpty())
+				{
+					continue;
+				}
+				for (const FLaneVehicle& V : *SiblingVehs)
+				{
+					const FMassVehicleMovementFragment& OtherFrag = V.VehicleMovementFragment;
+					float ForwardProjCm = 0.0f, LateralDistCm = 0.0f, LateralThreshCm = 0.0f, OtherHalfLen = 0.0f, OtherFwdExtent = 0.0f;
+					Compute2DOBBProjection(OtherFrag, ForwardProjCm, LateralDistCm, LateralThreshCm, OtherHalfLen, OtherFwdExtent);
+
+					if (LateralDistCm > LateralThreshCm || ForwardProjCm <= -OtherHalfLen || ForwardProjCm > MaxScanDistanceCm)
+					{
+						continue;
+					}
+
+					const float ArcEntryGap = CurFrag.LeftDistance + OtherFrag.LaneLocation.DistanceAlongLane - (CurHalfLen + OtherHalfLen);
+					const float GeomGap = ForwardProjCm - CurHalfLen - OtherFwdExtent;
+					TryUpdateNextHead(&V, FMath::Min(ArcEntryGap, GeomGap));
+				}
 			}
 		};
 
-	ConsiderLaneHeadByLeftDist(LaneToEntitiesMap.Find(NextLaneIndex));
+		ScanNextSplitCorridor(AdjSplitLanes.Find(NextLaneIndex));
+		ScanNextSplitCorridor(AdjProximityLanes.Find(NextLaneIndex));
+	}
 
 	if (const TArray<int32>* NextAdjLanes = AdjMergeLanes.Find(NextLaneIndex))
 	{
-		for (int32 AdjLane : *NextAdjLanes)
+		for (const int32 AdjLane : *NextAdjLanes)
 		{
-			ConsiderLaneHeadByLeftDist(LaneToEntitiesMap.Find(AdjLane));
+			if (AdjLane == NextLaneIndex)
+			{
+				continue;
+			}
+			const TArray<FLaneVehicle>* AdjVehs = LaneToEntitiesMap.Find(AdjLane);
+			if (!AdjVehs || AdjVehs->IsEmpty())
+			{
+				continue;
+			}
+			for (const FLaneVehicle& V : *AdjVehs)
+			{
+				const FMassVehicleMovementFragment& OtherFrag = V.VehicleMovementFragment;
+				float ForwardProjCm = 0.0f, LateralDistCm = 0.0f, LateralThreshCm = 0.0f, OtherHalfLen = 0.0f, OtherFwdExtent = 0.0f;
+				Compute2DOBBProjection(OtherFrag, ForwardProjCm, LateralDistCm, LateralThreshCm, OtherHalfLen, OtherFwdExtent);
+
+				if (LateralDistCm > LateralThreshCm || ForwardProjCm <= 0.0f || ForwardProjCm > 2500.0f)
+				{
+					continue;
+				}
+
+				const float GeomGap = ForwardProjCm - CurHalfLen - OtherFwdExtent;
+				TryUpdateNextHead(&V, GeomGap);
+			}
 		}
 	}
 
 	if (!NextHead)
 	{
-		// 下一段没有车辆，当前为第一辆
+		// 下一段及相邻走廊没有车辆，当前为第一辆
 		return true;
 	}
 
-	FrontVehicle = &NextHead->VehicleMovementFragment; // 指向原数据
-	return true; // 当前为第一辆（下一段存在前车信息）
+	FrontVehicle = &NextHead->VehicleMovementFragment;
+	return true;
 }
 
 //返回true则需要执行避让等操作
@@ -1316,30 +1533,150 @@ bool UTrafficSimSubsystem::WaitForMergeVehilce(FMassVehicleMovementFragment* Cur
 		return true;
 }
 
+bool UTrafficSimSubsystem::AreLanesSplittingSiblings(const int32 LaneA, const int32 LaneB) const
+{
+	if (LaneA == LaneB || LaneA < 0 || LaneB < 0)
+	{
+		return false;
+	}
+	if (const TArray<int32>* Splits = AdjSplitLanes.Find(LaneA); Splits && Splits->Contains(LaneB))
+	{
+		return true;
+	}
+	if (const TArray<int32>* Prox = AdjProximityLanes.Find(LaneA); Prox && Prox->Contains(LaneB))
+	{
+		return true;
+	}
+	return false;
+}
+
 void UTrafficSimSubsystem::CollectAdjMergeLanes()
 {
 	AdjMergeLanes.Empty();
+	AdjSplitLanes.Empty();
+	AdjProximityLanes.Empty();
 	if (!ZoneGraphStorage)
 	{
 		UE_LOG(LogTrafficSim, Warning, TEXT("Failed to Get ZoneGraphStorage when CollectAdjMergeLanes!"));
 		return;
 	}
-	int32 LaneCount = ZoneGraphStorage->Lanes.Num();
+
+	const int32 LaneCount = ZoneGraphStorage->Lanes.Num();
 	for (int32 i = 0; i < LaneCount; i++)
 	{
 		const FZoneLaneData& Lane = ZoneGraphStorage->Lanes[i];
-		TArray<int32> AdjMergeLaneArr;
 		for (int32 j = Lane.LinksBegin; j < Lane.LinksEnd; j++)
 		{
 			const FZoneLaneLinkData& Link = ZoneGraphStorage->LaneLinks[j];
-			if (Link.HasFlags(EZoneLaneLinkFlags::Merging)|| Link.HasFlags(EZoneLaneLinkFlags::Splitting))
+			if (Link.HasFlags(EZoneLaneLinkFlags::Merging))
 			{
-				AdjMergeLaneArr.Add(Link.DestLaneIndex);
+				AdjMergeLanes.FindOrAdd(i).AddUnique(Link.DestLaneIndex);
+			}
+			if (Link.HasFlags(EZoneLaneLinkFlags::Splitting))
+			{
+				AdjSplitLanes.FindOrAdd(i).AddUnique(Link.DestLaneIndex);
 			}
 		}
-		if (AdjMergeLaneArr.Num() != 0)
+	}
+
+	// 同 Zone 几何邻近扫描：识别起点/终点/中段极近 (< 220cm) 且同向的车道对，补全无 ZoneGraph 显式链路标记或分支接近区
+	constexpr double ProximityThreshSq = 220.0 * 220.0;
+	for (const FZoneData& ZoneData : ZoneGraphStorage->Zones)
+	{
+		for (int32 LaneA = ZoneData.LanesBegin; LaneA < ZoneData.LanesEnd; ++LaneA)
 		{
-			AdjMergeLanes.Add(i, AdjMergeLaneArr);
+			if (!ZoneGraphStorage->Lanes.IsValidIndex(LaneA))
+			{
+				continue;
+			}
+			const FZoneLaneData& DataA = ZoneGraphStorage->Lanes[LaneA];
+			const int32 CountA = DataA.PointsEnd - DataA.PointsBegin;
+			if (CountA < 2
+				|| !ZoneGraphStorage->LanePoints.IsValidIndex(DataA.PointsEnd - 1)
+				|| !ZoneGraphStorage->LaneTangentVectors.IsValidIndex(DataA.PointsEnd - 1))
+			{
+				continue;
+			}
+
+			const FVector StartPosA = ZoneGraphStorage->LanePoints[DataA.PointsBegin];
+			const FVector EndPosA = ZoneGraphStorage->LanePoints[DataA.PointsEnd - 1];
+			const FVector2D StartDirA = FVector2D(ZoneGraphStorage->LaneTangentVectors[DataA.PointsBegin]).GetSafeNormal();
+			const FVector2D EndDirA = FVector2D(ZoneGraphStorage->LaneTangentVectors[DataA.PointsEnd - 1]).GetSafeNormal();
+
+			for (int32 LaneB = LaneA + 1; LaneB < ZoneData.LanesEnd; ++LaneB)
+			{
+				if (!ZoneGraphStorage->Lanes.IsValidIndex(LaneB))
+				{
+					continue;
+				}
+				const FZoneLaneData& DataB = ZoneGraphStorage->Lanes[LaneB];
+				const int32 CountB = DataB.PointsEnd - DataB.PointsBegin;
+				if (CountB < 2
+					|| !ZoneGraphStorage->LanePoints.IsValidIndex(DataB.PointsEnd - 1)
+					|| !ZoneGraphStorage->LaneTangentVectors.IsValidIndex(DataB.PointsEnd - 1))
+				{
+					continue;
+				}
+
+				const FVector StartPosB = ZoneGraphStorage->LanePoints[DataB.PointsBegin];
+				const FVector EndPosB = ZoneGraphStorage->LanePoints[DataB.PointsEnd - 1];
+				const FVector2D StartDirB = FVector2D(ZoneGraphStorage->LaneTangentVectors[DataB.PointsBegin]).GetSafeNormal();
+				const FVector2D EndDirB = FVector2D(ZoneGraphStorage->LaneTangentVectors[DataB.PointsEnd - 1]).GetSafeNormal();
+
+				bool bSplitOrMergeRecorded = false;
+				if (FVector::DistSquared2D(StartPosA, StartPosB) < ProximityThreshSq
+					&& FVector2D::DotProduct(StartDirA, StartDirB) > 0.3)
+				{
+					AdjSplitLanes.FindOrAdd(LaneA).AddUnique(LaneB);
+					AdjSplitLanes.FindOrAdd(LaneB).AddUnique(LaneA);
+					bSplitOrMergeRecorded = true;
+				}
+
+				if (FVector::DistSquared2D(EndPosA, EndPosB) < ProximityThreshSq
+					&& FVector2D::DotProduct(EndDirA, EndDirB) > 0.3)
+				{
+					AdjMergeLanes.FindOrAdd(LaneA).AddUnique(LaneB);
+					AdjMergeLanes.FindOrAdd(LaneB).AddUnique(LaneA);
+					bSplitOrMergeRecorded = true;
+				}
+
+				if (bSplitOrMergeRecorded)
+				{
+					continue;
+				}
+
+				const TArray<int32>* ExistingSplits = AdjSplitLanes.Find(LaneA);
+				const TArray<int32>* ExistingMerges = AdjMergeLanes.Find(LaneA);
+				if ((ExistingSplits && ExistingSplits->Contains(LaneB))
+					|| (ExistingMerges && ExistingMerges->Contains(LaneB)))
+				{
+					continue;
+				}
+
+				bool bCloseCorridor = false;
+				for (int32 ia = DataA.PointsBegin; ia < DataA.PointsEnd && !bCloseCorridor; ++ia)
+				{
+					const FVector PA = ZoneGraphStorage->LanePoints[ia];
+					const FVector2D DirA = FVector2D(ZoneGraphStorage->LaneTangentVectors[ia]).GetSafeNormal();
+					for (int32 ib = DataB.PointsBegin; ib < DataB.PointsEnd; ++ib)
+					{
+						if (FVector::DistSquared2D(PA, ZoneGraphStorage->LanePoints[ib]) < ProximityThreshSq)
+						{
+							const FVector2D DirB = FVector2D(ZoneGraphStorage->LaneTangentVectors[ib]).GetSafeNormal();
+							if (FVector2D::DotProduct(DirA, DirB) > 0.25)
+							{
+								bCloseCorridor = true;
+								break;
+							}
+						}
+					}
+				}
+				if (bCloseCorridor)
+				{
+					AdjProximityLanes.FindOrAdd(LaneA).AddUnique(LaneB);
+					AdjProximityLanes.FindOrAdd(LaneB).AddUnique(LaneA);
+				}
+			}
 		}
 	}
 }

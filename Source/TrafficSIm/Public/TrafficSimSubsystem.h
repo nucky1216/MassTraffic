@@ -218,6 +218,7 @@ public:
 	bool FindFrontVehicle(int32 LaneIndex, int32 NextLaneIndex, FMassEntityHandle CurVehicle, const FMassVehicleMovementFragment*& FrontVehicle);
 	bool WaitForMergeVehilce(FMassVehicleMovementFragment* CurVehicle, const FMassVehicleMovementFragment*& AheadVehicle);
 	void CollectAdjMergeLanes();
+	bool AreLanesSplittingSiblings(int32 LaneA, int32 LaneB) const;
 
 	void InitializeLaneToEntitiesMap();
 	void CollectLaneVehicles(FMassEntityHandle EntityHandle, const FMassVehicleMovementFragment& VehicleFragment);
@@ -266,6 +267,8 @@ public:
 	AZoneGraphData* ZoneGraphData = nullptr;
 
 	TMap<int32, TArray<int32>> AdjMergeLanes;
+	TMap<int32, TArray<int32>> AdjSplitLanes;
+	TMap<int32, TArray<int32>> AdjProximityLanes;
 	TMap<int32, TArray<FLaneVehicle>> LaneToEntitiesMap;
 	TArray<FIntersectionConflictPair> IntersectionConflicts;
 	TMap<int32, TArray<int32>> LaneToConflictIndices;

@@ -838,6 +838,39 @@ bool FTrafficSimConflictTableAndOBBTest::RunTest(const FString& Parameters)
 	const bool R1 = FIntersectionConflictSolver::ShouldVehicleYieldDeterministic(1337, 10, 20, 3, 0.5f);
 	const bool R2 = FIntersectionConflictSolver::ShouldVehicleYieldDeterministic(1337, 10, 20, 3, 0.5f);
 	TestEqual(TEXT("Deterministic hash gives identical decision across calls"), R1, R2);
+
+	// 同入口边不同槽位交叉应进入冲突表；同入口边同源槽位分流应跳过冲突表（交由分流跟驰走廊处理）
+	{
+		FZoneGraphStorage SameEntryStorage;
+		FZoneData& Zone = SameEntryStorage.Zones.AddDefaulted_GetRef();
+		Zone.LanesBegin = 0;
+		Zone.LanesEnd = 3;
+
+		// Lane 0 (Entry=0, Slot=0) 与 Lane 1 (Entry=0, Slot=1) 交于原点
+		AddSimpleTestLane(SameEntryStorage, 0, FVector(-1000.0, 200.0, 0.0), FVector(1000.0, -200.0, 0.0), 0, 2);
+		SameEntryStorage.Lanes[0].SourceSlotIndex = 0;
+		SameEntryStorage.Lanes[0].TurnType = FZoneLaneSlotType::Straight;
+
+		AddSimpleTestLane(SameEntryStorage, 0, FVector(-1000.0, -200.0, 0.0), FVector(1000.0, 200.0, 0.0), 0, 1);
+		SameEntryStorage.Lanes[1].SourceSlotIndex = 1;
+		SameEntryStorage.Lanes[1].TurnType = FZoneLaneSlotType::LeftTurn;
+
+		// Lane 2 与 Lane 0 同 Entry=0 且同 Slot=0（分流）
+		AddSimpleTestLane(SameEntryStorage, 0, FVector(-1000.0, 200.0, 0.0), FVector(1000.0, 600.0, 0.0), 0, 3);
+		SameEntryStorage.Lanes[2].SourceSlotIndex = 0;
+		SameEntryStorage.Lanes[2].TurnType = FZoneLaneSlotType::RightTurn;
+
+		TArray<FIntersectionConflictPair> SameEntryConflicts;
+		TMap<int32, TArray<int32>> SameEntryLaneMap;
+		const int32 SameEntryCount = FIntersectionConflictSolver::BuildConflictTable(SameEntryStorage, SameEntryConflicts, SameEntryLaneMap, &FakePolygonSnap);
+		TestEqual(TEXT("Same-entry cross-slot intersection produces 1 conflict and skips same-slot split"), SameEntryCount, 1);
+		if (SameEntryCount == 1)
+		{
+			TestTrue(TEXT("Conflict pair links Slot 0 (Lane 0) and Slot 1 (Lane 1)"),
+				(SameEntryConflicts[0].LaneA == 0 && SameEntryConflicts[0].LaneB == 1)
+				|| (SameEntryConflicts[0].LaneA == 1 && SameEntryConflicts[0].LaneB == 0));
+		}
+	}
 	return true;
 }
 

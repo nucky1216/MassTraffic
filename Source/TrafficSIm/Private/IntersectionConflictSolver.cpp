@@ -259,7 +259,8 @@ int32 FIntersectionConflictSolver::BuildConflictTable(
 					continue;
 				}
 				const FZoneLaneData& DataB = Storage.Lanes[LaneB];
-				if (DataA.StartEntryId == DataB.StartEntryId)
+				// 同入口边同源槽位的分流由分流跟驰走廊接管；同边不同槽位之间的交叉/合流仍纳入路口冲突仲裁
+				if (DataA.StartEntryId == DataB.StartEntryId && DataA.SourceSlotIndex == DataB.SourceSlotIndex)
 				{
 					continue;
 				}

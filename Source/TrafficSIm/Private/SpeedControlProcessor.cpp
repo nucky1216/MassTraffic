@@ -453,21 +453,35 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 				float RealFrontGapCm = FLT_MAX;
 				if (RealFront)
 				{
-					const FVector FrontRearPos = RealFront->LaneLocation.Position
-						- RealFront->LaneLocation.Direction * (RealFront->VehicleLength * 0.5f);
-					const FVector SelfFrontPos = VM.LaneLocation.Position
-						+ VM.LaneLocation.Direction * (VM.VehicleLength * 0.5f);
-					float ForwardGapCm = FVector::DotProduct(VM.LaneLocation.Direction, FrontRearPos - SelfFrontPos);
-					if (RealFront->LaneLocation.LaneHandle.Index == VM.LaneLocation.LaneHandle.Index)
+					const FVector2D SelfPos2D(VM.LaneLocation.Position.X, VM.LaneLocation.Position.Y);
+					const FVector2D RawSelfFwd2D(VM.LaneLocation.Direction.X, VM.LaneLocation.Direction.Y);
+					const FVector2D SelfFwd2D = RawSelfFwd2D.IsNearlyZero() ? FVector2D(1.0, 0.0) : RawSelfFwd2D.GetSafeNormal();
+
+					const FVector2D OtherPos2D(RealFront->LaneLocation.Position.X, RealFront->LaneLocation.Position.Y);
+					const FVector2D RawOtherFwd2D(RealFront->LaneLocation.Direction.X, RealFront->LaneLocation.Direction.Y);
+					const FVector2D OtherFwd2D = RawOtherFwd2D.IsNearlyZero() ? SelfFwd2D : RawOtherFwd2D.GetSafeNormal();
+					const FVector2D OtherRight2D(-OtherFwd2D.Y, OtherFwd2D.X);
+
+					const float SelfHalfLen = FMath::Max(50.0f, VM.VehicleLength * 0.5f);
+					const float OtherHalfLen = FMath::Max(50.0f, RealFront->VehicleLength * 0.5f);
+					const float OtherHalfWidth = FMath::Max(40.0f, RealFront->VehicleWidth * 0.5f);
+					const float OtherFwdExtent = FMath::Abs(FVector2D::DotProduct(OtherFwd2D, SelfFwd2D)) * OtherHalfLen
+						+ FMath::Abs(FVector2D::DotProduct(OtherRight2D, SelfFwd2D)) * OtherHalfWidth;
+
+					float ForwardGapCm = FVector2D::DotProduct(SelfFwd2D, OtherPos2D - SelfPos2D) - SelfHalfLen - OtherFwdExtent;
+					const int32 RealFrontLaneIdx = RealFront->LaneLocation.LaneHandle.Index;
+					if (RealFrontLaneIdx == VM.LaneLocation.LaneHandle.Index)
 					{
 						const float ArcGapCm = (RealFront->LaneLocation.DistanceAlongLane - VM.LaneLocation.DistanceAlongLane)
-							- 0.5f * (VM.VehicleLength + RealFront->VehicleLength);
+							- (SelfHalfLen + OtherHalfLen);
 						ForwardGapCm = FMath::Min(ForwardGapCm, ArcGapCm);
 					}
-					else if (RealFront->LaneLocation.LaneHandle.Index == VM.NextLane && VM.NextLane != INDEX_NONE)
+					else if (VM.NextLane != INDEX_NONE
+						&& (RealFrontLaneIdx == VM.NextLane
+							|| TrafficSimSubsystem->AreLanesSplittingSiblings(VM.NextLane, RealFrontLaneIdx)))
 					{
 						const float CrossLaneGapCm = VM.LeftDistance + RealFront->LaneLocation.DistanceAlongLane
-							- 0.5f * (VM.VehicleLength + RealFront->VehicleLength);
+							- (SelfHalfLen + OtherHalfLen);
 						ForwardGapCm = FMath::Min(ForwardGapCm, CrossLaneGapCm);
 					}
 					RealFrontGapCm = ForwardGapCm;
