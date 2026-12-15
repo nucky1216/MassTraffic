@@ -12,6 +12,7 @@
 #include "MassCommands.h" // added for deferred create command
 #include "MassRepresentationFragments.h" // for representation fragment if needed
 #include "MassRepresentationSubsystem.h"
+#include "VehicleMovementProcessor.h"
 
 UDynamicSpawnProcessor::UDynamicSpawnProcessor() :EntityQuery(*this)
 {
@@ -262,7 +263,13 @@ void UDynamicSpawnProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 					MoveFrag.FreezeTime = 0.0f;
 					MoveFrag.SignalWaitTime = 0.0f;
 					MoveFrag.bWaitingForSignal = false;
-					TransformFrag.SetTransform(FTransform(LaneLoc.Direction.ToOrientationQuat(), LaneLoc.Position));
+					MoveFrag.PrevLane = INDEX_NONE;
+					MoveFrag.PrevLaneLength = 0.0f;
+					MoveFrag.bHasVisualTransform = false;
+					const FQuat InitRot = UVehicleMovementProcessor::MakeLaneOrientation(
+						UVehicleMovementProcessor::GetSafeLaneForward(LaneLoc),
+						UVehicleMovementProcessor::GetSafeLaneUp(LaneLoc));
+					TransformFrag.SetTransform(FTransform(InitRot, LaneLoc.Position));
 					MoveFrag.VehicleHandle = NewEntities[i];
 
 					const FZoneLaneData& LaneData = WeakTrafficSim->ZoneGraphStorage->Lanes[LaneLoc.LaneHandle.Index];

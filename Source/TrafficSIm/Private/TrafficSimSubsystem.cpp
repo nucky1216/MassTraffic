@@ -30,6 +30,7 @@
 #include "IntersectionConflictSolver.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "RoadTrafficEditSubsystem.h"
+#include "VehicleMovementProcessor.h"
 
 static TAutoConsoleVariable<int32> CVarTrafficManagedSpawningEnable(
 	TEXT("TrafficSim.ManagedSpawn.Enable"),
@@ -430,7 +431,10 @@ void UTrafficSimSubsystem::FillVehsOnLane(TArray<int32> LaneIndice, TArray<float
 					FTransformFragment& TransformFrag = System.GetFragmentDataChecked<FTransformFragment>(Entity);
 					FMassVehicleMovementFragment& MovementFrag = System.GetFragmentDataChecked<FMassVehicleMovementFragment>(Entity);
 
-					FTransform T(FRotationMatrix::MakeFromX(VehInfos[i].LaneLocation.Direction).ToQuat(),VehInfos[i].LaneLocation.Position);
+					const FQuat InitRot = UVehicleMovementProcessor::MakeLaneOrientation(
+						UVehicleMovementProcessor::GetSafeLaneForward(VehInfos[i].LaneLocation),
+						UVehicleMovementProcessor::GetSafeLaneUp(VehInfos[i].LaneLocation));
+					FTransform T(InitRot, VehInfos[i].LaneLocation.Position);
 					TransformFrag.SetTransform(T);
 
 					RegisterVehPlateID(VehInfos[i].VehID, Entity);
@@ -458,6 +462,9 @@ void UTrafficSimSubsystem::FillVehsOnLane(TArray<int32> LaneIndice, TArray<float
 					MovementFrag.FreezeTime = 0.0f;
 					MovementFrag.SignalWaitTime = 0.0f;
 					MovementFrag.bWaitingForSignal = false;
+					MovementFrag.PrevLane = INDEX_NONE;
+					MovementFrag.PrevLaneLength = 0.0f;
+					MovementFrag.bHasVisualTransform = false;
 
 					TArray<int32> NextLanes;
 					MovementFrag.NextLane = ChooseNextLane(VehInfos[i].LaneIndex, NextLanes);
@@ -2670,7 +2677,10 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 
 					if (FTransformFragment* TransformFrag = System.GetFragmentDataPtr<FTransformFragment>(Entity))
 					{
-						const FTransform SpawnTransform(FRotationMatrix::MakeFromX(Item.LaneLocation.Direction).ToQuat(), Item.LaneLocation.Position);
+						const FQuat InitRot = UVehicleMovementProcessor::MakeLaneOrientation(
+							UVehicleMovementProcessor::GetSafeLaneForward(Item.LaneLocation),
+							UVehicleMovementProcessor::GetSafeLaneUp(Item.LaneLocation));
+						const FTransform SpawnTransform(InitRot, Item.LaneLocation.Position);
 						TransformFrag->SetTransform(SpawnTransform);
 					}
 					if (FMassVehicleMovementFragment* MoveFrag = System.GetFragmentDataPtr<FMassVehicleMovementFragment>(Entity))
@@ -2696,6 +2706,9 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 						MoveFrag->bHasCollided = false;
 						MoveFrag->CollisionTimer = 0.0f;
 						MoveFrag->bYieldingAtConflict = false;
+						MoveFrag->PrevLane = INDEX_NONE;
+						MoveFrag->PrevLaneLength = 0.0f;
+						MoveFrag->bHasVisualTransform = false;
 					}
 
 					LiveSim->RegisterVehPlateID(Item.VehID, Entity);

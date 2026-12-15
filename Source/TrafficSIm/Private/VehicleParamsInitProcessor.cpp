@@ -11,6 +11,7 @@
 #include "MassRepresentationFragments.h"
 #include "Engine/InstancedStaticMesh.h"
 #include "MassRepresentationSubsystem.h"
+#include "VehicleMovementProcessor.h"
 //#include "MassRepresentationFragments.h"
 UVehicleParamsInitProcessor::UVehicleParamsInitProcessor() :EntityQuery(*this)
 {
@@ -96,7 +97,10 @@ void UVehicleParamsInitProcessor::Execute(FMassEntityManager& EntityManager, FMa
 				FZoneGraphLaneLocation LaneLocation = InitData.LaneLocations[CountInTypes];
 
 				VehicleMovement.LaneLocation = LaneLocation;
-				//Transform.SetTransform(FTransform(LaneLocation.Direction.ToOrientationQuat(), LaneLocation.Position));
+				const FQuat InitRot = UVehicleMovementProcessor::MakeLaneOrientation(
+					UVehicleMovementProcessor::GetSafeLaneForward(LaneLocation),
+					UVehicleMovementProcessor::GetSafeLaneUp(LaneLocation));
+				Transform.SetTransform(FTransform(InitRot, LaneLocation.Position));
 
 				float InitLaneLength = 0.0f;
 				if (TrafficSimSubsystem && TrafficSimSubsystem->ZoneGraphStorage)
@@ -106,6 +110,9 @@ void UVehicleParamsInitProcessor::Execute(FMassEntityManager& EntityManager, FMa
 				VehicleMovement.LeftDistance = FMath::Max(0.0f, InitLaneLength - LaneLocation.DistanceAlongLane);
 				VehicleMovement.SignalWaitTime = 0.0f;
 				VehicleMovement.bWaitingForSignal = false;
+				VehicleMovement.PrevLane = INDEX_NONE;
+				VehicleMovement.PrevLaneLength = 0.0f;
+				VehicleMovement.bHasVisualTransform = false;
 
 				//UE_LOG(LogTemp, Log, TEXT("Found Lane: %s"), *LaneLocation.LaneHandle.ToString());
 				TArray<int32> NextLanes;

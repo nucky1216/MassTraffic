@@ -78,4 +78,11 @@ struct TRAFFICSIM_API FMassVehicleMovementFragment : public FMassFragment
     FZoneGraphTag LaneSpeedTag;
 	float CruiseSpeed = 0.f;
     FName VehID;
+
+    /** 上一条刚驶离的 lane（用于双轴距后轴跨接缝连续回溯采样） */
+    int32 PrevLane = INDEX_NONE;
+    /** 上一条 lane 的缓存长度（cm），避免每帧重复查表 */
+    float PrevLaneLength = 0.0f;
+    /** 是否已写入过一次有效视觉 Transform（首次更新直接对齐，不做错误插值） */
+    bool bHasVisualTransform = false;
 };
