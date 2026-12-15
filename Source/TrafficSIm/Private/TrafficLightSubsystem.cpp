@@ -22,6 +22,12 @@ static TAutoConsoleVariable<int32> CVarTrafficSignalSubsystemFallbackTick(
 	TEXT("在无 TrafficLightGenerator 或无 Mass 信号实体时，是否允许 UTrafficLightSubsystem 按需驱动已应用路口的周期运行 (1=启用, 0=关闭)"),
 	ECVF_Default);
 
+static TAutoConsoleVariable<int32> CVarTrafficSignalEnableSnapshotLookup(
+	TEXT("TrafficSim.Signal.EnableSnapshotLookup"),
+	1,
+	TEXT("是否启用基于扁平数组的 O(1) 信号快照查询 (1=启用, 0=回退到 TMap 查询)"),
+	ECVF_Default);
+
 namespace
 {
 	int32 ResolveIntersectionLaneTurnMask(
@@ -220,6 +226,8 @@ void UTrafficLightSubsystem::Deinitialize()
 		}
 	}
 	MassFrameEndHandle.Reset();
+	LaneSignalSnapshots.Empty();
+	ZoneClearanceStates.Empty();
 	PendingSignalPlanUpdates.Empty();
 	ActiveSignalPlans.Empty();
 	ActiveSignalPlanRevisions.Empty();
@@ -320,7 +328,7 @@ void UTrafficLightSubsystem::Tick(const float DeltaTime)
 		LastSubsystemRuntimeStates.Add(ZoneIndex, RuntimeState);
 		if (bPhaseChanged)
 		{
-			SetPhaseLanesOpened(ZoneIndex, OpenLanes);
+			SetPhaseLanesOpenedWithState(ZoneIndex, OpenLanes, RuntimeState.bInClearance);
 			NotifyIntersectionSignalStateChanged(ZoneIndex);
 		}
 	}
@@ -372,6 +380,7 @@ void UTrafficLightSubsystem::BuildIntersectionsData(FZoneGraphTagFilter Intersec
 		return;
 	}
 	IntersectionDatas.Empty(); // Clear previous data
+	ZoneClearanceStates.Empty();
 
 	int32 ZoneNum= ZoneGraphStorage->Zones.Num();
 	for(int32 i = 0; i < ZoneNum; ++i)
@@ -393,6 +402,7 @@ void UTrafficLightSubsystem::BuildIntersectionsData(FZoneGraphTagFilter Intersec
 		}
 			
 	}
+	RebuildSignalSnapshotTable(ZoneGraphStorage);
 
 	//Debug
 	for (auto Pair : IntersectionDatas)
@@ -489,6 +499,8 @@ void UTrafficLightSubsystem::SetOpenLanes(int32 ZoneIndex, int32 SideIndex, ETur
 	}
 	
 	IntersectionData->SetSideOpenLanes(SideIndex, TurnType, Reset);
+	ZoneClearanceStates.Add(ZoneIndex, false);
+	UpdateZoneSignalSnapshot(ZoneIndex, false);
 }
 
 void UTrafficLightSubsystem::QueryLaneOpenState(int32 LaneIndex, bool& OpenState, bool& IntersectionLane)
@@ -496,25 +508,51 @@ void UTrafficLightSubsystem::QueryLaneOpenState(int32 LaneIndex, bool& OpenState
 	IntersectionLane = false;
 	OpenState = true;
 
-	if(!ZoneGraphStorage)
-	{
-		UE_LOG(LogTrafficLight, Error, TEXT("ZoneGraphStorage is not initialized! Cannot query lane open state."));
-		return ;
-	}
 	if (LaneIndex < 0)
 	{
 		UE_LOG(LogTrafficLight, VeryVerbose, TEXT("Invalid LaneIndex %d! Cannot query lane open state."), LaneIndex);
 		return;
 	}
-	const FZoneLaneData& LaneData = ZoneGraphStorage->Lanes[LaneIndex];
 
-	if (!IntersectionTagFilter.Pass(LaneData.Tags))
-	{	
+	if (CVarTrafficSignalEnableSnapshotLookup.GetValueOnAnyThread() != 0 && LaneSignalSnapshots.IsValidIndex(LaneIndex))
+	{
+		const ELaneSignalState SnapshotState = LaneSignalSnapshots[LaneIndex];
+		IntersectionLane = (SnapshotState != ELaneSignalState::Uncontrolled);
+		OpenState = (SnapshotState == ELaneSignalState::Uncontrolled || SnapshotState == ELaneSignalState::Green);
+		return;
+	}
+
+	const FZoneGraphStorage* ActiveStorage = ResolveActiveZoneGraphStorage();
+	if(!ActiveStorage)
+	{
+		UE_LOG(LogTrafficLight, Error, TEXT("ZoneGraphStorage is not initialized! Cannot query lane open state."));
+		return ;
+	}
+	if (!ActiveStorage->Lanes.IsValidIndex(LaneIndex))
+	{
+		return;
+	}
+	const FZoneLaneData& LaneData = ActiveStorage->Lanes[LaneIndex];
+
+	const bool bHasTagFilter =
+		IntersectionTagFilter.AnyTags != FZoneGraphTagMask::None
+		|| IntersectionTagFilter.AllTags != FZoneGraphTagMask::None
+		|| IntersectionTagFilter.NotTags != FZoneGraphTagMask::None;
+	if (bHasTagFilter)
+	{
+		if (!IntersectionTagFilter.Pass(LaneData.Tags))
+		{
+			return;
+		}
+	}
+	else if (!IntersectionDatas.Contains(LaneData.ZoneIndex))
+	{
+		// 无 Generator 关卡未设置 IntersectionTagFilter 时，只放行已登记为路口的 Zone，普通路段直接视作非路口通行
 		return;
 	}
 	IntersectionLane = true;
 
-	int32 ZoneIndex = ZoneGraphStorage->Lanes[LaneIndex].ZoneIndex;
+	int32 ZoneIndex = LaneData.ZoneIndex;
 	FIntersectionData* IntersectionData = IntersectionDatas.Find(ZoneIndex);
 	if (!IntersectionData)
 	{
@@ -684,28 +722,10 @@ void UTrafficLightSubsystem::SetCrossBySignalState(int32 ZoneIndex, ETrafficSign
 			SetOpenLanes(ZoneIndex, SideIndex, ETurnType::RightTurn, false);
 		}
 	}
-	/*else if (SideNum == 2)
-	{
-		switch (SignalType) {
-		case ETrafficSignalType::Straight:
-			SetOpenLanes(ZoneIndex, SideIndex, ETurnType::Straight, true);
-			SetOpenLanes(ZoneIndex, (SideIndex+1)% SideNum, ETurnType::Straight);
-			break;
-		case ETrafficSignalType::StraightAndRight:
-			SetOpenLanes(ZoneIndex, SideIndex, ETurnType::Straight, true);
-			SetOpenLanes(ZoneIndex, (SideIndex + 1) % SideNum, ETurnType::Straight);
 
-			SetOpenLanes(ZoneIndex, SideIndex, ETurnType::RightTurn);
-			SetOpenLanes(ZoneIndex, (SideIndex + 1) % SideNum, ETurnType::RightTurn);
-			break;
-		case ETrafficSignalType::Left:
-
-			SetOpenLanes(ZoneIndex, SideIndex, ETurnType::LeftTurn, true);
-			SetOpenLanes(ZoneIndex, (SideIndex + 1) % SideNum, ETurnType::RightTurn);
-			break;
-
-		}
-	}*/
+	const bool bIsYellow = (SignalType == ETrafficSignalType::StraightYellow || SignalType == ETrafficSignalType::LeftYellow);
+	ZoneClearanceStates.Add(ZoneIndex, bIsYellow);
+	UpdateZoneSignalSnapshot(ZoneIndex, bIsYellow);
 }
 
 void UTrafficLightSubsystem::GetPhaseLanesByZoneIndex(int32 ZoneIndex, TMap<FName, TArray<int32>>& PhaseLanes, TMap<FName, FPhaseLanes>& ControlledLanes, FName& CrossID)
@@ -1020,15 +1040,90 @@ void UTrafficLightSubsystem::GetNextLanesFromPhaseLane(int32 CurLaneIndex, TArra
 
 void UTrafficLightSubsystem::SetPhaseLanesOpened(int32 ZoneIndex, TArray<int32> PhaseLanes)
 {
-	FIntersectionData* IntersectData=IntersectionDatas.Find(ZoneIndex);
+	SetPhaseLanesOpenedWithState(ZoneIndex, PhaseLanes, false);
+}
 
+ELaneSignalState UTrafficLightSubsystem::QueryLaneSignalStateFast(const int32 LaneIndex) const
+{
+	if (LaneSignalSnapshots.IsValidIndex(LaneIndex))
+	{
+		return LaneSignalSnapshots[LaneIndex];
+	}
+	return ELaneSignalState::Uncontrolled;
+}
+
+void UTrafficLightSubsystem::SetPhaseLanesOpenedWithState(const int32 ZoneIndex, const TArray<int32>& PhaseLanes, const bool bInClearance)
+{
+	FIntersectionData* IntersectData = IntersectionDatas.Find(ZoneIndex);
 	if (IntersectData)
 	{
 		IntersectData->SetOpenLanes(PhaseLanes);
+		ZoneClearanceStates.Add(ZoneIndex, bInClearance);
+		UpdateZoneSignalSnapshot(ZoneIndex, bInClearance);
 	}
 	else
 	{
 		UE_LOG(LogTrafficLight, Warning, TEXT("SetPhaseLaneOpened: No intersection data found for ZoneIndex: %d"), ZoneIndex);
+	}
+}
+
+void UTrafficLightSubsystem::RebuildSignalSnapshotTable(const FZoneGraphStorage* StorageOverride)
+{
+	const FZoneGraphStorage* Storage = StorageOverride ? StorageOverride : ResolveActiveZoneGraphStorage();
+	if (!Storage)
+	{
+		LaneSignalSnapshots.Reset();
+		return;
+	}
+
+	LaneSignalSnapshots.Init(ELaneSignalState::Uncontrolled, Storage->Lanes.Num());
+	for (const TPair<int32, FIntersectionData>& Pair : IntersectionDatas)
+	{
+		const bool bInClearance = ZoneClearanceStates.FindRef(Pair.Key);
+		UpdateZoneSignalSnapshot(Pair.Key, bInClearance, Storage);
+	}
+}
+
+void UTrafficLightSubsystem::UpdateZoneSignalSnapshot(const int32 ZoneIndex, const bool bInClearance, const FZoneGraphStorage* StorageOverride)
+{
+	const FZoneGraphStorage* Storage = StorageOverride ? StorageOverride : ResolveActiveZoneGraphStorage();
+	if (Storage && LaneSignalSnapshots.Num() != Storage->Lanes.Num())
+	{
+		RebuildSignalSnapshotTable(Storage);
+		return;
+	}
+	if (LaneSignalSnapshots.IsEmpty())
+	{
+		return;
+	}
+
+	const FIntersectionData* Intersection = IntersectionDatas.Find(ZoneIndex);
+	if (!Intersection)
+	{
+		return;
+	}
+
+	for (const FSide& Side : Intersection->Sides)
+	{
+		for (const int32 LaneIdx : Side.Lanes)
+		{
+			if (LaneSignalSnapshots.IsValidIndex(LaneIdx))
+			{
+				const bool bIsOpen = Intersection->OpenLanes.FindRef(LaneIdx);
+				LaneSignalSnapshots[LaneIdx] = bIsOpen
+					? ELaneSignalState::Green
+					: (bInClearance ? ELaneSignalState::Yellow : ELaneSignalState::Red);
+			}
+		}
+	}
+	for (const TPair<int32, bool>& Pair : Intersection->OpenLanes)
+	{
+		if (LaneSignalSnapshots.IsValidIndex(Pair.Key))
+		{
+			LaneSignalSnapshots[Pair.Key] = Pair.Value
+				? ELaneSignalState::Green
+				: (bInClearance ? ELaneSignalState::Yellow : ELaneSignalState::Red);
+		}
 	}
 }
 
@@ -1121,6 +1216,7 @@ bool UTrafficLightSubsystem::EnsureLazyIntersectionDataForZone(const int32 ZoneI
 	}
 	IntersectionData.SideSortLanes(Storage);
 	IntersectionDatas.Add(ZoneIndex, MoveTemp(IntersectionData));
+	RebuildSignalSnapshotTable(Storage);
 	return true;
 }
 
@@ -2229,7 +2325,7 @@ void UTrafficLightSubsystem::FlushPendingSignalPlanUpdates(FMassEntityManager* E
 		if (bHasRuntimeState && IntersectionDatas.Contains(ZoneIndex))
 		{
 			LastSubsystemRuntimeStates.Add(ZoneIndex, RuntimeState);
-			SetPhaseLanesOpened(ZoneIndex, OpenLanes);
+			SetPhaseLanesOpenedWithState(ZoneIndex, OpenLanes, RuntimeState.bInClearance);
 			NotifyIntersectionSignalStateChanged(ZoneIndex);
 		}
 
@@ -2340,10 +2436,11 @@ void UTrafficLightSubsystem::RebindActiveSignalPlansAfterGraphRebuild()
 			if (IntersectionDatas.Contains(ZoneIndex))
 			{
 				LastSubsystemRuntimeStates.Add(ZoneIndex, RuntimeState);
-				SetPhaseLanesOpened(ZoneIndex, OpenLanes);
+				SetPhaseLanesOpenedWithState(ZoneIndex, OpenLanes, RuntimeState.bInClearance);
 				NotifyIntersectionSignalStateChanged(ZoneIndex);
 			}
 		}
 	}
+	RebuildSignalSnapshotTable(ZoneGraphStorage);
 }
 

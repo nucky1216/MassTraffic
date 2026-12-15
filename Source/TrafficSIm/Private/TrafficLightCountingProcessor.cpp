@@ -21,6 +21,7 @@ static TAutoConsoleVariable<int32> CVarTrafficSignalUseDeterministicPlan(
 UTrafficLightCountingProcessor::UTrafficLightCountingProcessor():EntityQuery(*this)
 {
 	ExecutionOrder.ExecuteInGroup = FName(TEXT("TrafficSim"));
+	ExecutionOrder.ExecuteBefore.Add(FName(TEXT("SpeedControlProcessor")));
 
 	bAutoRegisterWithProcessingPhases = true;
 	bRequiresGameThreadExecution = true;
@@ -121,7 +122,7 @@ void UTrafficLightCountingProcessor::Execute(FMassEntityManager& EntityManager, 
 					TrafficLightFragment.CurrentPhase = RuntimeState.ActivePhaseId;
 					if (bChanged)
 					{
-						TrafficLightSubsystem->SetPhaseLanesOpened(TrafficLightFragment.ZoneIndex, OpenLanes);
+						TrafficLightSubsystem->SetPhaseLanesOpenedWithState(TrafficLightFragment.ZoneIndex, OpenLanes, RuntimeState.bInClearance);
 						ChangedZones.AddUnique(TrafficLightFragment.ZoneIndex);
 					}
 				}
@@ -176,7 +177,7 @@ void UTrafficLightCountingProcessor::Execute(FMassEntityManager& EntityManager, 
 				{
 					TrafficLightFragment.bRemainToYellow = false;
 					TArray<int32> EmptyOpenLanes;
-					TrafficLightSubsystem->SetPhaseLanesOpened(TrafficLightFragment.ZoneIndex, EmptyOpenLanes);
+					TrafficLightSubsystem->SetPhaseLanesOpenedWithState(TrafficLightFragment.ZoneIndex, EmptyOpenLanes, true);
 					ChangedZones.AddUnique(TrafficLightFragment.ZoneIndex);
 				}
 				if(TimeInDuration <= 0.f)
@@ -198,7 +199,7 @@ void UTrafficLightCountingProcessor::Execute(FMassEntityManager& EntityManager, 
 						continue;
 					}
 
-					TrafficLightSubsystem->SetPhaseLanesOpened(TrafficLightFragment.ZoneIndex, TrafficLightFragment.CrossPhaseLanes[PhaseName]);
+					TrafficLightSubsystem->SetPhaseLanesOpenedWithState(TrafficLightFragment.ZoneIndex, TrafficLightFragment.CrossPhaseLanes[PhaseName], false);
 					ChangedZones.AddUnique(TrafficLightFragment.ZoneIndex);
 					TrafficLightFragment.bRemainToYellow = true;
 				}

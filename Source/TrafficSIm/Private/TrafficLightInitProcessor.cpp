@@ -148,7 +148,7 @@ void UTrafficLightInitProcessor::Execute(FMassEntityManager& EntityManager, FMas
 					TrafficLightFragment.bActivePlanInClearance = RuntimeState.bInClearance;
 					TrafficLightFragment.TimeInDuration = RuntimeState.RemainingSeconds;
 					TrafficLightFragment.CurrentPhase = RuntimeState.ActivePhaseId;
-					TrafficLightSubsystem->SetPhaseLanesOpened(ZoneIndex, OpenLanes);
+					TrafficLightSubsystem->SetPhaseLanesOpenedWithState(ZoneIndex, OpenLanes, RuntimeState.bInClearance);
 					TrafficLightSubsystem->NotifyIntersectionSignalStateChanged(ZoneIndex);
 				}
 			}

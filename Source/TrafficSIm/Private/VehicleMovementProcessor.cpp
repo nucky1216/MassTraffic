@@ -66,8 +66,8 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 				FZoneGraphLaneLocation& CurLaneLocation = VehicleMovementFragment.LaneLocation;
 
 				const float Speed = VehicleMovementFragment.Speed;
-				// 1km/h = 27.777... cm/s
-				float TargetDist = CurLaneLocation.DistanceAlongLane + Speed * DeltaTime * 27.77f;
+				// 1 km/h = 100000 / 3600 cm/s = 27.777778 cm/s
+				float TargetDist = CurLaneLocation.DistanceAlongLane + Speed * DeltaTime * 27.777778f;
 				int32 QueryLaneIndex = CurLaneLocation.LaneHandle.Index;
 				float CurLaneDistance = 0.0f;
 
@@ -153,7 +153,8 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 				FTransform TargetTrans = FTransform(NewRot, NewPos, FVector(1, 1, 1));
 				
 				// �ȶ���д�룺�ٶȽ�����λ�� / �Ƕȱ仯������ֵʱ����д Transform�����ⶶ��
-				if (VehicleMovementFragment.FreezeTime > UE_KINDA_SMALL_NUMBER * 100)
+				if (VehicleMovementFragment.FreezeTime > UE_KINDA_SMALL_NUMBER * 100
+					|| (VehicleMovementFragment.bWaitingForSignal && VehicleMovementFragment.Speed <= KINDA_SMALL_NUMBER))
 				{			
 					continue;
 				}

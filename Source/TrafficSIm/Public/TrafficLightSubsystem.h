@@ -67,6 +67,21 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "TrafficLightSim| CrossPhase")
 	void SetPhaseLanesOpened(int32 ZoneIndex, TArray<int32> PhaseLanes);
 
+	/** O(1) 无锁查询车道的帧级信号状态快照 */
+	ELaneSignalState QueryLaneSignalStateFast(int32 LaneIndex) const;
+
+	/** 更新指定路口放行路径与清空期状态，并同步刷新信号快照 */
+	void SetPhaseLanesOpenedWithState(int32 ZoneIndex, const TArray<int32>& PhaseLanes, bool bInClearance);
+
+	/** 按当前 ZoneGraphStorage 重建全体车道信号快照表 */
+	void RebuildSignalSnapshotTable(const FZoneGraphStorage* StorageOverride = nullptr);
+
+	/** 刷新单个路口的信号快照 */
+	void UpdateZoneSignalSnapshot(int32 ZoneIndex, bool bInClearance, const FZoneGraphStorage* StorageOverride = nullptr);
+
+	/** 供单元测试注入隔离的 ZoneGraphStorage */
+	void SetZoneGraphStorageForTesting(const FZoneGraphStorage* InStorage) { ZoneGraphStorage = InStorage; }
+
 	UFUNCTION(BlueprintCallable, Category = "TrafficLightSim| CrossPhase")
 	void InitializeCrossPhaseLaneInfor(UDataTable* DataTable);
 
@@ -185,6 +200,8 @@ private:
 
 	const FZoneGraphStorage* ZoneGraphStorage = nullptr;
 	const UTrafficSimSubsystem* TrafficSimSubsystem = nullptr;
+	TArray<ELaneSignalState> LaneSignalSnapshots;
+	TMap<int32, bool> ZoneClearanceStates;
 	TMap<int32, FIntersectionSignalPlan> PendingSignalPlanUpdates;
 	TMap<int32, FSignalPreviewLampOverride> PreviewLampOverrides;
 	TSet<int32> SubsystemDrivenZones;

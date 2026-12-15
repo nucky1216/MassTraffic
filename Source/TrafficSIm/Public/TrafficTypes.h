@@ -26,6 +26,16 @@ enum class ETrafficSignalType:uint8
 	LeftYellow=4
 };
 
+/** 帧级扁平车道信号状态（仅供 Mass 只读快照查询使用） */
+UENUM(BlueprintType)
+enum class ELaneSignalState : uint8
+{
+	Uncontrolled = 0,
+	Green        = 1,
+	Yellow       = 2,
+	Red          = 3
+};
+
 USTRUCT()
 struct TRAFFICSIM_API FSide
 {

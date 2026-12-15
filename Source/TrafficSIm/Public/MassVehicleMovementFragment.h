@@ -9,15 +9,15 @@ struct TRAFFICSIM_API FMassVehicleMovementFragment : public FMassFragment
 {
     GENERATED_BODY()
 
-    /** ��ǰ���ڵ� lane */
+    /** 当前所在的 lane */
     UPROPERTY()
     FZoneGraphLaneLocation LaneLocation;
 
-    /** ��һ�� lane������·���滮�� */
+    /** 下一条 lane（用于路径规划） */
     UPROPERTY()
-    int32 NextLane;
+    int32 NextLane = INDEX_NONE;
 
-    /** �ڵ�ǰ lane �ϵ�λ�� [0,1] */
+    /** 在当前 lane 上的位置 [0,1] */
     UPROPERTY()
     float DistanceAlongLane = 0.0f;
 
@@ -60,7 +60,13 @@ struct TRAFFICSIM_API FMassVehicleMovementFragment : public FMassFragment
     UPROPERTY(EditAnywhere, Category = "Initialize")
     float MaxFreezeTime = 160.0;
 
-    float FreezeTime = 0.0;
+    /** 交叉路口发生冲突时该车辆主动礼让的概率 [0.0=永不礼让, 1.0=完全礼让]（供 P2 确定性冲突仲裁使用） */
+    UPROPERTY(EditAnywhere, Category = "Initialize", meta = (DisplayName = "交叉冲突礼让概率", ClampMin = "0.0", ClampMax = "1.0"))
+    float ConflictYieldProbability = 0.8f;
+
+    float FreezeTime = 0.0f;
+	float SignalWaitTime = 0.0f;
+	bool bWaitingForSignal = false;
 	FMassEntityHandle VehicleHandle;
 	float LeftDistance = 0.f;
     FZoneGraphTag LaneSpeedTag;

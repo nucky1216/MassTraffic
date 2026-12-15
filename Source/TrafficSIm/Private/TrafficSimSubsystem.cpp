@@ -1,4 +1,4 @@
-﻿// Fill out your copyright notice in the Description page of Project Settings.
+// Fill out your copyright notice in the Description page of Project Settings.
 
 
 #include "TrafficSimSubsystem.h"
@@ -396,7 +396,12 @@ void UTrafficSimSubsystem::FillVehsOnLane(TArray<int32> LaneIndice, TArray<float
 					RegisterVehPlateID(VehInfos[i].VehID, Entity);
 					MovementFrag.LaneLocation = VehInfos[i].LaneLocation;
 					MovementFrag.DistanceAlongLane = VehInfos[i].DistAlongLane;
-					//MovementFrag.LeftDistance = LaneLength - VehInfos[i].DistAlongLane;
+					float InitLaneLength = 0.0f;
+					if (ZoneGraphStorage)
+					{
+						UE::ZoneGraph::Query::GetLaneLength(*ZoneGraphStorage, VehInfos[i].LaneIndex, InitLaneLength);
+					}
+					MovementFrag.LeftDistance = FMath::Max(0.0f, InitLaneLength - VehInfos[i].DistAlongLane);
 					MovementFrag.VehID = VehInfos[i].VehID;
 					MovementFrag.Speed = 0.f;
 					if (CruiseSpeed <= KINDA_SMALL_NUMBER)
@@ -411,6 +416,8 @@ void UTrafficSimSubsystem::FillVehsOnLane(TArray<int32> LaneIndice, TArray<float
 					MovementFrag.TargetSpeed = 0.0f;
 					MovementFrag.VehicleHandle = SpawnedEntities[i];
 					MovementFrag.FreezeTime = 0.0f;
+					MovementFrag.SignalWaitTime = 0.0f;
+					MovementFrag.bWaitingForSignal = false;
 
 					TArray<int32> NextLanes;
 					MovementFrag.NextLane = ChooseNextLane(VehInfos[i].LaneIndex, NextLanes);

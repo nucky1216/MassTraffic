@@ -3,12 +3,15 @@
 
 #include "CollectLaneVehiclesProcessor.h"
 #include "MassExecutionContext.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 
 UCollectLaneVehiclesProcessor::UCollectLaneVehiclesProcessor():EntityQuery(*this)
 {
 	ExecutionOrder.ExecuteInGroup = FName(TEXT("TrafficSim"));
 	ExecutionOrder.ExecuteAfter.Add(FName(TEXT("VehicleParamsInitProcessor")));
 	ExecutionOrder.ExecuteBefore.Add(FName(TEXT("VehicleMovementProcessor")));
+	// P0: 消除对子系统 LaneToEntitiesMap (TMap) 的工作线程并发写竞态；P1 升级扁平只读占用桶后可回归并行收集
+	bRequiresGameThreadExecution = true;
 }
 
 void UCollectLaneVehiclesProcessor::ConfigureQueries()
@@ -23,6 +26,7 @@ void UCollectLaneVehiclesProcessor::Initialize(UObject& Owner)
 
 void UCollectLaneVehiclesProcessor::Execute(FMassEntityManager& EntityManager, FMassExecutionContext& Context)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(UCollectLaneVehiclesProcessor_Execute);
 	UE_LOG(LogTrafficSim, VeryVerbose, TEXT("CollectLaneVehiclesProcessor Executing..."));
 	TrafficSimSubsystem->InitializeLaneToEntitiesMap();
 

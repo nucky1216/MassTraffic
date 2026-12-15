@@ -1,16 +1,44 @@
-﻿// Fill out your copyright notice in the Description page of Project Settings.
+// Fill out your copyright notice in the Description page of Project Settings.
 
 
 #include "SpeedControlProcessor.h"
+#include "HAL/IConsoleManager.h"
 #include "MassCommonFragments.h"
 #include "MassExecutionContext.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 
-USpeedControlProcessor::USpeedControlProcessor() :EntityQuery(*this)
+namespace
+{
+	constexpr float KmhToCmPerSec = 100000.0f / 3600.0f;
+
+	static TAutoConsoleVariable<int32> CVarTrafficSpeedUseSnapshotSignal(
+		TEXT("TrafficSim.SpeedControl.UseSnapshotSignal"),
+		1,
+		TEXT("是否使用扁平信号快照与三态黄灯两难区控速 (1=启用, 0=回退到 QueryLaneOpenState)"),
+		ECVF_Default);
+
+	static TAutoConsoleVariable<float> CVarTrafficSpeedComfortDecelCm(
+		TEXT("TrafficSim.SpeedControl.ComfortDecelCm"),
+		280.0f,
+		TEXT("车辆舒适减速度 (cm/s^2)，同时用于动态制动视距计算"),
+		ECVF_Default);
+
+	static TAutoConsoleVariable<float> CVarTrafficSpeedMaxBrakeCm(
+		TEXT("TrafficSim.SpeedControl.MaxBrakeDecelCm"),
+		650.0f,
+		TEXT("车辆极限紧急制动减速度 (cm/s^2)"),
+		ECVF_Default);
+}
+
+USpeedControlProcessor::USpeedControlProcessor() : EntityQuery(*this)
 {
 	ExecutionOrder.ExecuteInGroup = FName(TEXT("TrafficSim"));
+	ExecutionOrder.ExecuteAfter.Add(FName(TEXT("TrafficLightCountingProcessor")));
 	ExecutionOrder.ExecuteAfter.Add(FName(TEXT("CollectLaneVehiclesProcessor")));
 	ExecutionOrder.ExecuteBefore.Add(FName(TEXT("VehicleMovementProcessor")));
 	bAutoRegisterWithProcessingPhases = true;
+	// P0: 与 CollectLaneVehiclesProcessor 共享只读安全，消除对 LaneToEntitiesMap (TMap) 的工作线程竞态；P1 升级扁平只读占用桶后回归并行 Worker
+	bRequiresGameThreadExecution = true;
 }
 
 void USpeedControlProcessor::ConfigureQueries()
@@ -24,218 +52,241 @@ void USpeedControlProcessor::Initialize(UObject& Owner)
 	TrafficSimSubsystem = UWorld::GetSubsystem<UTrafficSimSubsystem>(GetWorld());
 	if (!TrafficSimSubsystem)
 	{
-		UE_LOG(LogTrafficSim, Error, TEXT("TrafficSimSubsystem is not initialized! Cannot execute VehicleMovementProcessor."));
+		UE_LOG(LogTrafficSim, Error, TEXT("TrafficSimSubsystem is not initialized! Cannot execute SpeedControlProcessor."));
 		return;
 	}
 	TrafficLightSubsystem = UWorld::GetSubsystem<UTrafficLightSubsystem>(GetWorld());
 	if (!TrafficLightSubsystem)
 	{
-		UE_LOG(LogTrafficSim, Error, TEXT("TrafficLightSubsystem is not initialized! Cannot execute VehicleMovementProcessor."));
+		UE_LOG(LogTrafficSim, Error, TEXT("TrafficLightSubsystem is not initialized! Cannot execute SpeedControlProcessor."));
 		return;
 	}
 }
 
+FSpeedControlEvalOutput USpeedControlProcessor::EvaluateVehicleSpeedControl(const FSpeedControlEvalInput& Input)
+{
+	FSpeedControlEvalOutput Out;
+	Out.NewSpeedKmh = FMath::Max(0.0f, Input.CurrentSpeedKmh);
+	Out.NewTargetSpeedKmh = Out.NewSpeedKmh;
+	Out.NewSignalWaitTime = Input.CurrentSignalWaitTime;
+	Out.NewFreezeTime = Input.CurrentFreezeTime;
+
+	if (Input.DeltaTime <= KINDA_SMALL_NUMBER)
+	{
+		return Out;
+	}
+
+	const float aMaxCm = 220.0f;
+	const float bComfortCm = FMath::Max(50.0f, CVarTrafficSpeedComfortDecelCm.GetValueOnAnyThread());
+	const float bMaxBrakeCm = FMath::Max(bComfortCm, CVarTrafficSpeedMaxBrakeCm.GetValueOnAnyThread());
+	const float s0Cm = 250.0f;
+	const float TimeHeadway = 1.5f;
+	const float Delta = 4.0f;
+	const float ReactionTime = 0.4f;
+	const float StopLineMarginCm = 120.0f;
+	const float SenseExtraCm = 600.0f;
+
+	const float vCm = FMath::Max(0.0f, Input.CurrentSpeedKmh) * KmhToCmPerSec;
+	const float DesiredKmh = (Input.CruiseSpeedKmh > KINDA_SMALL_NUMBER)
+		? Input.CruiseSpeedKmh
+		: ((Input.MaxSpeedKmh > KINDA_SMALL_NUMBER) ? Input.MaxSpeedKmh : 40.0f);
+	const float MaxKmh = (Input.MaxSpeedKmh > KINDA_SMALL_NUMBER) ? Input.MaxSpeedKmh : DesiredKmh;
+	const float v0Cm = FMath::Max(50.0f, DesiredKmh * KmhToCmPerSec);
+	const float MaxVCm = FMath::Max(v0Cm, MaxKmh * KmhToCmPerSec);
+
+	// 1. 停止线净距与动态物理制动视距
+	const float HalfVehLenCm = FMath::Max(0.0f, Input.VehicleLengthCm * 0.5f);
+	const float DistToStopLineCm = Input.LeftDistanceCm - HalfVehLenCm;
+	const float SenseDistCm = StopLineMarginCm + vCm * ReactionTime + (vCm * vCm) / (2.0f * bComfortCm) + SenseExtraCm;
+
+	bool bShouldStopAtLine = false;
+	if ((Input.NextLaneSignal == ELaneSignalState::Red || Input.NextLaneSignal == ELaneSignalState::Yellow)
+		&& DistToStopLineCm > 0.0f
+		&& DistToStopLineCm <= SenseDistCm)
+	{
+		if (Input.NextLaneSignal == ELaneSignalState::Yellow)
+		{
+			// 黄灯两难区：高速近停线来不及安全刹停则允许清空通过，否则平稳刹停
+			const float MinBrakeDistCm = (vCm * vCm) / (2.0f * bMaxBrakeCm) + vCm * 0.25f;
+			bShouldStopAtLine = !(vCm > 150.0f && DistToStopLineCm < MinBrakeDistCm);
+		}
+		else
+		{
+			bShouldStopAtLine = true;
+		}
+	}
+
+	// 2. 在真实前车与虚拟停止线之间选择更近的有效约束（不限制 bIsFirst）
+	bool bUseFrontConstraint = false;
+	float EffectiveGapCm = FLT_MAX;
+	float EffectiveFrontVCm = 0.0f;
+
+	if (bShouldStopAtLine && (!Input.bHasRealFront || DistToStopLineCm <= Input.RealFrontGapCm))
+	{
+		bUseFrontConstraint = true;
+		Out.bStopLineConstrained = true;
+		EffectiveGapCm = FMath::Max(1.0f, DistToStopLineCm - StopLineMarginCm);
+		EffectiveFrontVCm = 0.0f;
+	}
+	else if (Input.bHasRealFront)
+	{
+		bUseFrontConstraint = true;
+		EffectiveGapCm = FMath::Max(1.0f, Input.RealFrontGapCm);
+		EffectiveFrontVCm = FMath::Max(0.0f, Input.RealFrontSpeedKmh) * KmhToCmPerSec;
+	}
+
+	// 3. 统一 cm/s 量纲 IDM 控速 + 防越线紧急制动
+	float AccelCm = aMaxCm * (1.0f - FMath::Pow(vCm / v0Cm, Delta));
+	if (bUseFrontConstraint)
+	{
+		const float dvCm = vCm - EffectiveFrontVCm;
+		float sStarCm = s0Cm + vCm * TimeHeadway + (vCm * dvCm) / (2.0f * FMath::Sqrt(aMaxCm * bComfortCm));
+		sStarCm = FMath::Max(sStarCm, s0Cm);
+
+		const float FreeTerm = 1.0f - FMath::Pow(vCm / v0Cm, Delta);
+		const float InteractionTerm = FMath::Pow(sStarCm / EffectiveGapCm, 2.0f);
+		AccelCm = aMaxCm * (FreeTerm - InteractionTerm);
+	}
+	AccelCm = FMath::Clamp(AccelCm, -bMaxBrakeCm, aMaxCm);
+
+	float TargetVCm = FMath::Clamp(vCm + AccelCm * Input.DeltaTime, 0.0f, MaxVCm);
+
+	if (Out.bStopLineConstrained)
+	{
+		const float MinEmergencyStopDistCm = (vCm * vCm) / (2.0f * bMaxBrakeCm) + StopLineMarginCm;
+		if (DistToStopLineCm <= MinEmergencyStopDistCm)
+		{
+			TargetVCm = FMath::Max(0.0f, vCm - bMaxBrakeCm * Input.DeltaTime);
+		}
+		const float SafeMaxStepVCm = FMath::Max(0.0f, DistToStopLineCm - StopLineMarginCm) / Input.DeltaTime;
+		if (DistToStopLineCm <= MinEmergencyStopDistCm || TargetVCm * Input.DeltaTime > FMath::Max(0.0f, DistToStopLineCm - StopLineMarginCm))
+		{
+			TargetVCm = FMath::Min(TargetVCm, SafeMaxStepVCm);
+		}
+	}
+
+	float NewVCm = FMath::Clamp(TargetVCm, 0.0f, MaxVCm);
+	if (bUseFrontConstraint && EffectiveFrontVCm <= 5.0f && NewVCm <= 15.0f && EffectiveGapCm <= s0Cm + 40.0f)
+	{
+		// 停靠死区抑制：在跟驰静止目标的最小安全间距附近消除 < 0.5km/h 的微弱蠕动
+		NewVCm = 0.0f;
+	}
+	Out.NewTargetSpeedKmh = NewVCm / KmhToCmPerSec;
+	Out.NewSpeedKmh = NewVCm / KmhToCmPerSec;
+
+	// 4. 合法等灯计时与死锁滞留计时完全分离
+	const bool bStopped = (NewVCm <= 10.0f);
+	const bool bSignalWait = bStopped && (
+		Out.bStopLineConstrained
+		|| (Input.bHasRealFront && !Out.bStopLineConstrained && Input.bRealFrontWaitingForSignal && Input.RealFrontGapCm <= s0Cm + 300.0f));
+
+	if (bSignalWait)
+	{
+		Out.bWaitingForSignal = true;
+		Out.NewSignalWaitTime = Input.CurrentSignalWaitTime + Input.DeltaTime;
+		Out.NewFreezeTime = 0.0f;
+	}
+	else if (bStopped)
+	{
+		Out.bWaitingForSignal = false;
+		Out.NewFreezeTime = Input.CurrentFreezeTime + Input.DeltaTime;
+	}
+	else
+	{
+		Out.bWaitingForSignal = false;
+		Out.NewFreezeTime = 0.0f;
+	}
+
+	return Out;
+}
+
 void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExecutionContext& Context)
 {
+	TRACE_CPUPROFILER_EVENT_SCOPE(USpeedControlProcessor_Execute);
+
+	if (!TrafficSimSubsystem || !TrafficLightSubsystem)
+	{
+		return;
+	}
+
 	const float DeltaTime = Context.GetDeltaTimeSeconds();
+	const bool bUseSnapshot = (CVarTrafficSpeedUseSnapshotSignal.GetValueOnGameThread() != 0);
 
 	EntityQuery.ForEachEntityChunk(EntityManager, Context,
-		[this, DeltaTime](FMassExecutionContext& Context)
+		[this, DeltaTime, bUseSnapshot](FMassExecutionContext& ExecContext)
 		{
-			const int32 NumEntities = Context.GetNumEntities();
-
+			const int32 NumEntities = ExecContext.GetNumEntities();
 			TArrayView<FMassVehicleMovementFragment> VehicleMovementList =
-				Context.GetMutableFragmentView<FMassVehicleMovementFragment>();
-
-			TArrayView<FTransformFragment> TransformList =
-				Context.GetMutableFragmentView<FTransformFragment>();
+				ExecContext.GetMutableFragmentView<FMassVehicleMovementFragment>();
 
 			for (int32 i = 0; i < NumEntities; ++i)
 			{
 				FMassVehicleMovementFragment& VM = VehicleMovementList[i];
 
-				/*------------------------------------------------------------
-				 * 0. 每帧初始化加减速（非常重要，防止残留）
-				 *------------------------------------------------------------*/
-				float Accelaration = VM.Accelaration;
-				float Decelaration = VM.Decelaration;
-
-				/*------------------------------------------------------------
-				 * 1. 查找真实前车
-				 *------------------------------------------------------------*/
 				const FMassVehicleMovementFragment* RealFront = nullptr;
-				const bool bIsFirst = TrafficSimSubsystem->FindFrontVehicle(
+				TrafficSimSubsystem->FindFrontVehicle(
 					VM.LaneLocation.LaneHandle.Index,
 					VM.NextLane,
-					Context.GetEntity(i),
+					ExecContext.GetEntity(i),
 					RealFront);
 
-				/*------------------------------------------------------------
-				 * 2. 判断路口灯态（是否需要虚拟前车）
-				 *------------------------------------------------------------*/
-				bool bIntersection = false;
-				bool bOpen = true;
-				TrafficLightSubsystem->QueryLaneOpenState(
-					VM.NextLane, bOpen, bIntersection);
+				ELaneSignalState NextSignal = ELaneSignalState::Uncontrolled;
+				if (bUseSnapshot)
+				{
+					NextSignal = TrafficLightSubsystem->QueryLaneSignalStateFast(VM.NextLane);
+				}
+				else
+				{
+					bool bIntersection = false;
+					bool bOpen = true;
+					TrafficLightSubsystem->QueryLaneOpenState(VM.NextLane, bOpen, bIntersection);
+					if (bIntersection)
+					{
+						NextSignal = bOpen ? ELaneSignalState::Green : ELaneSignalState::Red;
+					}
+				}
 
-				const bool bNeedVirtualFront =
-					bIsFirst &&
-					bIntersection &&
-					!bOpen &&
-					VM.LeftDistance > 0.f;
-				/*------------------------------------------------------------
-				 * 3. 选择 EffectiveFront（真实 or 虚拟）
-				 *------------------------------------------------------------*/
-				const FMassVehicleMovementFragment* EffectiveFront = RealFront;
-				FMassVehicleMovementFragment VirtualFront;
-
-				float DistToRealFront = FLT_MAX;
+				float RealFrontGapCm = FLT_MAX;
 				if (RealFront)
 				{
-					FVector FrontRearPos =
-						RealFront->LaneLocation.Position -
-						RealFront->LaneLocation.Direction * (RealFront->VehicleLength * 0.5f);
-					FVector SelfFrontPos =
-						VM.LaneLocation.Position +
-						VM.LaneLocation.Direction * (VM.VehicleLength * 0.5f);
-					DistToRealFront= FVector::DotProduct(VM.LaneLocation.Direction,SelfFrontPos- FrontRearPos);
-				}
-
-				const float DistToStopLine = VM.LeftDistance;
-
-				if (bNeedVirtualFront && DistToStopLine < DistToRealFront)
-				{
-					// 构造虚拟前车（停车线）
-					VirtualFront = FMassVehicleMovementFragment();
-					VirtualFront.LaneLocation.Position =
-						VM.LaneLocation.Position +
-						VM.LaneLocation.Direction * DistToStopLine;
-
-					VirtualFront.Speed = 0.f;
-					VirtualFront.VehicleLength = 0.f;
-
-					EffectiveFront = &VirtualFront;
-				}
-
-				/*------------------------------------------------------------
-				 * 4. IDM 速度控制（统一入口）
-				 *------------------------------------------------------------*/
-				const float v = FMath::Max(0.f, VM.Speed);
-				const float v0 = VM.CruiseSpeed < KINDA_SMALL_NUMBER ? 100.f : VM.CruiseSpeed;
-
-				// IDM 参数
-				const float aMax = 50.f; //最大加速度
-				const float bComfort = 50.f;//舒适减速度
-				const float s0 = 300.f;// 最小安全间距
-				const float T = 1.6f;	// 期望时间间隔
-				const float delta = 4.f;//加速度指数
-
-				float TargetSpeed = v;
-
-				if (EffectiveFront)
-				{
-					const float vf = FMath::Max(0.f, EffectiveFront->Speed);
-
-					const float dist =
-						FVector::Distance(
-							VM.LaneLocation.Position,
-							EffectiveFront->LaneLocation.Position);
-
-					const float halfLenSum =
-						0.5f * (VM.VehicleLength + EffectiveFront->VehicleLength);
-
-					float s = dist - halfLenSum;
-					s = FMath::Max(s, 1.f);
-
-					const float dv = v - vf;
-
-					float sStar =
-						s0 +
-						v * T +
-						(v * dv) / (2.f * FMath::Sqrt(aMax * bComfort));
-
-					sStar = FMath::Max(sStar, s0);
-
-					const float accelFree = 1.f - FMath::Pow(v / v0, delta);
-					const float accelInt = FMath::Pow(sStar / s, 2.f);
-
-					const float aIDM = aMax * (accelFree - accelInt);
-
-					TargetSpeed = v + aIDM * DeltaTime;
-					TargetSpeed = FMath::Clamp(TargetSpeed, 0.f, VM.MaxSpeed);
-
-					if (aIDM >= 0.f)
+					const FVector FrontRearPos = RealFront->LaneLocation.Position
+						- RealFront->LaneLocation.Direction * (RealFront->VehicleLength * 0.5f);
+					const FVector SelfFrontPos = VM.LaneLocation.Position
+						+ VM.LaneLocation.Direction * (VM.VehicleLength * 0.5f);
+					float ForwardGapCm = FVector::DotProduct(VM.LaneLocation.Direction, FrontRearPos - SelfFrontPos);
+					const float CenterDot = FVector::DotProduct(
+						VM.LaneLocation.Direction,
+						RealFront->LaneLocation.Position - VM.LaneLocation.Position);
+					if (CenterDot > 0.0f)
 					{
-						Accelaration = aIDM;
+						const float EuclideanGapCm = FVector::Distance(VM.LaneLocation.Position, RealFront->LaneLocation.Position)
+							- 0.5f * (VM.VehicleLength + RealFront->VehicleLength);
+						ForwardGapCm = FMath::Max(ForwardGapCm, EuclideanGapCm);
 					}
-					else
-					{
-						Decelaration = -aIDM;
-					}
-				}
-				else
-				{
-					// 自由流
-					const float aFree =
-						aMax * (1.f - FMath::Pow(v / v0, delta));
-
-					TargetSpeed = v + aFree * DeltaTime;
-					TargetSpeed = FMath::Clamp(TargetSpeed, 0.f, VM.MaxSpeed);
-
-					Accelaration = aFree;
+					RealFrontGapCm = ForwardGapCm;
 				}
 
-				VM.TargetSpeed = TargetSpeed;
+				FSpeedControlEvalInput EvalInput;
+				EvalInput.DeltaTime = DeltaTime;
+				EvalInput.CurrentSpeedKmh = VM.Speed;
+				EvalInput.CruiseSpeedKmh = VM.CruiseSpeed;
+				EvalInput.MaxSpeedKmh = VM.MaxSpeed;
+				EvalInput.VehicleLengthCm = VM.VehicleLength;
+				EvalInput.LeftDistanceCm = VM.LeftDistance;
+				EvalInput.NextLaneSignal = NextSignal;
+				EvalInput.bHasRealFront = (RealFront != nullptr);
+				EvalInput.RealFrontGapCm = RealFrontGapCm;
+				EvalInput.RealFrontSpeedKmh = RealFront ? RealFront->Speed : 0.0f;
+				EvalInput.bRealFrontWaitingForSignal = RealFront ? RealFront->bWaitingForSignal : false;
+				EvalInput.CurrentSignalWaitTime = VM.SignalWaitTime;
+				EvalInput.CurrentFreezeTime = VM.FreezeTime;
 
-				// =====================================================
-				// Emergency Brake: 绝对不能越线的兜底逻辑
-				// =====================================================
-				if (bNeedVirtualFront)
-				{
-					float vs = VM.Speed;
-					float d = FMath::Max(VM.LeftDistance, 1.f);
-					float bMax = VM.Decelaration;
-
-					float dMinStop = (vs * vs) / (2.f * bMax);
-
-					if (d <= dMinStop + VM.VehicleLength/2.0)
-					{
-						// 强制最大减速度
-						VM.TargetSpeed = 0.f;
-						Decelaration = bMax * 5.0;
-					}
-					//UE_LOG(LogTrafficSim, Warning, TEXT("EntitySN:%d Emergency Brake Applied: DistToStopLine=%.2f, MinStopDist=%.2f Decel:%.2f LeftDist:%f"),
-					//	Context.GetEntity(i).SerialNumber, d, dMinStop,Decelaration,d);
-				}
-
-
-				/*------------------------------------------------------------
-				 * 5. 速度积分
-				 *------------------------------------------------------------*/
-				if (VM.TargetSpeed > VM.Speed)
-				{
-					VM.Speed += Accelaration * DeltaTime;
-					VM.Speed = FMath::Min(VM.Speed, VM.TargetSpeed);
-				}
-				else
-				{
-					VM.Speed -= Decelaration * DeltaTime;
-					VM.Speed = FMath::Max(VM.Speed, VM.TargetSpeed);
-				}
-
-				VM.Speed = FMath::Clamp(VM.Speed, 0.f, VM.MaxSpeed);
-
-				/*------------------------------------------------------------
-				 * 6. 冻结时间统计
-				 *------------------------------------------------------------*/
-				if (VM.Speed <= KINDA_SMALL_NUMBER)
-				{
-					VM.FreezeTime += DeltaTime;
-				}
-				else
-				{
-					VM.FreezeTime = 0.f;
-				}
+				const FSpeedControlEvalOutput EvalOut = EvaluateVehicleSpeedControl(EvalInput);
+				VM.TargetSpeed = EvalOut.NewTargetSpeedKmh;
+				VM.Speed = EvalOut.NewSpeedKmh;
+				VM.SignalWaitTime = EvalOut.NewSignalWaitTime;
+				VM.FreezeTime = EvalOut.NewFreezeTime;
+				VM.bWaitingForSignal = EvalOut.bWaitingForSignal;
 			}
 		});
 }

@@ -30,7 +30,7 @@ void UVehicleParamsInitProcessor::ConfigureQueries()
 	EntityQuery.AddRequirement<FTransformFragment>(EMassFragmentAccess::ReadWrite);
 	EntityQuery.AddRequirement<FMassRepresentationFragment>(EMassFragmentAccess::ReadWrite);
 	EntityQuery.AddRequirement<FMassRepresentationLODFragment >(EMassFragmentAccess::ReadOnly);
-	// ¿ÉÑ¡£º°´ Chunk ¹ıÂË£¬½öµ±±¾Ö¡»á¸üĞÂ¿ÉÊÓ»¯Ê±²ÅĞ´£¨±ÜÃâÊıÁ¿¶Ô²»Æë£©
+	// å¯é€‰ï¼šæŒ‰ Chunk è¿‡æ»¤ï¼Œä»…å½“æœ¬å¸§ä¼šæ›´æ–°å¯è§†åŒ–æ—¶æ‰å†™ï¼ˆé¿å…æ•°é‡å¯¹ä¸é½ï¼‰
 	EntityQuery.AddChunkRequirement<FMassVisualizationChunkFragment>(EMassFragmentAccess::ReadOnly);
 }
 
@@ -81,15 +81,24 @@ void UVehicleParamsInitProcessor::Execute(FMassEntityManager& EntityManager, FMa
 				FTransformFragment& Transform = TransformList[EntityIndex];
 				FMassRepresentationFragment& Representation = RepresentationList[EntityIndex];
 
-				//ÉèÖÃÏà¹ØÊôĞÔ			
+				//è®¾ç½®ç›¸å…³å±æ€§			
 				FZoneGraphLaneLocation LaneLocation = InitData.LaneLocations[CountInTypes];
 
 				VehicleMovement.LaneLocation = LaneLocation;
 				//Transform.SetTransform(FTransform(LaneLocation.Direction.ToOrientationQuat(), LaneLocation.Position));
 
+				float InitLaneLength = 0.0f;
+				if (TrafficSimSubsystem && TrafficSimSubsystem->ZoneGraphStorage)
+				{
+					UE::ZoneGraph::Query::GetLaneLength(*TrafficSimSubsystem->ZoneGraphStorage, LaneLocation.LaneHandle, InitLaneLength);
+				}
+				VehicleMovement.LeftDistance = FMath::Max(0.0f, InitLaneLength - LaneLocation.DistanceAlongLane);
+				VehicleMovement.SignalWaitTime = 0.0f;
+				VehicleMovement.bWaitingForSignal = false;
+
 				//UE_LOG(LogTemp, Log, TEXT("Found Lane: %s"), *LaneLocation.LaneHandle.ToString());
 				TArray<int32> NextLanes;
-				VehicleMovement.NextLane = TrafficSimSubsystem->ChooseNextLane(VehicleMovement.LaneLocation.LaneHandle.Index, NextLanes);
+				VehicleMovement.NextLane = TrafficSimSubsystem ? TrafficSimSubsystem->ChooseNextLane(VehicleMovement.LaneLocation.LaneHandle.Index, NextLanes) : INDEX_NONE;
 
 				VehicleMovement.VehicleHandle = Context.GetEntity(EntityIndex);
 
@@ -107,10 +116,10 @@ void UVehicleParamsInitProcessor::Execute(FMassEntityManager& EntityManager, FMa
 				UE_LOG(LogTrafficSim, VeryVerbose, TEXT("Entity %s Init: Lane %s NextLane %d Speed %.2f,TargetSpeed:%.2f"), *VehicleMovement.VehicleHandle.DebugGetDescription(),
 					*VehicleMovement.LaneLocation.LaneHandle.ToString(), VehicleMovement.NextLane, VehicleMovement.Speed, VehicleMovement.TargetSpeed);
 
-				// Ğ´Èë Per-Instance Custom Data£¨°üº¬ÊµÌå SerialNumber µÈ£©
+				// å†™å…¥ Per-Instance Custom Dataï¼ˆåŒ…å«å®ä½“ SerialNumber ç­‰ï¼‰
 				if(0)
 				{
-					// ¿ìËÙÌø¹ı²»»á¸üĞÂµÄ Chunk
+					// å¿«é€Ÿè·³è¿‡ä¸ä¼šæ›´æ–°çš„ Chunk
 					if (!FMassVisualizationChunkFragment::ShouldUpdateVisualizationForChunk(Context))
 					{
 						return;
@@ -120,29 +129,29 @@ void UVehicleParamsInitProcessor::Execute(FMassEntityManager& EntityManager, FMa
 					FMassEntityHandle Entity = Context.GetEntity(EntityIndex);
 					const int32 EntitySN = Entity.SerialNumber;
 
-					// »ñÈ¡ InstancedStaticMesh µÄË÷Òı
+					// è·å– InstancedStaticMesh çš„ç´¢å¼•
 					const int32 StaticMeshInstanceIndex = Representation.StaticMeshDescIndex;
 					if (StaticMeshInstanceIndex == INDEX_NONE)
 					{
-						continue; // ÎŞĞ§Ë÷Òı£¬Ìø¹ı
+						continue; // æ— æ•ˆç´¢å¼•ï¼Œè·³è¿‡
 					}
 
-					// »ñÈ¡ InstancedStaticMesh ĞÅÏ¢
+					// è·å– InstancedStaticMesh ä¿¡æ¯
 					FMassInstancedStaticMeshInfo& MeshInfo = SMInfos[StaticMeshInstanceIndex];
 
-					// ±¾Ö¡ÓÃÓÚÑ¡Ôñ LOD µÄÖµ£»Èç¹ûÄãÄÜÄÃµ½ÕæÊµ LODSignificance£¬½¨ÒéÌæ»»
+					// æœ¬å¸§ç”¨äºé€‰æ‹© LOD çš„å€¼ï¼›å¦‚æœä½ èƒ½æ‹¿åˆ°çœŸå® LODSignificanceï¼Œå»ºè®®æ›¿æ¢
 					const float LODSignificance = RepresentationLODList[EntityIndex].LODSignificance;
 
-					// 1) Îª¸ÃÊµÀı×·¼ÓÒ»´Î Transform ¸üĞÂ£¨InstanceId Ê¹ÓÃÊµÌåÎ¨Ò»Öµ¼´¿É£©
+					// 1) ä¸ºè¯¥å®ä¾‹è¿½åŠ ä¸€æ¬¡ Transform æ›´æ–°ï¼ˆInstanceId ä½¿ç”¨å®ä½“å”¯ä¸€å€¼å³å¯ï¼‰
 					//const FTransform CurrentXf = Transform.GetTransform();
 					//MeshInfo.AddBatchedTransform(
-					//	EntitySN,             // InstanceId£¨Óë×Ô¶¨ÒåÊı¾İÍ¬Ò»ÊµÀıÒªÒ»ÖÂ£©
+					//	EntitySN,             // InstanceIdï¼ˆä¸è‡ªå®šä¹‰æ•°æ®åŒä¸€å®ä¾‹è¦ä¸€è‡´ï¼‰
 					//	CurrentXf,            // Transform
-					//	CurrentXf,            // PrevTransform£¨³õÊ¼»¯ÓÃÏàÍ¬Öµ¼´¿É£©
+					//	CurrentXf,            // PrevTransformï¼ˆåˆå§‹åŒ–ç”¨ç›¸åŒå€¼å³å¯ï¼‰
 					//	LODSignificance
 					//);
 
-					// 2) ÖğÊµÀıĞ´Èë×Ô¶¨ÒåÊı¾İ£¨ÊıÁ¿ÓëÉÏÃæµÄ AddBatchedTransform µ÷ÓÃ´ÎÊıÑÏ¸ñÒ»ÖÂ£©
+					// 2) é€å®ä¾‹å†™å…¥è‡ªå®šä¹‰æ•°æ®ï¼ˆæ•°é‡ä¸ä¸Šé¢çš„ AddBatchedTransform è°ƒç”¨æ¬¡æ•°ä¸¥æ ¼ä¸€è‡´ï¼‰
 					struct FVehicleISMCustomData
 					{
 						float SerialNumber;

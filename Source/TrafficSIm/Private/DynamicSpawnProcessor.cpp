@@ -253,6 +253,15 @@ void UDynamicSpawnProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 					const FMassRepresentationLODFragment& RepresentationLOD = System.GetFragmentDataChecked<FMassRepresentationLODFragment>(NewEntities[i]);
 
 					MoveFrag.LaneLocation = LaneLoc;
+					float InitLaneLength = 0.0f;
+					if (WeakTrafficSim->ZoneGraphStorage)
+					{
+						UE::ZoneGraph::Query::GetLaneLength(*WeakTrafficSim->ZoneGraphStorage, LaneLoc.LaneHandle.Index, InitLaneLength);
+					}
+					MoveFrag.LeftDistance = FMath::Max(0.0f, InitLaneLength - LaneLoc.DistanceAlongLane);
+					MoveFrag.FreezeTime = 0.0f;
+					MoveFrag.SignalWaitTime = 0.0f;
+					MoveFrag.bWaitingForSignal = false;
 					TransformFrag.SetTransform(FTransform(LaneLoc.Direction.ToOrientationQuat(), LaneLoc.Position));
 					MoveFrag.VehicleHandle = NewEntities[i];
 
