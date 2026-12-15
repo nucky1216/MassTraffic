@@ -43,19 +43,32 @@ void UTrafficLightInitProcessor::Execute(FMassEntityManager& EntityManager, FMas
 		UE_LOG(LogTrafficLight, Error, TEXT("TrafficLightInitProcessor requires FTrafiicLightInitData to be set in the context."));
 	}
 	FTrafficLightInitData& InitData = Context.GetMutableAuxData().GetMutable<FTrafficLightInitData>();
+	int32 GlobalEntityIndex = 0;
 
 	
-	EntityQuery.ForEachEntityChunk(EntityManager, Context, [&](FMassExecutionContext& Context)
+	EntityQuery.ForEachEntityChunk(EntityManager, Context, [&](FMassExecutionContext& ChunkContext)
 	{
-		const int32 NumEntities = Context.GetNumEntities();
-		TArrayView<FTransformFragment> LocationList = Context.GetMutableFragmentView<FTransformFragment>();
-		TArrayView<FTrafficLightFragment> TrafficLightFragments = Context.GetMutableFragmentView<FTrafficLightFragment>();
+		const int32 NumEntities = ChunkContext.GetNumEntities();
+		TArrayView<FTransformFragment> LocationList = ChunkContext.GetMutableFragmentView<FTransformFragment>();
+		TArrayView<FTrafficLightFragment> TrafficLightFragments = ChunkContext.GetMutableFragmentView<FTrafficLightFragment>();
 
 		
 		for (int32 EntityIndex = 0; EntityIndex < NumEntities; ++EntityIndex)
 		{	
+			const int32 DataIdx = GlobalEntityIndex++;
+			if (!InitData.TrafficLightTransforms.IsValidIndex(DataIdx)
+				|| !InitData.ZoneIndex.IsValidIndex(DataIdx)
+				|| !InitData.StartSideIndex.IsValidIndex(DataIdx)
+				|| !InitData.Arr_CrossID.IsValidIndex(DataIdx)
+				|| !InitData.Arr_PhaseControlledLanes.IsValidIndex(DataIdx)
+				|| !InitData.Arr_PhaseLanes.IsValidIndex(DataIdx))
+			{
+				UE_LOG(LogTrafficLight, Warning, TEXT("TrafficLightInitProcessor: DataIdx %d out of InitData bounds"), DataIdx);
+				continue;
+			}
+
 			FTrafficLightFragment& TrafficLightFragment = TrafficLightFragments[EntityIndex];
-			LocationList[EntityIndex].GetMutableTransform() = InitData.TrafficLightTransforms[EntityIndex];
+			LocationList[EntityIndex].GetMutableTransform() = InitData.TrafficLightTransforms[DataIdx];
 
 			//DrawDebugPoint(GetWorld(), LocationList[EntityIndex].GetTransform().GetLocation(), 20.0f, FColor::Green, true, 60.0f);
 
@@ -63,11 +76,11 @@ void UTrafficLightInitProcessor::Execute(FMassEntityManager& EntityManager, FMas
 			int32& ZoneIndex = TrafficLightFragment.ZoneIndex;
 			double& TimeInDuration = TrafficLightFragment.TimeInDuration;
 
-			TrafficLightFragment.CrossID = InitData.Arr_CrossID[EntityIndex];
+			TrafficLightFragment.CrossID = InitData.Arr_CrossID[DataIdx];
 
-			TrafficLightFragment.PhaseControlledLanes = InitData.Arr_PhaseControlledLanes[EntityIndex];
+			TrafficLightFragment.PhaseControlledLanes = InitData.Arr_PhaseControlledLanes[DataIdx];
 
-			if (TrafficSimSubsystem->ZoneGraphStorage->Lanes.Num() <= 0)
+			if (!TrafficSimSubsystem || !TrafficSimSubsystem->ZoneGraphStorage || TrafficSimSubsystem->ZoneGraphStorage->Lanes.Num() <= 0)
 			{
 				UE_LOG(LogTrafficLight, Warning, TEXT("ZoneGraphStorage has no Lanes data"));
 				continue;
@@ -113,17 +126,17 @@ void UTrafficLightInitProcessor::Execute(FMassEntityManager& EntityManager, FMas
 			}
 
 
-			TrafficLightSubsystem->RegisterCrossEntity(TrafficLightFragment.CrossID,Context.GetEntity(EntityIndex));
+			TrafficLightSubsystem->RegisterCrossEntity(TrafficLightFragment.CrossID, ChunkContext.GetEntity(EntityIndex));
 
-			ZoneIndex = InitData.ZoneIndex[EntityIndex];
-			SideIndex= InitData.StartSideIndex[EntityIndex];
-			TrafficLightSubsystem->RegisterZoneEntity(ZoneIndex, Context.GetEntity(EntityIndex));
+			ZoneIndex = InitData.ZoneIndex[DataIdx];
+			SideIndex = InitData.StartSideIndex[DataIdx];
+			TrafficLightSubsystem->RegisterZoneEntity(ZoneIndex, ChunkContext.GetEntity(EntityIndex));
 
 			ETrafficSignalType TrafficSignalType = TrafficLightFragment.CurrentLightState;
 			TimeInDuration = TrafficLightFragment.LightDurations[TrafficSignalType];
 
 			//Init the PhaseLanes
-			TrafficLightFragment.CrossPhaseLanes = InitData.Arr_PhaseLanes[EntityIndex];
+			TrafficLightFragment.CrossPhaseLanes = InitData.Arr_PhaseLanes[DataIdx];
 
 			if (TrafficLightFragment.CrossPhaseLanes.IsEmpty()
 				&& TrafficLightSubsystem->GetOrBuildIntersectionSignalPlan(ZoneIndex, TrafficLightFragment.ActiveSignalPlan))

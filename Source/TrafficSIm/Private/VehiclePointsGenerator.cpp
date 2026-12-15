@@ -13,15 +13,47 @@
 
 void UVehiclePointsGenerator::Generate(UObject& QueryOwner, TConstArrayView<FMassSpawnedEntityType> EntityTypes, int32 Count, FFinishedGeneratingSpawnDataSignature& FinishedGeneratingSpawnPointsDelegate) const
 {
+	TArray<FMassEntitySpawnDataGeneratorResult> Results;
+
 	UWorld* World = GetWorld();
+	if (!World)
+	{
+		UE_LOG(LogTrafficSim, Warning, TEXT("UVehiclePointsGenerator::Generate - World is null"));
+		FinishedGeneratingSpawnPointsDelegate.ExecuteIfBound(Results);
+		return;
+	}
+
 	UZoneGraphSubsystem* ZoneGraphSubsystem = UWorld::GetSubsystem<UZoneGraphSubsystem>(World);
 	UTrafficSimSubsystem* TrafficSimSubsystem = UWorld::GetSubsystem<UTrafficSimSubsystem>(World);
-
+	if (!ZoneGraphSubsystem || !TrafficSimSubsystem)
+	{
+		UE_LOG(LogTrafficSim, Warning, TEXT("UVehiclePointsGenerator::Generate - Missing ZoneGraphSubsystem or TrafficSimSubsystem"));
+		FinishedGeneratingSpawnPointsDelegate.ExecuteIfBound(Results);
+		return;
+	}
 
 	ZoneGraphSubsystem->GetRegisteredZoneGraphData();
 
-    
-    const FZoneGraphStorage& ZoneGraphStorage = ZoneGraphData->GetStorage();
+	AZoneGraphData* ActiveZoneGraphData = ZoneGraphData;
+	if (!ActiveZoneGraphData)
+	{
+		for (TActorIterator<AZoneGraphData> It(World); It; ++It)
+		{
+			if (IsValid(*It) && !It->IsActorBeingDestroyed() && It->GetStorage().Lanes.Num() > 0)
+			{
+				ActiveZoneGraphData = *It;
+				break;
+			}
+		}
+	}
+	if (!ActiveZoneGraphData)
+	{
+		UE_LOG(LogTrafficSim, Warning, TEXT("UVehiclePointsGenerator::Generate - ZoneGraphData is null"));
+		FinishedGeneratingSpawnPointsDelegate.ExecuteIfBound(Results);
+		return;
+	}
+
+	const FZoneGraphStorage& ZoneGraphStorage = ActiveZoneGraphData->GetStorage();
 
 	struct FLaneConfigs {
 		FZoneGraphLaneLocation LaneLocation;
@@ -37,31 +69,37 @@ void UVehiclePointsGenerator::Generate(UObject& QueryOwner, TConstArrayView<FMas
 	TMultiMap<int32, FLaneConfigs> TypeIdx2SpawnLoc;
 	TypeIdx2SpawnLoc.Empty();
 
-	//ÌáÈ¡ËùÓĞÅäÖÃµÄ³µÁ¾³¤¶È
+	//æå–æ‰€æœ‰é…ç½®çš„è½¦è¾†é•¿åº¦
 	TArray<float> VehicleLenth;
 	TArray<float> PrefixSum;
 	TrafficSimSubsystem->InitializeTrafficTypes(EntityTypes, ConnectorTag);
 	TrafficSimSubsystem->TagLaneSpeedGapSetup(TagLaneSpeed, TagLaneGap);
 	TrafficSimSubsystem->GetVehicleConfigs(VehicleLenth, PrefixSum);
+	if (VehicleLenth.IsEmpty() || PrefixSum.IsEmpty())
+	{
+		UE_LOG(LogTrafficSim, Warning, TEXT("UVehiclePointsGenerator::Generate - VehicleConfigs empty"));
+		FinishedGeneratingSpawnPointsDelegate.ExecuteIfBound(Results);
+		return;
+	}
 
 	auto SelectRandomItem = [&]()
 		{
-			float R = FMath::FRand(); // Éú³É 0~1 µÄËæ»úÊı
+			float R = FMath::FRand(); // ç”Ÿæˆ 0~1 çš„éšæœºæ•°
 			for (int32 i = 0; i < PrefixSum.Num(); i++)
 			{
 				if (R <= PrefixSum[i])
 				{
-					return i; // ·µ»ØÑ¡ÖĞµÄÔªËØ
+					return i; // è¿”å›é€‰ä¸­çš„å…ƒç´ 
 				}
 			}
-			return PrefixSum.Num()-1; // ÀíÂÛÉÏ²»»á×ßµ½ÕâÀï
+			return PrefixSum.Num()-1; // ç†è®ºä¸Šä¸ä¼šèµ°åˆ°è¿™é‡Œ
 		};
 
 	for (int32 i = 0; i < ZoneGraphStorage.Lanes.Num(); i++)
 	{
 		float LaneLength = 0.0;
 		UE::ZoneGraph::Query::GetLaneLength(ZoneGraphStorage, i, LaneLength);
-		//TO-DO:: tagµÄ¹ıÂË
+		//TO-DO:: tagçš„è¿‡æ»¤
 		const FZoneGraphTagMask& LaneTags = ZoneGraphStorage.Lanes[i].Tags;
 		if (!LaneFilter.Pass(LaneTags))
 		{
@@ -77,14 +115,15 @@ void UVehiclePointsGenerator::Generate(UObject& QueryOwner, TConstArrayView<FMas
 			Distance = Gap + Distance + VehicleLenth[ConfigRandIndex] / 2.0f;
 			if (Distance+ VehicleLenth[ConfigRandIndex]< LaneLength)
 			{
-				// ÔÚZoneGraphÉÏ¼ÆËãÎ»ÖÃ
+				// åœ¨ZoneGraphä¸Šè®¡ç®—ä½ç½®
 				FZoneGraphLaneLocation LaneLocation;
 				UE::ZoneGraph::Query::CalculateLocationAlongLane(ZoneGraphStorage, i, Distance, LaneLocation);
-				float MaxSpeed, MinSpeed;
+				float MaxSpeed = 60.0f;
+				float MinSpeed = 30.0f;
 				FZoneGraphTag LaneTag;
-				float Speed = TrafficSimSubsystem->GetLaneSpeedByTag(LaneTags, MinSpeed, MaxSpeed,LaneTag);
+				const float Speed = TrafficSimSubsystem->GetLaneSpeedByTag(LaneTags, MaxSpeed, MinSpeed, LaneTag);
 
-				FLaneConfigs LaneConfigInfor(LaneLocation, Speed, MinSpeed, MaxSpeed, LaneTag);
+				FLaneConfigs LaneConfigInfor(LaneLocation, Speed, MaxSpeed, MinSpeed, LaneTag);
 				TypeIdx2SpawnLoc.Add(ConfigRandIndex, LaneConfigInfor);
 				
 				Distance = Distance + VehicleLenth[ConfigRandIndex] / 2.0f;
@@ -100,9 +139,8 @@ void UVehiclePointsGenerator::Generate(UObject& QueryOwner, TConstArrayView<FMas
 		}
 	}
     
-	TArray<FMassEntitySpawnDataGeneratorResult> Results;
 	
-	//¹¹½¨Éú³ÉÊı¾İ
+	//æ„å»ºç”Ÿæˆæ•°æ®
 	//BuildResultsFromEntityTypes(Count, EntityTypes, Results);
 	TArray<int32> ResultsIdx;
 	TypeIdx2SpawnLoc.GetKeys(ResultsIdx);
@@ -128,9 +166,9 @@ void UVehiclePointsGenerator::Generate(UObject& QueryOwner, TConstArrayView<FMas
 		TArray<FLaneConfigs> SpawnLocations;
 		TypeIdx2SpawnLoc.MultiFind(Result.EntityConfigIndex, SpawnLocations);
 
-		//ÉèÖÃ³õÊ¼»¯´¦ÀíÆ÷
+		//è®¾ç½®åˆå§‹åŒ–å¤„ç†å™¨
 		Result.SpawnDataProcessor = UVehicleParamsInitProcessor::StaticClass();
-		//ÉèÖÃ¸¨ÖúÊı¾İÀàĞÍ
+		//è®¾ç½®è¾…åŠ©æ•°æ®ç±»å‹
 		Result.SpawnData.InitializeAs<FVehicleInitData>();
 		FVehicleInitData& InitData = Result.SpawnData.GetMutable<FVehicleInitData>();
 
@@ -138,6 +176,7 @@ void UVehiclePointsGenerator::Generate(UObject& QueryOwner, TConstArrayView<FMas
 		InitData.TargetSpeeds.Reserve(Result.NumEntities);
 		InitData.MinSpeeds.Reserve(Result.NumEntities);
 		InitData.MaxSpeeds.Reserve(Result.NumEntities);
+		InitData.LaneSpeedTags.Reserve(Result.NumEntities);
 
 		for(int32 LocationIdx = 0; LocationIdx < SpawnLocations.Num(); ++LocationIdx)
 		{
@@ -153,7 +192,7 @@ void UVehiclePointsGenerator::Generate(UObject& QueryOwner, TConstArrayView<FMas
 
 	}
     
-	FinishedGeneratingSpawnPointsDelegate.Execute(Results);
+	FinishedGeneratingSpawnPointsDelegate.ExecuteIfBound(Results);
 
 }
 

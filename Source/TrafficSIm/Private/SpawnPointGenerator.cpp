@@ -1,4 +1,5 @@
 #include "SpawnPointGenerator.h"
+#include "EngineUtils.h"
 #include "ZoneGraphData.h"
 #include "ZoneGraphSubsystem.h"
 #include "MassSpawnLocationProcessor.h"
@@ -11,12 +12,12 @@ void USpawnPointGenerator::Generate(UObject& QueryOwner, TConstArrayView<FMassSp
 {
 	UWorld* World = GetWorld();
 
-	TArray<FMassEntitySpawnDataGeneratorResult> Results; // È·±£ÈÎºÎÇé¿öÏÂ¶¼ÄÜ»Øµ÷
+	TArray<FMassEntitySpawnDataGeneratorResult> Results; // ç¡®ä¿ä»»ä½•æƒ…å†µä¸‹éƒ½èƒ½å›è°ƒ
 
 	if (!World)
 	{
 		UE_LOG(LogTemp, Warning, TEXT("USpawnPointGenerator::Generate - World is null"));
-		FinishedGeneratingSpawnPointsDelegate.Execute(Results);
+		FinishedGeneratingSpawnPointsDelegate.ExecuteIfBound(Results);
 		return;
 	}
 
@@ -24,18 +25,31 @@ void USpawnPointGenerator::Generate(UObject& QueryOwner, TConstArrayView<FMassSp
 	if (!ZoneGraphSubsystem)
 	{
 		UE_LOG(LogTemp, Warning, TEXT("No ZoneGraphSubsystem found"));
-		FinishedGeneratingSpawnPointsDelegate.Execute(Results);
+		FinishedGeneratingSpawnPointsDelegate.ExecuteIfBound(Results);
 		return;
 	}
 
-	if (!ZoneGraphData)
+	AZoneGraphData* ActiveZoneGraphData = ZoneGraphData;
+	if (!ActiveZoneGraphData)
+	{
+		for (TActorIterator<AZoneGraphData> It(World); It; ++It)
+		{
+			if (IsValid(*It) && !It->IsActorBeingDestroyed() && It->GetStorage().Lanes.Num() > 0)
+			{
+				ActiveZoneGraphData = *It;
+				break;
+			}
+		}
+	}
+
+	if (!ActiveZoneGraphData)
 	{
 		UE_LOG(LogTemp, Warning, TEXT("No ZoneGraphData found"));
-		FinishedGeneratingSpawnPointsDelegate.Execute(Results);
+		FinishedGeneratingSpawnPointsDelegate.ExecuteIfBound(Results);
 		return;
 	}
 
-	const FZoneGraphStorage& ZoneGraphStorage = ZoneGraphData->GetStorage();
+	const FZoneGraphStorage& ZoneGraphStorage = ActiveZoneGraphData->GetStorage();
 
 	UTrafficSimSubsystem* TrafficSimSubsystem = World->GetSubsystem<UTrafficSimSubsystem>();
 	if (!TrafficSimSubsystem)
@@ -43,7 +57,7 @@ void USpawnPointGenerator::Generate(UObject& QueryOwner, TConstArrayView<FMassSp
 		UE_LOG(LogTrafficSim, Warning, TEXT("Failed to Get TrafficSimSubsystem"));
 	}
 
-	// ÕÒµ½ËùÓĞÃ»ÓĞ Incoming Á´½ÓÇÒ²»°üº¬ ConnectorTag µÄ³µµÀ
+	// æ‰¾åˆ°æ‰€æœ‰æ²¡æœ‰ Incoming é“¾æ¥ä¸”ä¸åŒ…å« ConnectorTag çš„è½¦é“ï¼ˆå…¼é¡¾æœ¬åœ°ä¸ Subsystem æ ‡ç­¾ä»¥æ¶ˆé™¤ BeginPlay æ—¶åºç«æ€ï¼‰
 	TArray<int32> StartLanes;
 	StartLanes.Reserve(ZoneGraphStorage.Lanes.Num());
 
@@ -53,13 +67,13 @@ void USpawnPointGenerator::Generate(UObject& QueryOwner, TConstArrayView<FMassSp
 
 		bool bIsStartLane = true;
 
-		// ½öµ± TrafficSimSubsystem ´æÔÚÊ±¼ì²é ConnectorTag
-		if (TrafficSimSubsystem && Lane.Tags.Contains(TrafficSimSubsystem->ConnectorTag))
+		if ((ConnectorTag.IsValid() && Lane.Tags.Contains(ConnectorTag))
+			|| (TrafficSimSubsystem && TrafficSimSubsystem->ConnectorTag.IsValid() && Lane.Tags.Contains(TrafficSimSubsystem->ConnectorTag)))
 		{
 			bIsStartLane = false;
 		}
 
-		// ÈôÈÔ¿ÉÄÜÊÇÆğÊ¼³µµÀ£¬Ôò¼ì²éÊÇ·ñÓĞ Incoming
+		// è‹¥ä»å¯èƒ½æ˜¯èµ·å§‹è½¦é“ï¼Œåˆ™æ£€æŸ¥æ˜¯å¦æœ‰ Incoming
 		for (int32 j = Lane.LinksBegin; bIsStartLane && j < Lane.LinksEnd; j++)
 		{
 			const FZoneLaneLinkData& Link = ZoneGraphStorage.LaneLinks[j];
@@ -76,19 +90,18 @@ void USpawnPointGenerator::Generate(UObject& QueryOwner, TConstArrayView<FMassSp
 		}
 	}
 
-	// ÈôÇëÇóÊıÁ¿ÓĞÏŞÖÆ£¬×ñÑ­ Count
+	// è‹¥è¯·æ±‚æ•°é‡æœ‰é™åˆ¶ï¼Œéµå¾ª Count
 	const int32 NumToSpawn = (Count >= 0) ? FMath::Min(Count, StartLanes.Num()) : StartLanes.Num();
 
 	if (NumToSpawn <= 0)
 	{
-		// ÈÔĞè»Øµ÷ÒÔÍ¨Öª MassSpawner£ºÉú³ÉÍê³É£¨µ«ÎŞÊµÌå£©
-		FinishedGeneratingSpawnPointsDelegate.Execute(Results);
+		FinishedGeneratingSpawnPointsDelegate.ExecuteIfBound(Results);
 		return;
 	}
 
-	// ¹¹½¨Éú³ÉÊı¾İ
+	// æ„å»ºç”Ÿæˆæ•°æ®
 	FMassEntitySpawnDataGeneratorResult& Res = Results.AddDefaulted_GetRef();
-	Res.EntityConfigIndex = 0; // Ä¬ÈÏÊ¹ÓÃµÚÒ»¸öÅäÖÃ£¨ÈçĞè°´ÀàĞÍ·ÖÅä£¬¿ÉÔÚ´Ë¸ù¾İ EntityTypes ¾ö²ß£©
+	Res.EntityConfigIndex = 0;
 	Res.NumEntities = NumToSpawn;
 
 	Res.SpawnDataProcessor = USpawnPointInitProcessor::StaticClass();
@@ -106,5 +119,5 @@ void USpawnPointGenerator::Generate(UObject& QueryOwner, TConstArrayView<FMassSp
 		InitLaneLocation = LaneLocation;
 	}
 
-	FinishedGeneratingSpawnPointsDelegate.Execute(Results);
+	FinishedGeneratingSpawnPointsDelegate.ExecuteIfBound(Results);
 }

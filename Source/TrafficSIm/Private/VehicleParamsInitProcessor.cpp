@@ -77,6 +77,17 @@ void UVehicleParamsInitProcessor::Execute(FMassEntityManager& EntityManager, FMa
 
 			for (int32 EntityIndex = 0; EntityIndex < EntityCount; ++EntityIndex)
 			{
+				if (!InitData.LaneLocations.IsValidIndex(CountInTypes)
+					|| !InitData.TargetSpeeds.IsValidIndex(CountInTypes)
+					|| !InitData.MinSpeeds.IsValidIndex(CountInTypes)
+					|| !InitData.MaxSpeeds.IsValidIndex(CountInTypes)
+					|| !InitData.LaneSpeedTags.IsValidIndex(CountInTypes))
+				{
+					UE_LOG(LogTrafficSim, Warning, TEXT("VehicleParamsInitProcessor: CountInTypes %d out of InitData bounds"), CountInTypes);
+					++CountInTypes;
+					continue;
+				}
+
 				FMassVehicleMovementFragment& VehicleMovement = VehicleMovementList[EntityIndex];
 				FTransformFragment& Transform = TransformList[EntityIndex];
 				FMassRepresentationFragment& Representation = RepresentationList[EntityIndex];

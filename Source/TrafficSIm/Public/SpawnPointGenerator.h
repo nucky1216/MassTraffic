@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "MassEntitySpawnDataGeneratorBase.h"
 #include "MassSpawner.h"
+#include "ZoneGraphTypes.h"
 #include "SpawnPointGenerator.generated.h"
 
 class AZoneGraphData;
@@ -24,5 +25,9 @@ class TRAFFICSIM_API USpawnPointGenerator : public UMassEntitySpawnDataGenerator
 
 	UPROPERTY(EditAnywhere)
 	AMassSpawner* VehicleSpawner;
+
+	/** 显式指定的路口连接器 Tag（消除 SpawnPoint 早于 VehiclePoints 执行导致路口内误生成发车点的时序竞态） */
+	UPROPERTY(EditAnywhere, Category = "SpawnPoint", meta = (DisplayName = "路口连接器标签"))
+	FZoneGraphTag ConnectorTag;
 
 };

@@ -1,7 +1,10 @@
 #include "Misc/AutomationTest.h"
 #include "HAL/IConsoleManager.h"
+#include "SpawnPointGenerator.h"
 #include "SpeedControlProcessor.h"
+#include "TrafficLightGenerator.h"
 #include "TrafficLightSubsystem.h"
+#include "VehiclePointsGenerator.h"
 #include "ZoneGraphTypes.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -294,6 +297,42 @@ bool FTrafficSimSignalP0MultiRateStepTest::RunTest(const FString& Parameters)
 	TestTrue(FString::Printf(TEXT("60Hz run stops behind stop line (Speed=%.2f LeftDist=%.1f)"), Speed60Hz, LeftDist60Hz), Speed60Hz < 0.5f && LeftDist60Hz > 200.0f);
 	TestTrue(FString::Printf(TEXT("15Hz (4x step) run stops behind stop line (Speed=%.2f LeftDist=%.1f)"), Speed15Hz, LeftDist15Hz), Speed15Hz < 0.5f && LeftDist15Hz > 200.0f);
 	TestTrue(FString::Printf(TEXT("60Hz and 15Hz stopping distances stay within 150cm (Diff=%.1f)"), FMath::Abs(LeftDist60Hz - LeftDist15Hz)), FMath::Abs(LeftDist60Hz - LeftDist15Hz) < 150.0f);
+	return true;
+}
+
+namespace
+{
+	void VerifyGeneratorSafeCallback(
+		FAutomationTestBase& Test,
+		UMassEntitySpawnDataGeneratorBase* Gen,
+		const TArray<FMassSpawnedEntityType>& EmptyTypes,
+		const TCHAR* Name)
+	{
+		bool bCallbackInvoked = false;
+		int32 CallbackResultCount = -1;
+		FFinishedGeneratingSpawnDataSignature Delegate = FFinishedGeneratingSpawnDataSignature::CreateLambda(
+			[&bCallbackInvoked, &CallbackResultCount](TConstArrayView<FMassEntitySpawnDataGeneratorResult> Results)
+			{
+				bCallbackInvoked = true;
+				CallbackResultCount = Results.Num();
+			});
+		Gen->Generate(*Gen, EmptyTypes, -1, Delegate);
+		Test.TestTrue(FString::Printf(TEXT("%s invokes finish callback safely on missing World/ZoneGraph"), Name), bCallbackInvoked);
+		Test.TestEqual(FString::Printf(TEXT("%s returns 0 spawn batches when unconfigured"), Name), CallbackResultCount, 0);
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTrafficSimGeneratorsSafeCallbackTest,
+	"TrafficSim.SignalPerceptionP0.GeneratorsSafeCallbackWithoutWorldOrConfig",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FTrafficSimGeneratorsSafeCallbackTest::RunTest(const FString& Parameters)
+{
+	TArray<FMassSpawnedEntityType> EmptyTypes;
+	AddExpectedError(TEXT("World is null"), EAutomationExpectedErrorFlags::Contains, 3);
+	VerifyGeneratorSafeCallback(*this, NewObject<UTrafficLightGenerator>(), EmptyTypes, TEXT("UTrafficLightGenerator"));
+	VerifyGeneratorSafeCallback(*this, NewObject<USpawnPointGenerator>(), EmptyTypes, TEXT("USpawnPointGenerator"));
+	VerifyGeneratorSafeCallback(*this, NewObject<UVehiclePointsGenerator>(), EmptyTypes, TEXT("UVehiclePointsGenerator"));
 	return true;
 }
 
