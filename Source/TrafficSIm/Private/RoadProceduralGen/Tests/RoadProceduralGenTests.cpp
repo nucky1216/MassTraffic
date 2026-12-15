@@ -5,6 +5,7 @@
 #include "Components/SplineMeshComponent.h"
 #include "Components/WidgetComponent.h"
 #include "Engine/World.h"
+#include "Framework/Application/SlateApplication.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialExpression.h"
 #include "Materials/MaterialInstanceConstant.h"
@@ -1078,6 +1079,62 @@ bool FRoadProceduralSignalStateAndHeatmapSyncTest::RunTest(const FString& Parame
 					TestEqual(TEXT("黄灯倒计时灯色为 Yellow(1)"), FMath::RoundToInt(CountdownISM->PerInstanceSMCustomData[Base + 2]), 1);
 				}
 			}
+		}
+
+		// 验证俯视角进口边 HUD 锚点对齐入口边中心+微抬高度，且简化控件切换组合绿箭头 / 红黄圆点准确
+		if (GenActor->GetExtractedIntersections().Num() > 0)
+		{
+			const FIntersectionPolygonTopology& IntPoly = GenActor->GetExtractedIntersections()[0];
+			if (const FIntersectionEdgeAnchor* Entry0Edge = IntPoly.Edges.FindByPredicate([](const FIntersectionEdgeAnchor& E) { return E.EntryId == 0; }))
+			{
+				const FProceduralSignalCountdownBinding* Entry0CDBind = GenActor->GetSignalCountdownBindings().FindByPredicate(
+					[](const FProceduralSignalCountdownBinding& B) { return B.IntersectionZoneIndex == 0 && B.EntryId == 0; });
+				if (TestNotNull(TEXT("Entry 0 应生成倒计时与 HUD 绑定"), Entry0CDBind))
+				{
+					const float Dist2D = FVector::Dist2D(Entry0CDBind->HUDAnchorWorldPos, Entry0Edge->CenterPos);
+					const float DeltaZ = Entry0CDBind->HUDAnchorWorldPos.Z - Entry0Edge->CenterPos.Z;
+					TestTrue(TEXT("HUD 锚点水平位置应对齐入口边中心 (<1cm)"), Dist2D < 1.0f);
+					TestTrue(TEXT("HUD 锚点高度应在入口边中心上方微抬 (80~200cm)"), DeltaZ >= 80.0f && DeltaZ <= 200.0f);
+				}
+			}
+		}
+
+		if (UTrafficSignalEdgeHUDWidget* TestHUD = NewObject<UTrafficSignalEdgeHUDWidget>(TestWorld))
+		{
+			if (FSlateApplication::IsInitialized())
+			{
+				TestHUD->TakeWidget();
+			}
+			TestHUD->ConfigureAllowedTurns(5); // 直行 + 右转
+
+			FEdgeSignalCountdownSnapshot GreenSnap;
+			GreenSnap.bValid = true;
+			GreenSnap.PrimaryState = ELaneSignalState::Green;
+			GreenSnap.OpenTurnMask = 5;
+			GreenSnap.PrimaryRemainingSeconds = 7;
+			TestHUD->UpdateSignalSnapshot(GreenSnap);
+			TestFalse(TEXT("绿灯直+右放行时应显示绿色组合箭头而非圆点"), TestHUD->IsShowingBlockedCircle());
+			TestEqual(TEXT("绿灯放行掩码应为 直+右(5)"), TestHUD->GetCachedOpenTurnMask(), 5);
+			TestEqual(TEXT("绿灯剩余倒计时应为 7s"), TestHUD->GetCachedRemainingSeconds(), 7);
+
+			FEdgeSignalCountdownSnapshot RedSnap;
+			RedSnap.bValid = true;
+			RedSnap.PrimaryState = ELaneSignalState::Red;
+			RedSnap.OpenTurnMask = 0;
+			RedSnap.PrimaryRemainingSeconds = 27;
+			TestHUD->UpdateSignalSnapshot(RedSnap);
+			TestTrue(TEXT("全禁行红灯时应显示红色实心圆"), TestHUD->IsShowingBlockedCircle());
+			TestEqual(TEXT("红灯放行掩码应为 0"), TestHUD->GetCachedOpenTurnMask(), 0);
+			TestEqual(TEXT("红灯剩余倒计时应为 27s"), TestHUD->GetCachedRemainingSeconds(), 27);
+
+			FEdgeSignalCountdownSnapshot YellowSnap;
+			YellowSnap.bValid = true;
+			YellowSnap.PrimaryState = ELaneSignalState::Yellow;
+			YellowSnap.OpenTurnMask = 0;
+			YellowSnap.PrimaryRemainingSeconds = 2;
+			TestHUD->UpdateSignalSnapshot(YellowSnap);
+			TestTrue(TEXT("黄灯清空期应显示黄色实心圆"), TestHUD->IsShowingBlockedCircle());
+			TestEqual(TEXT("黄灯主状态应为 Yellow"), TestHUD->GetCachedPrimaryState(), ELaneSignalState::Yellow);
 		}
 	}
 

@@ -816,7 +816,7 @@ void ARoadProceduralGeneratorActor::RebuildEdgeSignalHUDComponents()
 		UWidgetComponent* Comp = NewObject<UWidgetComponent>(this, NAME_None, RF_Transient);
 		Comp->SetWidgetSpace(EWidgetSpace::Screen);
 		Comp->SetDrawAtDesiredSize(true);
-		Comp->SetPivot(FVector2D(0.5f, 0.5f));
+		Comp->SetPivot(FVector2D(0.5f, 1.0f));
 		Comp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
 		Comp->SetCastShadow(false);
 		if (LocalPlayer)

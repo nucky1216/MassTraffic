@@ -724,7 +724,7 @@ void FCNRoadFacilityAssembler::RebuildFacilities(
 						CDBind.EntryId = Edge.EntryId;
 						CDBind.CombinedAllowedTurns = CombinedAllowedTurns;
 						CDBind.CountdownInstanceIndex = CountdownIdx;
-						CDBind.HUDAnchorWorldPos = Edge.CenterPos + TravelRight * (HalfW + 85.0f) - TravelFwd * 210.0f + FVector(0.0f, 0.0f, 140.0f);
+						CDBind.HUDAnchorWorldPos = Edge.CenterPos + Up * 120.0f;
 					}
 				}
 
