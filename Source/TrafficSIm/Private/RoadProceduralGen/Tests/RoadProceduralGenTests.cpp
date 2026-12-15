@@ -1,7 +1,9 @@
 #include "Misc/AutomationTest.h"
 
+#include "Blueprint/UserWidget.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/SplineMeshComponent.h"
+#include "Components/WidgetComponent.h"
 #include "Engine/World.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialExpression.h"
@@ -18,6 +20,7 @@
 #include "RoadProceduralGen/RoadProceduralStyleDataAsset.h"
 #include "RoadProceduralGen/RoadSurfaceMarkingISMBuilder.h"
 #include "RoadProceduralGen/RoadsideDistrictAssembler.h"
+#include "RoadProceduralGen/TrafficSignalEdgeHUDWidget.h"
 #include "TrafficLightSubsystem.h"
 #include "TrafficSimSubsystem.h"
 #include "ZGVisualize/ZoneGraphDrawActor.h"
@@ -739,10 +742,14 @@ bool FRoadProceduralSignalStateAndHeatmapSyncTest::RunTest(const FString& Parame
 
 	TestTrue(TEXT("程序化道路重建成功"), GenActor->RebuildProceduralRoads());
 	UInstancedStaticMeshComponent* HeadISM = GenActor->GetCNFacilityISMSet().SignalVehHeadISM.Get();
+	UInstancedStaticMeshComponent* VertHeadISM = GenActor->GetCNFacilityISMSet().SignalVehHeadVertISM.Get();
+	UInstancedStaticMeshComponent* CountdownISM = GenActor->GetCNFacilityISMSet().SignalCountdownISM.Get();
 	UInstancedStaticMeshComponent* LensISM = GenActor->GetCNFacilityISMSet().SignalLensIndicatorISM.Get();
-	TestTrue(TEXT("应产出带 SignalVehHeadISM 与 LensIndicator 的信号灯语义绑定记录"),
+	TestTrue(TEXT("应产出带 SignalVehHeadISM / SignalCountdownISM / LensIndicator 的信号灯语义绑定记录"),
 		GenActor->GetSignalHeadBindings().Num() >= 2
 		&& IsValid(HeadISM)
+		&& IsValid(VertHeadISM)
+		&& IsValid(CountdownISM)
 		&& IsValid(LensISM));
 	if (HeadISM)
 	{
@@ -765,6 +772,63 @@ bool FRoadProceduralSignalStateAndHeatmapSyncTest::RunTest(const FString& Parame
 				}
 			}
 		}
+	}
+	if (CountdownISM)
+	{
+		TestEqual(TEXT("3D 倒计时屏应按每进口边 1 块生成 (十字路口共 4 块)"), CountdownISM->GetInstanceCount(), 4);
+		TestEqual(TEXT("3D 倒计时屏应分配 4 个 CustomData 通道"), CountdownISM->NumCustomDataFloats, 4);
+	}
+	TestEqual(TEXT("应产出 4 条进口边倒计时与 HUD 锚点绑定记录"), GenActor->GetSignalCountdownBindings().Num(), 4);
+	if (TestWorld->GetGameInstance())
+	{
+		TestEqual(TEXT("完整 GameInstance 环境下应生成 4 个俯视角入口边相位倒计时 UWidgetComponent"), GenActor->GetEdgeSignalHUDComponents().Num(), 4);
+		for (UWidgetComponent* HUDComp : GenActor->GetEdgeSignalHUDComponents())
+		{
+			if (TestNotNull(TEXT("EdgeSignalHUDComponent 有效"), HUDComp))
+			{
+				TestEqual(TEXT("HUD 应采用 EWidgetSpace::Screen"), HUDComp->GetWidgetSpace(), EWidgetSpace::Screen);
+			}
+		}
+		GenActor->SetScreenSignalHUDVisible(false);
+		for (const UWidgetComponent* HUDComp : GenActor->GetEdgeSignalHUDComponents())
+		{
+			TestFalse(TEXT("关闭屏幕相位HUD开关后应隐藏"), HUDComp && HUDComp->IsVisible());
+		}
+		GenActor->SetScreenSignalHUDVisible(true);
+		for (const UWidgetComponent* HUDComp : GenActor->GetEdgeSignalHUDComponents())
+		{
+			TestTrue(TEXT("重新开启屏幕相位HUD开关后应可见"), HUDComp && HUDComp->IsVisible() && !HUDComp->bHiddenInGame);
+		}
+	}
+
+	// 验证纯 C++ 俯视角屏幕控件 UTrafficSignalEdgeHUDWidget 可独立构造并在各相位数更新下不崩溃
+	if (UTrafficSignalEdgeHUDWidget* HUDWidget = CreateWidget<UTrafficSignalEdgeHUDWidget>(TestWorld))
+	{
+		HUDWidget->TakeWidget();
+		HUDWidget->ConfigureAllowedTurns(7);
+		FEdgeSignalCountdownSnapshot TestSnap;
+		TestSnap.bValid = true;
+		TestSnap.PrimaryState = ELaneSignalState::Green;
+		TestSnap.OpenTurnMask = 5;
+		TestSnap.PrimaryRemainingSeconds = 12;
+		HUDWidget->UpdateSignalSnapshot(TestSnap);
+		TestSnap.PrimaryState = ELaneSignalState::Yellow;
+		TestSnap.OpenTurnMask = 0;
+		TestSnap.PrimaryRemainingSeconds = 3;
+		HUDWidget->UpdateSignalSnapshot(TestSnap);
+	}
+
+	// 验证同路口横/竖排随机与强制覆盖策略
+	{
+		URoadProceduralStyleDataAsset* OrientationProbeStyle = DuplicateObject<URoadProceduralStyleDataAsset>(StyleDA, GetTransientPackage());
+		OrientationProbeStyle->LayoutParams.SignalHeadOrientationMode = EProceduralSignalOrientationMode::ForceHorizontal;
+		TestFalse(TEXT("ForceHorizontal 必须返回横排"), FCNRoadFacilityAssembler::ResolveIntersectionUsesVerticalHeads(OrientationProbeStyle, 100, 0));
+		OrientationProbeStyle->LayoutParams.SignalHeadOrientationMode = EProceduralSignalOrientationMode::ForceVertical;
+		TestTrue(TEXT("ForceVertical 必须返回竖排"), FCNRoadFacilityAssembler::ResolveIntersectionUsesVerticalHeads(OrientationProbeStyle, 100, 0));
+		OrientationProbeStyle->LayoutParams.SignalHeadOrientationMode = EProceduralSignalOrientationMode::AutoRandom;
+		const bool bRandA = FCNRoadFacilityAssembler::ResolveIntersectionUsesVerticalHeads(OrientationProbeStyle, 202601, 0);
+		const bool bRandB = FCNRoadFacilityAssembler::ResolveIntersectionUsesVerticalHeads(OrientationProbeStyle, 202601, 0);
+		TestEqual(TEXT("AutoRandom 相同 Seed 与 ZoneIndex 结果必须确定性一致"), bRandA, bRandB);
 	}
 
 	// 验证 GB 14886-2016 四种典型允许转向组合逻辑
@@ -814,11 +878,12 @@ bool FRoadProceduralSignalStateAndHeatmapSyncTest::RunTest(const FString& Parame
 					const float FarProj = FVector::DotProduct(Bind.WorldTransform.GetLocation() - IntPoly.CenterPos, Entry0Edge->IntoPolyForward);
 					TestTrue(TEXT("GB 14886 信号灯应安装在入口边对向出口远端 (>0)"), FarProj > 0.0f);
 
+					UInstancedStaticMeshComponent* BoundHeadISM = Bind.bUseVerticalHead ? VertHeadISM : HeadISM;
 					const int32 HeadSymOffset = Bind.HeadInstanceIndex * 4 + 3;
-					if (HeadISM && HeadISM->PerInstanceSMCustomData.IsValidIndex(HeadSymOffset))
+					if (BoundHeadISM && BoundHeadISM->PerInstanceSMCustomData.IsValidIndex(HeadSymOffset))
 					{
 						TestEqual(TEXT("Head CustomData[3] 应等于 HeadSymbol"),
-							FMath::RoundToInt(HeadISM->PerInstanceSMCustomData[HeadSymOffset]),
+							FMath::RoundToInt(BoundHeadISM->PerInstanceSMCustomData[HeadSymOffset]),
 							static_cast<int32>(Bind.HeadSymbol));
 					}
 
@@ -877,12 +942,13 @@ bool FRoadProceduralSignalStateAndHeatmapSyncTest::RunTest(const FString& Parame
 			if (Bind.IntersectionZoneIndex == 0 && Bind.EntryId == 0 && Bind.SignalTurnType == ETurnType::Straight)
 			{
 				bFoundGreenStraight = (Bind.CurrentVisualState == EProceduralSignalVisualState::GreenStraightArrow);
+				UInstancedStaticMeshComponent* BoundHeadISM = Bind.bUseVerticalHead ? VertHeadISM : HeadISM;
 				const int32 HeadOffset = Bind.HeadInstanceIndex * 4;
-				if (HeadISM && HeadISM->PerInstanceSMCustomData.IsValidIndex(HeadOffset + 2))
+				if (BoundHeadISM && BoundHeadISM->PerInstanceSMCustomData.IsValidIndex(HeadOffset + 2))
 				{
-					TestEqual(TEXT("直行绿灯上方 3D 灯组 Red=0"), FMath::RoundToInt(HeadISM->PerInstanceSMCustomData[HeadOffset + 0]), 0);
-					TestEqual(TEXT("直行绿灯上方 3D 灯组 Yellow=0"), FMath::RoundToInt(HeadISM->PerInstanceSMCustomData[HeadOffset + 1]), 0);
-					TestEqual(TEXT("直行绿灯上方 3D 灯组 Green=1"), FMath::RoundToInt(HeadISM->PerInstanceSMCustomData[HeadOffset + 2]), 1);
+					TestEqual(TEXT("直行绿灯上方 3D 灯组 Red=0"), FMath::RoundToInt(BoundHeadISM->PerInstanceSMCustomData[HeadOffset + 0]), 0);
+					TestEqual(TEXT("直行绿灯上方 3D 灯组 Yellow=0"), FMath::RoundToInt(BoundHeadISM->PerInstanceSMCustomData[HeadOffset + 1]), 0);
+					TestEqual(TEXT("直行绿灯上方 3D 灯组 Green=1"), FMath::RoundToInt(BoundHeadISM->PerInstanceSMCustomData[HeadOffset + 2]), 1);
 				}
 				const int32 DataOffset = Bind.LensIndicatorInstanceIndex * 4;
 				if (LensISM && LensISM->PerInstanceSMCustomData.IsValidIndex(DataOffset))
@@ -894,12 +960,13 @@ bool FRoadProceduralSignalStateAndHeatmapSyncTest::RunTest(const FString& Parame
 			if (Bind.IntersectionZoneIndex == 0 && Bind.EntryId == 0 && Bind.SignalTurnType == ETurnType::LeftTurn)
 			{
 				bFoundRedLeft = (Bind.CurrentVisualState == EProceduralSignalVisualState::RedLeftArrow);
+				UInstancedStaticMeshComponent* BoundHeadISM = Bind.bUseVerticalHead ? VertHeadISM : HeadISM;
 				const int32 HeadOffset = Bind.HeadInstanceIndex * 4;
-				if (HeadISM && HeadISM->PerInstanceSMCustomData.IsValidIndex(HeadOffset + 2))
+				if (BoundHeadISM && BoundHeadISM->PerInstanceSMCustomData.IsValidIndex(HeadOffset + 2))
 				{
-					TestEqual(TEXT("左转红灯上方 3D 灯组 Red=1"), FMath::RoundToInt(HeadISM->PerInstanceSMCustomData[HeadOffset + 0]), 1);
-					TestEqual(TEXT("左转红灯上方 3D 灯组 Yellow=0"), FMath::RoundToInt(HeadISM->PerInstanceSMCustomData[HeadOffset + 1]), 0);
-					TestEqual(TEXT("左转红灯上方 3D 灯组 Green=0"), FMath::RoundToInt(HeadISM->PerInstanceSMCustomData[HeadOffset + 2]), 0);
+					TestEqual(TEXT("左转红灯上方 3D 灯组 Red=1"), FMath::RoundToInt(BoundHeadISM->PerInstanceSMCustomData[HeadOffset + 0]), 1);
+					TestEqual(TEXT("左转红灯上方 3D 灯组 Yellow=0"), FMath::RoundToInt(BoundHeadISM->PerInstanceSMCustomData[HeadOffset + 1]), 0);
+					TestEqual(TEXT("左转红灯上方 3D 灯组 Green=0"), FMath::RoundToInt(BoundHeadISM->PerInstanceSMCustomData[HeadOffset + 2]), 0);
 				}
 				const int32 DataOffset = Bind.LensIndicatorInstanceIndex * 4;
 				if (LensISM && LensISM->PerInstanceSMCustomData.IsValidIndex(DataOffset))
@@ -921,16 +988,97 @@ bool FRoadProceduralSignalStateAndHeatmapSyncTest::RunTest(const FString& Parame
 			if (Bind.IntersectionZoneIndex == 0 && Bind.EntryId == 0 && Bind.SignalTurnType == ETurnType::LeftTurn)
 			{
 				bSwitchedToGreenLeft = (Bind.CurrentVisualState == EProceduralSignalVisualState::GreenLeftArrow);
+				UInstancedStaticMeshComponent* BoundHeadISM = Bind.bUseVerticalHead ? VertHeadISM : HeadISM;
 				const int32 HeadOffset = Bind.HeadInstanceIndex * 4;
-				if (HeadISM && HeadISM->PerInstanceSMCustomData.IsValidIndex(HeadOffset + 2))
+				if (BoundHeadISM && BoundHeadISM->PerInstanceSMCustomData.IsValidIndex(HeadOffset + 2))
 				{
-					TestEqual(TEXT("切换后左转绿灯上方 3D 灯组 Red=0"), FMath::RoundToInt(HeadISM->PerInstanceSMCustomData[HeadOffset + 0]), 0);
-					TestEqual(TEXT("切换后左转绿灯上方 3D 灯组 Yellow=0"), FMath::RoundToInt(HeadISM->PerInstanceSMCustomData[HeadOffset + 1]), 0);
-					TestEqual(TEXT("切换后左转绿灯上方 3D 灯组 Green=1"), FMath::RoundToInt(HeadISM->PerInstanceSMCustomData[HeadOffset + 2]), 1);
+					TestEqual(TEXT("切换后左转绿灯上方 3D 灯组 Red=0"), FMath::RoundToInt(BoundHeadISM->PerInstanceSMCustomData[HeadOffset + 0]), 0);
+					TestEqual(TEXT("切换后左转绿灯上方 3D 灯组 Yellow=0"), FMath::RoundToInt(BoundHeadISM->PerInstanceSMCustomData[HeadOffset + 1]), 0);
+					TestEqual(TEXT("切换后左转绿灯上方 3D 灯组 Green=1"), FMath::RoundToInt(BoundHeadISM->PerInstanceSMCustomData[HeadOffset + 2]), 1);
 				}
 			}
 		}
 		TestTrue(TEXT("切换相位后 Entry 0 左转信号灯应同步为 GreenLeftArrow"), bSwitchedToGreenLeft);
+
+		// 验证激活 FIntersectionSignalPlan 后：QueryEdgeSignalCountdownState 与 3D 倒计时屏 (十位/个位/灯色/亮屏) 同步
+		FIntersectionSignalPlan Plan;
+		Plan.ZoneIndex = 0;
+		Plan.CycleOffset = 0.0f;
+		FSignalPhaseConfig& PhaseA = Plan.Phases.AddDefaulted_GetRef();
+		PhaseA.PhaseId = FName(TEXT("PhaseA"));
+		PhaseA.bEnabled = true;
+		PhaseA.GreenDuration = 18.0f;
+		PhaseA.ClearanceDuration = 3.0f;
+		PhaseA.SetSideAllowedTurnMask(0, 7);
+		FSignalPhaseConfig& PhaseB = Plan.Phases.AddDefaulted_GetRef();
+		PhaseB.PhaseId = FName(TEXT("PhaseB"));
+		PhaseB.bEnabled = true;
+		PhaseB.GreenDuration = 12.0f;
+		PhaseB.ClearanceDuration = 3.0f;
+		PhaseB.SetSideAllowedTurnMask(1, 7);
+
+		FString PlanErr;
+		LightSub->ResetSignalSimTime(4.0);
+		TestTrue(TEXT("应用双相位信号方案成功"), LightSub->RequestApplyIntersectionSignalPlan(0, Plan, PlanErr));
+
+		FEdgeSignalCountdownSnapshot Snap0;
+		TestTrue(TEXT("QueryEdgeSignalCountdownState Entry 0 成功"), LightSub->QueryEdgeSignalCountdownState(0, 0, 7, Snap0));
+		TestEqual(TEXT("t=4s 时 Entry 0 应处于绿灯"), Snap0.PrimaryState, ELaneSignalState::Green);
+		TestEqual(TEXT("t=4s 时 Entry 0 绿灯剩余 14s"), Snap0.PrimaryRemainingSeconds, 14);
+		TestEqual(TEXT("t=4s 时 Entry 0 放行转向掩码为 7"), Snap0.OpenTurnMask, 7);
+
+		FEdgeSignalCountdownSnapshot Snap1;
+		TestTrue(TEXT("QueryEdgeSignalCountdownState Entry 1 成功"), LightSub->QueryEdgeSignalCountdownState(0, 1, 7, Snap1));
+		TestEqual(TEXT("t=4s 时 Entry 1 应处于红灯"), Snap1.PrimaryState, ELaneSignalState::Red);
+		TestEqual(TEXT("t=4s 时 Entry 1 红灯等待 = (18+3)-4 = 17s"), Snap1.PrimaryRemainingSeconds, 17);
+
+		GenActor->SyncTrafficLightVisualStates();
+		for (const FProceduralSignalCountdownBinding& CDBind : GenActor->GetSignalCountdownBindings())
+		{
+			if (CDBind.IntersectionZoneIndex == 0 && CDBind.EntryId == 0 && CountdownISM)
+			{
+				const int32 Base = CDBind.CountdownInstanceIndex * 4;
+				if (CountdownISM->PerInstanceSMCustomData.IsValidIndex(Base + 3))
+				{
+					TestEqual(TEXT("Entry 0 倒计时十位应为 1"), FMath::RoundToInt(CountdownISM->PerInstanceSMCustomData[Base + 0]), 1);
+					TestEqual(TEXT("Entry 0 倒计时个位应为 4"), FMath::RoundToInt(CountdownISM->PerInstanceSMCustomData[Base + 1]), 4);
+					TestEqual(TEXT("Entry 0 倒计时灯色应为 Green(2)"), FMath::RoundToInt(CountdownISM->PerInstanceSMCustomData[Base + 2]), 2);
+					TestEqual(TEXT("Entry 0 倒计时亮屏标志应为 1"), FMath::RoundToInt(CountdownISM->PerInstanceSMCustomData[Base + 3]), 1);
+				}
+			}
+			else if (CDBind.IntersectionZoneIndex == 0 && CDBind.EntryId == 1 && CountdownISM)
+			{
+				const int32 Base = CDBind.CountdownInstanceIndex * 4;
+				if (CountdownISM->PerInstanceSMCustomData.IsValidIndex(Base + 3))
+				{
+					TestEqual(TEXT("Entry 1 倒计时十位应为 1"), FMath::RoundToInt(CountdownISM->PerInstanceSMCustomData[Base + 0]), 1);
+					TestEqual(TEXT("Entry 1 倒计时个位应为 7"), FMath::RoundToInt(CountdownISM->PerInstanceSMCustomData[Base + 1]), 7);
+					TestEqual(TEXT("Entry 1 倒计时灯色应为 Red(0)"), FMath::RoundToInt(CountdownISM->PerInstanceSMCustomData[Base + 2]), 0);
+					TestEqual(TEXT("Entry 1 倒计时亮屏标志应为 1"), FMath::RoundToInt(CountdownISM->PerInstanceSMCustomData[Base + 3]), 1);
+				}
+			}
+		}
+
+		// 验证 t=19s 进入黄灯清空期（剩余 2s）
+		LightSub->ResetSignalSimTime(19.0);
+		FEdgeSignalCountdownSnapshot SnapYellow;
+		TestTrue(TEXT("QueryEdgeSignalCountdownState 清空期查询成功"), LightSub->QueryEdgeSignalCountdownState(0, 0, 7, SnapYellow));
+		TestEqual(TEXT("t=19s 应处于黄灯清空期"), SnapYellow.PrimaryState, ELaneSignalState::Yellow);
+		TestEqual(TEXT("t=19s 清空期剩余 2s"), SnapYellow.PrimaryRemainingSeconds, 2);
+		GenActor->SyncTrafficLightVisualStates();
+		for (const FProceduralSignalCountdownBinding& CDBind : GenActor->GetSignalCountdownBindings())
+		{
+			if (CDBind.IntersectionZoneIndex == 0 && CDBind.EntryId == 0 && CountdownISM)
+			{
+				const int32 Base = CDBind.CountdownInstanceIndex * 4;
+				if (CountdownISM->PerInstanceSMCustomData.IsValidIndex(Base + 3))
+				{
+					TestEqual(TEXT("黄灯 2s 时十位熄灭 (-1)"), FMath::RoundToInt(CountdownISM->PerInstanceSMCustomData[Base + 0]), -1);
+					TestEqual(TEXT("黄灯 2s 时个位为 2"), FMath::RoundToInt(CountdownISM->PerInstanceSMCustomData[Base + 1]), 2);
+					TestEqual(TEXT("黄灯倒计时灯色为 Yellow(1)"), FMath::RoundToInt(CountdownISM->PerInstanceSMCustomData[Base + 2]), 1);
+				}
+			}
+		}
 	}
 
 	// 2. 等待热力图 CPD[12] 实时开关与强度刷新验证
@@ -1016,7 +1164,8 @@ bool FRoadProceduralEditorPreviewAndAssetIntegrityTest::RunTest(const FString& P
 		TEXT("/Game/Blender2UE/RoadKit/Meshes/M_Road_Sidewalk_Concrete.M_Road_Sidewalk_Concrete"),
 		TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Lens_Red.M_TL_Lens_Red"),
 		TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Lens_Yellow.M_TL_Lens_Yellow"),
-		TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Lens_Green.M_TL_Lens_Green")
+		TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Lens_Green.M_TL_Lens_Green"),
+		TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Countdown_Screen.M_TL_Countdown_Screen")
 	};
 	for (const TCHAR* MatPath : RequiredIsmMats)
 	{
@@ -1025,7 +1174,7 @@ bool FRoadProceduralEditorPreviewAndAssetIntegrityTest::RunTest(const FString& P
 		{
 			TestTrue(FString::Printf(TEXT("%s 必须启用 bUsedWithInstancedStaticMeshes"), MatPath), Mat->bUsedWithInstancedStaticMeshes);
 			TestTrue(FString::Printf(TEXT("%s 必须启用 bUsedWithSplineMeshes"), MatPath), Mat->bUsedWithSplineMeshes);
-			if (FString(MatPath).Contains(TEXT("M_TL_Lens_")) && PerInstScalarClass)
+			if (FString(MatPath).Contains(TEXT("M_TL_")) && PerInstScalarClass)
 			{
 				bool bHasPerInstCustomData = false;
 				for (const TObjectPtr<UMaterialExpression>& Expr : Mat->GetExpressionCollection().Expressions)

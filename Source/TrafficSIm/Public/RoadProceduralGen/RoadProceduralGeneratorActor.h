@@ -14,6 +14,7 @@ class AZoneGraphData;
 class AZoneGraphDrawActor;
 class URoadProceduralStyleDataAsset;
 class USceneComponent;
+class UWidgetComponent;
 
 /**
  * 模型联动 ZoneGraph 程序化道路生成协调入口 Actor。
@@ -47,6 +48,9 @@ public:
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RoadProcedural|Debug", meta = (DisplayName = "显示信号灯下方调试箭头牌"))
 	bool bShowDebugSignalIndicator = false;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RoadProcedural|HUD", meta = (DisplayName = "显示俯视角入口边相位倒计时HUD"))
+	bool bShowScreenSignalHUD = true;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RoadProcedural|District", meta = (DisplayName = "启用L4沿路建筑与街景生成"))
 	bool bEnableRoadsideDistrict = true;
@@ -106,6 +110,9 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadProcedural|Debug", meta = (DisplayName = "切换信号灯下方调试箭头牌可见性"))
 	void SetDebugSignalIndicatorVisible(bool bVisible);
 
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadProcedural|HUD", meta = (DisplayName = "切换俯视角入口边相位倒计时HUD可见性"))
+	void SetScreenSignalHUDVisible(bool bVisible);
+
 	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadProcedural", meta = (DisplayName = "全局开关等待热力图"))
 	void SetGlobalWaitHeatmapEnabled(bool bEnabled);
 
@@ -156,6 +163,8 @@ public:
 	const TArray<FRoadSegmentTopology>& GetExtractedSegments() const { return ExtractedSegments; }
 	const TArray<FIntersectionPolygonTopology>& GetExtractedIntersections() const { return ExtractedIntersections; }
 	const TArray<FProceduralSignalHeadBinding>& GetSignalHeadBindings() const { return SignalBindings; }
+	const TArray<FProceduralSignalCountdownBinding>& GetSignalCountdownBindings() const { return CountdownBindings; }
+	const TArray<TObjectPtr<UWidgetComponent>>& GetEdgeSignalHUDComponents() const { return EdgeSignalHUDComponents; }
 	const FRoadSurfaceMarkingISMSet& GetSurfaceMarkingISMSet() const { return MarkingISMSet; }
 	const FCNRoadFacilityISMSet& GetCNFacilityISMSet() const { return FacilityISMSet; }
 	const FRoadsideDistrictISMSet& GetRoadsideDistrictISMSet() const { return DistrictISMSet; }
@@ -199,6 +208,11 @@ private:
 	void HandleRoadEditPhaseChanged(ERoadTrafficEditPhase NewPhase, const FString& Error);
 
 	void HandleIntersectionSignalStateChanged(int32 ZoneIndex);
+	void HandleSignalCountdownSecondChanged(int32 ZoneIndex);
+	void RebuildEdgeSignalHUDComponents();
+	void ReleaseEdgeSignalHUDComponents();
+	void SyncCountdownAndHUDStates();
+	void UpdateEdgeSignalHUDVisibility();
 
 	UPROPERTY(VisibleAnywhere, Category = "RoadProcedural")
 	TObjectPtr<USceneComponent> ProceduralRoot;
@@ -214,6 +228,9 @@ private:
 	FCNRoadFacilityStats LastFacilityStats;
 	FRoadsideDistrictStats LastDistrictStats;
 	TArray<FProceduralSignalHeadBinding> SignalBindings;
+	TArray<FProceduralSignalCountdownBinding> CountdownBindings;
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UWidgetComponent>> EdgeSignalHUDComponents;
 	TMap<int32, FRoadSegmentSpecialMasks> SegmentSpecialMasks;
 	TMap<int32, float> SegmentWaitHeatmapValues;
 	TMap<int32, bool> BridgeTrussOverrideBySplineSnap;
@@ -235,6 +252,7 @@ private:
 	bool bPhaseDelegateBound = false;
 	bool bIsRebuildingProcedural = false;
 	FDelegateHandle SignalStateChangedHandle;
+	FDelegateHandle SignalCountdownSecondHandle;
 #if WITH_EDITOR
 	FDelegateHandle EditorZoneGraphBuildHandle;
 #endif

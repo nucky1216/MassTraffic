@@ -1,7 +1,9 @@
 #include "RoadProceduralGen/RoadProceduralGeneratorActor.h"
 
+#include "Blueprint/UserWidget.h"
 #include "Components/SceneComponent.h"
 #include "Components/SplineMeshComponent.h"
+#include "Components/WidgetComponent.h"
 #include "DrawDebugHelpers.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
@@ -12,6 +14,7 @@
 #include "RoadProceduralGen/RoadGraphTopologyExtractor.h"
 #include "RoadProceduralGen/RoadMarkingCPDDriver.h"
 #include "RoadProceduralGen/RoadProceduralStyleDataAsset.h"
+#include "RoadProceduralGen/TrafficSignalEdgeHUDWidget.h"
 #include "TrafficLightSubsystem.h"
 #include "ZGVisualize/ZoneGraphDrawActor.h"
 #include "ZoneGraphData.h"
@@ -39,6 +42,12 @@ static TAutoConsoleVariable<int32> CVarRoadProceduralHeatmapOverlay(
 	TEXT("观察态等待热力图叠加模式 (0=关闭, 1=开启)"),
 	ECVF_Default);
 
+static TAutoConsoleVariable<int32> CVarScreenSignalHUD(
+	TEXT("r.Traffic.RoadProcedural.ScreenSignalHUD"),
+	1,
+	TEXT("俯视角入口边相位与倒计时屏幕控件总开关 (1=启用, 0=禁用)"),
+	ECVF_Default);
+
 ARoadProceduralGeneratorActor::ARoadProceduralGeneratorActor()
 {
 	PrimaryActorTick.bCanEverTick = false;
@@ -64,6 +73,12 @@ void ARoadProceduralGeneratorActor::BeginPlay()
 					this,
 					&ARoadProceduralGeneratorActor::HandleIntersectionSignalStateChanged);
 			}
+			if (!SignalCountdownSecondHandle.IsValid())
+			{
+				SignalCountdownSecondHandle = LightSub->OnSignalCountdownSecondChanged.AddUObject(
+					this,
+					&ARoadProceduralGeneratorActor::HandleSignalCountdownSecondChanged);
+			}
 		}
 	}
 
@@ -75,16 +90,24 @@ void ARoadProceduralGeneratorActor::BeginPlay()
 
 void ARoadProceduralGeneratorActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
-	if (SignalStateChangedHandle.IsValid())
+	if (SignalStateChangedHandle.IsValid() || SignalCountdownSecondHandle.IsValid())
 	{
 		if (UWorld* World = GetWorld())
 		{
 			if (UTrafficLightSubsystem* LightSub = World->GetSubsystem<UTrafficLightSubsystem>())
 			{
-				LightSub->OnIntersectionSignalStateChanged.Remove(SignalStateChangedHandle);
+				if (SignalStateChangedHandle.IsValid())
+				{
+					LightSub->OnIntersectionSignalStateChanged.Remove(SignalStateChangedHandle);
+				}
+				if (SignalCountdownSecondHandle.IsValid())
+				{
+					LightSub->OnSignalCountdownSecondChanged.Remove(SignalCountdownSecondHandle);
+				}
 			}
 		}
 		SignalStateChangedHandle.Reset();
+		SignalCountdownSecondHandle.Reset();
 	}
 	UnbindDrawActorDelegates();
 #if WITH_EDITOR
@@ -405,9 +428,12 @@ bool ARoadProceduralGeneratorActor::RebuildFromSnapshots(TConstArrayView<FZoneSh
 		SegmentSpecialMasks,
 		FacilityISMSet,
 		LastFacilityStats,
-		SignalBindings);
+		SignalBindings,
+		&CountdownBindings,
+		DistrictSeed);
 
 	FCNRoadFacilityAssembler::UpdateDebugSignalIndicatorVisibility(FacilityISMSet, bShowDebugSignalIndicator);
+	RebuildEdgeSignalHUDComponents();
 	if (GetWorld() && GetWorld()->IsGameWorld())
 	{
 		SyncTrafficLightVisualStates();
@@ -575,9 +601,12 @@ bool ARoadProceduralGeneratorActor::SyncMarkingsAndFacilitiesFromSnapshots(TCons
 		SegmentSpecialMasks,
 		FacilityISMSet,
 		LastFacilityStats,
-		SignalBindings);
+		SignalBindings,
+		&CountdownBindings,
+		DistrictSeed);
 
 	FCNRoadFacilityAssembler::UpdateDebugSignalIndicatorVisibility(FacilityISMSet, bShowDebugSignalIndicator);
+	RebuildEdgeSignalHUDComponents();
 	if (GetWorld() && GetWorld()->IsGameWorld())
 	{
 		SyncTrafficLightVisualStates();
@@ -624,6 +653,8 @@ void ARoadProceduralGeneratorActor::ClearProceduralRoads()
 	ExtractedIntersections.Reset();
 	LinkGroupRegistry.Reset();
 	SignalBindings.Reset();
+	CountdownBindings.Reset();
+	EdgeSignalHUDComponents.Reset();
 	CachedWorkingSnapshots.Reset();
 	LastBaseMeshStats = FRoadBaseMeshStats();
 	LastMarkingStats = FRoadSurfaceMarkingStats();
@@ -708,6 +739,7 @@ void ARoadProceduralGeneratorActor::SetVisualMode(const ERoadProceduralVisualMod
 {
 	CurrentVisualMode = NewMode;
 	FRoadSurfaceMarkingISMBuilder::UpdateVisualModeVisibility(MarkingISMSet, CurrentVisualMode);
+	UpdateEdgeSignalHUDVisibility();
 }
 
 int32 ARoadProceduralGeneratorActor::SyncTrafficLightVisualStates()
@@ -715,7 +747,9 @@ int32 ARoadProceduralGeneratorActor::SyncTrafficLightVisualStates()
 	FCNRoadFacilityAssembler::UpdateDebugSignalIndicatorVisibility(FacilityISMSet, bShowDebugSignalIndicator);
 	const UWorld* World = GetWorld();
 	const UTrafficLightSubsystem* LightSub = World ? World->GetSubsystem<UTrafficLightSubsystem>() : nullptr;
-	return FCNRoadFacilityAssembler::SyncTrafficLightVisualStates(LightSub, FacilityISMSet, SignalBindings);
+	const int32 HeadUpdated = FCNRoadFacilityAssembler::SyncTrafficLightVisualStates(LightSub, FacilityISMSet, SignalBindings);
+	SyncCountdownAndHUDStates();
+	return HeadUpdated;
 }
 
 void ARoadProceduralGeneratorActor::SetDebugSignalIndicatorVisible(const bool bVisible)
@@ -724,9 +758,147 @@ void ARoadProceduralGeneratorActor::SetDebugSignalIndicatorVisible(const bool bV
 	FCNRoadFacilityAssembler::UpdateDebugSignalIndicatorVisibility(FacilityISMSet, bShowDebugSignalIndicator);
 }
 
+void ARoadProceduralGeneratorActor::SetScreenSignalHUDVisible(const bool bVisible)
+{
+	bShowScreenSignalHUD = bVisible;
+	UpdateEdgeSignalHUDVisibility();
+}
+
 void ARoadProceduralGeneratorActor::HandleIntersectionSignalStateChanged(int32 /*ZoneIndex*/)
 {
 	SyncTrafficLightVisualStates();
+}
+
+void ARoadProceduralGeneratorActor::HandleSignalCountdownSecondChanged(int32 /*ZoneIndex*/)
+{
+	SyncCountdownAndHUDStates();
+}
+
+void ARoadProceduralGeneratorActor::ReleaseEdgeSignalHUDComponents()
+{
+	for (UWidgetComponent* Comp : EdgeSignalHUDComponents)
+	{
+		if (IsValid(Comp))
+		{
+			GeneratedComponents.Remove(Comp);
+			RemoveInstanceComponent(Comp);
+			Comp->DestroyComponent();
+		}
+	}
+	EdgeSignalHUDComponents.Reset();
+}
+
+void ARoadProceduralGeneratorActor::RebuildEdgeSignalHUDComponents()
+{
+	ReleaseEdgeSignalHUDComponents();
+
+	UWorld* World = GetWorld();
+	UGameInstance* GameInst = World ? World->GetGameInstance() : nullptr;
+	APlayerController* FirstPC = World ? World->GetFirstPlayerController() : nullptr;
+	ULocalPlayer* LocalPlayer = FirstPC
+		? FirstPC->GetLocalPlayer()
+		: (GameInst ? GameInst->GetFirstGamePlayer() : nullptr);
+	if (!World || !World->IsGameWorld() || !GameInst || !LocalPlayer || !IsValid(ProceduralRoot))
+	{
+		return;
+	}
+
+	EdgeSignalHUDComponents.Reserve(CountdownBindings.Num());
+	for (const FProceduralSignalCountdownBinding& Bind : CountdownBindings)
+	{
+		UTrafficSignalEdgeHUDWidget* HUDWidget = CreateWidget<UTrafficSignalEdgeHUDWidget>(World);
+		if (!HUDWidget)
+		{
+			continue;
+		}
+		HUDWidget->ConfigureAllowedTurns(Bind.CombinedAllowedTurns);
+
+		UWidgetComponent* Comp = NewObject<UWidgetComponent>(this, NAME_None, RF_Transient);
+		Comp->SetWidgetSpace(EWidgetSpace::Screen);
+		Comp->SetDrawAtDesiredSize(true);
+		Comp->SetPivot(FVector2D(0.5f, 0.5f));
+		Comp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		Comp->SetCastShadow(false);
+		if (LocalPlayer)
+		{
+			Comp->SetOwnerPlayer(LocalPlayer);
+		}
+		Comp->SetInitialSharedLayerName(TEXT("TrafficEdgeSignalHUD"));
+		Comp->SetInitialLayerZOrder(5);
+		Comp->SetupAttachment(ProceduralRoot);
+		AddInstanceComponent(Comp);
+		Comp->RegisterComponent();
+		Comp->SetWidget(HUDWidget);
+		Comp->SetWorldLocation(Bind.HUDAnchorWorldPos);
+
+		EdgeSignalHUDComponents.Add(Comp);
+		GeneratedComponents.Add(Comp);
+	}
+
+	UpdateEdgeSignalHUDVisibility();
+}
+
+void ARoadProceduralGeneratorActor::SyncCountdownAndHUDStates()
+{
+	const UWorld* World = GetWorld();
+	const UTrafficLightSubsystem* LightSub = World ? World->GetSubsystem<UTrafficLightSubsystem>() : nullptr;
+	FCNRoadFacilityAssembler::SyncTrafficLightCountdowns(LightSub, StyleDataAsset.Get(), FacilityISMSet, CountdownBindings);
+
+	for (int32 Idx = 0; Idx < CountdownBindings.Num() && Idx < EdgeSignalHUDComponents.Num(); ++Idx)
+	{
+		UWidgetComponent* Comp = EdgeSignalHUDComponents[Idx].Get();
+		UTrafficSignalEdgeHUDWidget* HUDWidget = Comp ? Cast<UTrafficSignalEdgeHUDWidget>(Comp->GetUserWidgetObject()) : nullptr;
+		if (!HUDWidget)
+		{
+			continue;
+		}
+
+		const FProceduralSignalCountdownBinding& Bind = CountdownBindings[Idx];
+		HUDWidget->ConfigureAllowedTurns(Bind.CombinedAllowedTurns);
+
+		FEdgeSignalCountdownSnapshot Snapshot;
+		if (LightSub)
+		{
+			LightSub->QueryEdgeSignalCountdownState(Bind.IntersectionZoneIndex, Bind.EntryId, Bind.CombinedAllowedTurns, Snapshot);
+		}
+		HUDWidget->UpdateSignalSnapshot(Snapshot);
+	}
+
+	UpdateEdgeSignalHUDVisibility();
+}
+
+void ARoadProceduralGeneratorActor::UpdateEdgeSignalHUDVisibility()
+{
+	const UWorld* World = GetWorld();
+	const UTrafficLightSubsystem* LightSub = World ? World->GetSubsystem<UTrafficLightSubsystem>() : nullptr;
+	bool bHasAnyPreviewOverride = false;
+	if (LightSub)
+	{
+		FSignalPreviewLampOverride DummyOverride;
+		for (const FProceduralSignalCountdownBinding& Bind : CountdownBindings)
+		{
+			if (LightSub->GetIntersectionSignalPreviewOverride(Bind.IntersectionZoneIndex, DummyOverride))
+			{
+				bHasAnyPreviewOverride = true;
+				break;
+			}
+		}
+	}
+
+	const bool bIsGame = World && World->IsGameWorld();
+	const bool bShouldShow = bIsGame
+		&& bShowScreenSignalHUD
+		&& (CVarScreenSignalHUD.GetValueOnGameThread() != 0)
+		&& (CurrentVisualMode != ERoadProceduralVisualMode::DraftEditing || bHasAnyPreviewOverride);
+
+	for (UWidgetComponent* Comp : EdgeSignalHUDComponents)
+	{
+		if (IsValid(Comp))
+		{
+			Comp->SetVisibility(bShouldShow, false);
+			Comp->SetHiddenInGame(!bShouldShow, false);
+		}
+	}
 }
 
 void ARoadProceduralGeneratorActor::SetGlobalWaitHeatmapEnabled(const bool bEnabled)

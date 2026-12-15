@@ -915,3 +915,34 @@ struct TRAFFICSIM_API FIntersectionSignalRuntimeState
 	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Runtime")
 	bool bValid = false;
 };
+
+/** 单个路口边当前的综合放行流向与倒计时快照（供 3D 倒计时屏与俯视角 HUD 共用） */
+USTRUCT(BlueprintType)
+struct TRAFFICSIM_API FEdgeSignalCountdownSnapshot
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Runtime")
+	ELaneSignalState PrimaryState = ELaneSignalState::Uncontrolled;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Runtime")
+	int32 PrimaryRemainingSeconds = -1;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Runtime")
+	int32 OpenTurnMask = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Runtime")
+	int32 ActivePhaseIndex = INDEX_NONE;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Runtime")
+	FName ActivePhaseId = NAME_None;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Runtime")
+	bool bInClearance = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Runtime")
+	bool bIsPreview = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Runtime")
+	bool bValid = false;
+};

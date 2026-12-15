@@ -142,7 +142,7 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTrafficSimSignalP0RedStopLineTest,
 
 bool FTrafficSimSignalP0RedStopLineTest::RunTest(const FString& Parameters)
 {
-	constexpr float KmhToCmPerSec = 100000.0f / 3600.0f;
+	constexpr float LocalKmhToCmPerSec = 100000.0f / 3600.0f;
 	const float DeltaTime = 1.0f / 60.0f;
 
 	FSpeedControlEvalInput Input;
@@ -163,8 +163,8 @@ bool FTrafficSimSignalP0RedStopLineTest::RunTest(const FString& Parameters)
 		Input.CurrentSpeedKmh = Out.NewSpeedKmh;
 		Input.CurrentSignalWaitTime = Out.NewSignalWaitTime;
 		Input.CurrentFreezeTime = Out.NewFreezeTime;
-		Input.LeftDistanceCm -= Out.NewSpeedKmh * KmhToCmPerSec * DeltaTime;
-		Input.RealFrontGapCm += (Input.RealFrontSpeedKmh - Out.NewSpeedKmh) * KmhToCmPerSec * DeltaTime;
+		Input.LeftDistanceCm -= Out.NewSpeedKmh * LocalKmhToCmPerSec * DeltaTime;
+		Input.RealFrontGapCm += (Input.RealFrontSpeedKmh - Out.NewSpeedKmh) * LocalKmhToCmPerSec * DeltaTime;
 	}
 
 	TestTrue(TEXT("Vehicle stops behind stop line despite front car inside intersection"), Input.CurrentSpeedKmh < 0.5f);
@@ -283,9 +283,9 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTrafficSimSignalP0MultiRateStepTest,
 
 bool FTrafficSimSignalP0MultiRateStepTest::RunTest(const FString& Parameters)
 {
-	constexpr float KmhToCmPerSec = 100000.0f / 3600.0f;
+	constexpr float LocalKmhToCmPerSec = 100000.0f / 3600.0f;
 
-	auto RunApproach = [KmhToCmPerSec](const float DeltaTime, const int32 Steps, float& OutLeftDist, float& OutSpeed)
+	auto RunApproach = [LocalKmhToCmPerSec](const float DeltaTime, const int32 Steps, float& OutLeftDist, float& OutSpeed)
 	{
 		FSpeedControlEvalInput Input;
 		Input.DeltaTime = DeltaTime;
@@ -301,7 +301,7 @@ bool FTrafficSimSignalP0MultiRateStepTest::RunTest(const FString& Parameters)
 			Input.CurrentSpeedKmh = Out.NewSpeedKmh;
 			Input.CurrentSignalWaitTime = Out.NewSignalWaitTime;
 			Input.CurrentFreezeTime = Out.NewFreezeTime;
-			Input.LeftDistanceCm -= Out.NewSpeedKmh * KmhToCmPerSec * DeltaTime;
+			Input.LeftDistanceCm -= Out.NewSpeedKmh * LocalKmhToCmPerSec * DeltaTime;
 		}
 		OutLeftDist = Input.LeftDistanceCm;
 		OutSpeed = Input.CurrentSpeedKmh;
@@ -617,10 +617,10 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTrafficSimFollowingNoPenetrationTest,
 
 bool FTrafficSimFollowingNoPenetrationTest::RunTest(const FString& Parameters)
 {
-	constexpr float KmhToCmPerSec = 100000.0f / 3600.0f;
+	constexpr float LocalKmhToCmPerSec = 100000.0f / 3600.0f;
 	const float DeltaTime = 1.0f / 60.0f;
 
-	auto RunShortApproach = [this, KmhToCmPerSec, DeltaTime](const float InitSpeedKmh, const float VehLenCm, const float InitGapCm, const TCHAR* Label)
+	auto RunShortApproach = [this, LocalKmhToCmPerSec, DeltaTime](const float InitSpeedKmh, const float VehLenCm, const float InitGapCm, const TCHAR* Label)
 	{
 		FSpeedControlEvalInput Input;
 		Input.DeltaTime = DeltaTime;
@@ -639,7 +639,7 @@ bool FTrafficSimFollowingNoPenetrationTest::RunTest(const FString& Parameters)
 		for (int32 Step = 0; Step < 300; ++Step)
 		{
 			const FSpeedControlEvalOutput Out = USpeedControlProcessor::EvaluateVehicleSpeedControl(Input);
-			Input.RealFrontGapCm -= Out.NewSpeedKmh * KmhToCmPerSec * DeltaTime;
+			Input.RealFrontGapCm -= Out.NewSpeedKmh * LocalKmhToCmPerSec * DeltaTime;
 			MinObservedGapCm = FMath::Min(MinObservedGapCm, Input.RealFrontGapCm);
 			Input.CurrentSpeedKmh = Out.NewSpeedKmh;
 			Input.CurrentSignalWaitTime = Out.NewSignalWaitTime;
@@ -889,11 +889,11 @@ bool FTrafficSimConflictYieldTest::RunTest(const FString& Parameters)
 	SpeedIn.bHasConflictYield = true;
 	SpeedIn.ConflictYieldGapCm = LeftTurnOut.VirtualStopGapCm;
 
-	constexpr float KmhToCmPerSec = 100000.0f / 3600.0f;
+	constexpr float LocalKmhToCmPerSec = 100000.0f / 3600.0f;
 	for (int32 Step = 0; Step < 180; ++Step)
 	{
 		const FSpeedControlEvalOutput Out = USpeedControlProcessor::EvaluateVehicleSpeedControl(SpeedIn);
-		SpeedIn.ConflictYieldGapCm -= Out.NewSpeedKmh * KmhToCmPerSec * SpeedIn.DeltaTime;
+		SpeedIn.ConflictYieldGapCm -= Out.NewSpeedKmh * LocalKmhToCmPerSec * SpeedIn.DeltaTime;
 		SpeedIn.CurrentSpeedKmh = Out.NewSpeedKmh;
 		SpeedIn.CurrentSignalWaitTime = Out.NewSignalWaitTime;
 		SpeedIn.CurrentFreezeTime = Out.NewFreezeTime;

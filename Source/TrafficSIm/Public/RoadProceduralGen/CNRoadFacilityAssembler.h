@@ -24,6 +24,8 @@ struct TRAFFICSIM_API FCNRoadFacilityISMSet
 	TObjectPtr<UInstancedStaticMeshComponent> SignalCantileverPoleISM;
 	TObjectPtr<UInstancedStaticMeshComponent> SignalAuxPoleISM;
 	TObjectPtr<UInstancedStaticMeshComponent> SignalVehHeadISM;
+	TObjectPtr<UInstancedStaticMeshComponent> SignalVehHeadVertISM;
+	TObjectPtr<UInstancedStaticMeshComponent> SignalCountdownISM;
 	TObjectPtr<UInstancedStaticMeshComponent> SignalPedHeadISM;
 	TObjectPtr<UInstancedStaticMeshComponent> SignalLensIndicatorISM;
 	TObjectPtr<UInstancedStaticMeshComponent> RoadsideSignPoleISM;
@@ -58,7 +60,15 @@ public:
 		const TMap<int32, FRoadSegmentSpecialMasks>& SpecialMasksBySplineSnap,
 		FCNRoadFacilityISMSet& InOutSet,
 		FCNRoadFacilityStats& OutStats,
-		TArray<FProceduralSignalHeadBinding>& OutSignalBindings);
+		TArray<FProceduralSignalHeadBinding>& OutSignalBindings,
+		TArray<FProceduralSignalCountdownBinding>* OutCountdownBindings = nullptr,
+		int32 LayoutSeed = 202601);
+
+	/** 根据样式策略与路口唯一哈希决定该路口统一使用竖排（true）或横排（false）三联信号灯。 */
+	static bool ResolveIntersectionUsesVerticalHeads(
+		const URoadProceduralStyleDataAsset* Style,
+		int32 LayoutSeed,
+		int32 ZoneIndex);
 
 	/** 根据入口边合并后的允许转向掩码生成 GB 14886-2016 信号灯组序列（司机视角由左至右）。 */
 	static void BuildSignalHeadSpecsForAllowedTurns(
@@ -89,4 +99,11 @@ public:
 		const UTrafficLightSubsystem* LightSubsystem,
 		FCNRoadFacilityISMSet& InOutSet,
 		TArray<FProceduralSignalHeadBinding>& InOutBindings);
+
+	/** 从 UTrafficLightSubsystem 查询各进口边剩余倒计时秒数并批量更新 3D 倒计时屏 ISM。 */
+	static int32 SyncTrafficLightCountdowns(
+		const UTrafficLightSubsystem* LightSubsystem,
+		const URoadProceduralStyleDataAsset* Style,
+		FCNRoadFacilityISMSet& InOutSet,
+		TArray<FProceduralSignalCountdownBinding>& InOutCountdowns);
 };

@@ -972,13 +972,136 @@ namespace
 		return CompileAndSaveMaterial(Mat, OutError);
 	}
 
+	bool UpgradeTrafficSignalCountdownMaterial(const TCHAR* AssetObjectPath, FString& OutError)
+	{
+		UMaterial* Mat = LoadObject<UMaterial>(nullptr, AssetObjectPath);
+		if (!Mat)
+		{
+			OutError = FString::Printf(TEXT("未找到信号灯倒计时材质: %s"), AssetObjectPath);
+			return false;
+		}
+
+		UClass* PerInstScalarClass = StaticLoadClass(UMaterialExpression::StaticClass(), nullptr, TEXT("/Script/Engine.MaterialExpressionPerInstanceCustomData"));
+		if (!PerInstScalarClass)
+		{
+			OutError = TEXT("无法加载 UMaterialExpressionPerInstanceCustomData");
+			return false;
+		}
+
+		ResetExistingMaterialGraph(Mat);
+		Mat->bUsedWithInstancedStaticMeshes = true;
+		Mat->bUsedWithSplineMeshes = true;
+		Mat->bUsedWithStaticLighting = true;
+
+		auto AddCustomDataNode = [&](const uint64 DataIdx, const float DefaultVal, const int32 PosY) -> UMaterialExpression*
+		{
+			UMaterialExpression* Node = NewObject<UMaterialExpression>(Mat, PerInstScalarClass);
+			Node->MaterialExpressionEditorX = -520;
+			Node->MaterialExpressionEditorY = PosY;
+			if (FProperty* Prop = PerInstScalarClass->FindPropertyByName(TEXT("DataIndex")))
+			{
+				CastFieldChecked<FNumericProperty>(Prop)->SetIntPropertyValue(Prop->ContainerPtrToValuePtr<void>(Node), DataIdx);
+			}
+			if (FProperty* Prop = PerInstScalarClass->FindPropertyByName(TEXT("ConstDefaultValue")))
+			{
+				CastFieldChecked<FFloatProperty>(Prop)->SetFloatingPointPropertyValue(Prop->ContainerPtrToValuePtr<void>(Node), static_cast<double>(DefaultVal));
+			}
+			Mat->GetExpressionCollection().AddExpression(Node);
+			return Node;
+		};
+
+		UMaterialExpression* TensExpr = AddCustomDataNode(0, 2.0f, -60);
+		UMaterialExpression* OnesExpr = AddCustomDataNode(1, 5.0f, 40);
+		UMaterialExpression* ColorExpr = AddCustomDataNode(2, 2.0f, 140);
+		UMaterialExpression* ActiveExpr = AddCustomDataNode(3, 1.0f, 240);
+
+		auto* WorldPos = AddMatExpr<UMaterialExpressionWorldPosition>(Mat, -760, 360);
+		auto* ToInstPos = AddMatExpr<UMaterialExpressionTransformPosition>(Mat, -520, 360);
+		ToInstPos->TransformSourceType = TRANSFORMPOSSOURCE_World;
+		ToInstPos->TransformType = TRANSFORMPOSSOURCE_Instance;
+		ToInstPos->Input.Connect(0, WorldPos);
+
+		auto* Custom = AddMatExpr<UMaterialExpressionCustom>(Mat, -200, 40);
+		Custom->Description = TEXT("CNTrafficSignalCountdown7Seg");
+		Custom->OutputType = CMOT_Float3;
+		FCustomOutput& RoughOut = Custom->AdditionalOutputs.AddDefaulted_GetRef();
+		RoughOut.OutputName = TEXT("OutRoughness");
+		RoughOut.OutputType = CMOT_Float1;
+		FCustomOutput& EmissiveOut = Custom->AdditionalOutputs.AddDefaulted_GetRef();
+		EmissiveOut.OutputName = TEXT("OutEmissive");
+		EmissiveOut.OutputType = CMOT_Float3;
+		RebuildCustomOutputsLocal(Custom);
+
+		auto AddCustomIn = [Custom](const TCHAR* Name, UMaterialExpression* Src)
+		{
+			FCustomInput& In = Custom->Inputs.AddDefaulted_GetRef();
+			In.InputName = Name;
+			In.Input.Connect(0, Src);
+		};
+		AddCustomIn(TEXT("TensDigit"), TensExpr);
+		AddCustomIn(TEXT("OnesDigit"), OnesExpr);
+		AddCustomIn(TEXT("ColorMode"), ColorExpr);
+		AddCustomIn(TEXT("ActiveMask"), ActiveExpr);
+		AddCustomIn(TEXT("LocalPos"), ToInstPos);
+
+		Custom->Code = TEXT(
+			"float active = saturate(ActiveMask);\n"
+			"float3 ledColor = (ColorMode < 0.5) ? float3(1.0, 0.14, 0.08) : ((ColorMode < 1.5) ? float3(1.0, 0.68, 0.05) : float3(0.08, 0.95, 0.42));\n"
+			"float u = LocalPos.y / 23.0;\n"
+			"float v = LocalPos.z / 30.0;\n"
+			"bool bLeft = (u < 0.0);\n"
+			"int digitVal = bLeft ? (int)floor(TensDigit + 0.5) : (int)floor(OnesDigit + 0.5);\n"
+			"float dx = bLeft ? ((u + 0.42) / 0.36) : ((u - 0.42) / 0.36);\n"
+			"float dy = v / 0.72;\n"
+			"float lit = 0.0;\n"
+			"if (active > 0.5 && LocalPos.x < -23.5 && digitVal >= 0 && digitVal <= 9 && abs(dx) <= 1.15 && abs(dy) <= 1.15)\n"
+			"{\n"
+			"    int segMask = 0;\n"
+			"    if (digitVal == 0) segMask = 63;\n"
+			"    else if (digitVal == 1) segMask = 6;\n"
+			"    else if (digitVal == 2) segMask = 91;\n"
+			"    else if (digitVal == 3) segMask = 79;\n"
+			"    else if (digitVal == 4) segMask = 102;\n"
+			"    else if (digitVal == 5) segMask = 109;\n"
+			"    else if (digitVal == 6) segMask = 125;\n"
+			"    else if (digitVal == 7) segMask = 7;\n"
+			"    else if (digitVal == 8) segMask = 127;\n"
+			"    else segMask = 111;\n"
+			"    float t = 0.145;\n"
+			"    float dMin = 10.0;\n"
+			"    if ((segMask & 1) != 0)  dMin = min(dMin, length(float2(max(abs(dx) - 0.42, 0.0), dy - 0.80)) - t);\n"
+			"    if ((segMask & 2) != 0)  dMin = min(dMin, length(float2(dx - 0.56, max(abs(dy - 0.40) - 0.24, 0.0))) - t);\n"
+			"    if ((segMask & 4) != 0)  dMin = min(dMin, length(float2(dx - 0.56, max(abs(dy + 0.40) - 0.24, 0.0))) - t);\n"
+			"    if ((segMask & 8) != 0)  dMin = min(dMin, length(float2(max(abs(dx) - 0.42, 0.0), dy + 0.80)) - t);\n"
+			"    if ((segMask & 16) != 0) dMin = min(dMin, length(float2(dx + 0.56, max(abs(dy + 0.40) - 0.24, 0.0))) - t);\n"
+			"    if ((segMask & 32) != 0) dMin = min(dMin, length(float2(dx + 0.56, max(abs(dy - 0.40) - 0.24, 0.0))) - t);\n"
+			"    if ((segMask & 64) != 0) dMin = min(dMin, length(float2(max(abs(dx) - 0.42, 0.0), dy)) - t);\n"
+			"    float2 g = frac(float2(dx, dy) * 7.0) - 0.5;\n"
+			"    float dotBoost = lerp(0.70, 1.35, 1.0 - smoothstep(0.18, 0.46, length(g)));\n"
+			"    lit = (1.0 - smoothstep(-0.04, 0.04, dMin)) * dotBoost;\n"
+			"}\n"
+			"float3 offBase = float3(0.012, 0.014, 0.016);\n"
+			"OutRoughness = lerp(0.32, 0.14, saturate(lit));\n"
+			"OutEmissive = ledColor * (6.0 * lit);\n"
+			"return lerp(offBase, ledColor * 0.25, saturate(lit));"
+		);
+
+		UMaterialEditorOnlyData* EditorData = Mat->GetEditorOnlyData();
+		EditorData->BaseColor.Connect(0, Custom);
+		EditorData->Roughness.Connect(1, Custom);
+		EditorData->EmissiveColor.Connect(2, Custom);
+
+		return CompileAndSaveMaterial(Mat, OutError);
+	}
+
 	bool UpgradeAllTrafficSignalLensMaterials(FString& OutError)
 	{
 		return UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Lens_Red.M_TL_Lens_Red"), FLinearColor(1.0f, 0.12f, 0.08f), 5.0f, 0, 1.0f, true, OutError)
 			&& UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Lens_Yellow.M_TL_Lens_Yellow"), FLinearColor(1.0f, 0.68f, 0.04f), 4.2f, 1, 0.0f, true, OutError)
 			&& UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Lens_Green.M_TL_Lens_Green"), FLinearColor(0.08f, 0.94f, 0.38f), 5.0f, 2, 0.0f, true, OutError)
 			&& UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Ped_Red.M_TL_Ped_Red"), FLinearColor(1.0f, 0.12f, 0.08f), 3.5f, 0, 1.0f, false, OutError)
-			&& UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Ped_Green.M_TL_Ped_Green"), FLinearColor(0.08f, 0.94f, 0.38f), 3.5f, 2, 0.0f, false, OutError);
+			&& UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Ped_Green.M_TL_Ped_Green"), FLinearColor(0.08f, 0.94f, 0.38f), 3.5f, 2, 0.0f, false, OutError)
+			&& UpgradeTrafficSignalCountdownMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Countdown_Screen.M_TL_Countdown_Screen"), OutError);
 	}
 
 	void RepairMeterScaleStaticMeshesInDirs(TConstArrayView<const TCHAR*> MeshDirs, TArray<FString>& OutErrors)
@@ -1644,6 +1767,8 @@ int32 URoadProceduralAssetsBuilderCommandlet::Main(const FString& Params)
 	StyleDA->CNFacilities.SignalCantileverPole_6m = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/SM_TL_CN_CantileverPole_6m.SM_TL_CN_CantileverPole_6m"), Errors);
 	StyleDA->CNFacilities.SignalAuxPole_3m5 = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/SM_TL_CN_AuxPole_3m5.SM_TL_CN_AuxPole_3m5"), Errors);
 	StyleDA->CNFacilities.SignalVehHead_Horiz3 = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/SM_TL_CN_Head_Horizontal3.SM_TL_CN_Head_Horizontal3"), Errors);
+	StyleDA->CNFacilities.SignalVehHead_Vert3 = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/SM_TL_CN_Head_Vertical3.SM_TL_CN_Head_Vertical3"), Errors);
+	StyleDA->CNFacilities.SignalCountdownBox = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/SM_TL_CN_CountdownBox.SM_TL_CN_CountdownBox"), Errors);
 	StyleDA->CNFacilities.SignalPedHead_Vert2 = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/SM_TL_CN_PedestrianHead.SM_TL_CN_PedestrianHead"), Errors);
 	StyleDA->CNFacilities.RoadsideSignPole_2m8 = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/TrafficSignKit/Meshes/SM_Sign_Pole_2m8.SM_Sign_Pole_2m8"), Errors);
 	StyleDA->CNFacilities.RoadsideSignPlate_Circle = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/TrafficSignKit/Meshes/SM_Sign_Circle_60cm.SM_Sign_Circle_60cm"), Errors);

@@ -324,12 +324,18 @@ void UTrafficLightSubsystem::Tick(const float DeltaTime)
 			|| !PrevState->bValid
 			|| PrevState->ActivePhaseIndex != RuntimeState.ActivePhaseIndex
 			|| PrevState->bInClearance != RuntimeState.bInClearance;
+		const int32 PrevCeilSec = (PrevState && PrevState->bValid) ? FMath::CeilToInt(PrevState->RemainingSeconds) : INDEX_NONE;
+		const int32 CurCeilSec = RuntimeState.bValid ? FMath::CeilToInt(RuntimeState.RemainingSeconds) : INDEX_NONE;
 
 		LastSubsystemRuntimeStates.Add(ZoneIndex, RuntimeState);
 		if (bPhaseChanged)
 		{
 			SetPhaseLanesOpenedWithState(ZoneIndex, OpenLanes, RuntimeState.bInClearance);
 			NotifyIntersectionSignalStateChanged(ZoneIndex);
+		}
+		else if (PrevCeilSec != CurCeilSec)
+		{
+			OnSignalCountdownSecondChanged.Broadcast(ZoneIndex);
 		}
 	}
 }
@@ -2349,6 +2355,206 @@ bool UTrafficLightSubsystem::GetIntersectionRuntimeState(int32 ZoneIndex, FInter
 	}
 	TArray<int32> OpenLanes;
 	return EvaluateSignalPlanAtTime(*Plan, Resolved, SignalSimTimeSeconds, OutState, OpenLanes);
+}
+
+bool UTrafficLightSubsystem::QueryEdgeSignalCountdownState(
+	const int32 ZoneIndex,
+	const int32 EntryId,
+	const int32 AllowedTurnsMask,
+	FEdgeSignalCountdownSnapshot& OutSnapshot) const
+{
+	OutSnapshot = FEdgeSignalCountdownSnapshot();
+	const int32 EffectiveAllowedMask = (AllowedTurnsMask != 0)
+		? AllowedTurnsMask
+		: (static_cast<int32>(EZoneLaneTurnFlags::Straight)
+			| static_cast<int32>(EZoneLaneTurnFlags::LeftTurn)
+			| static_cast<int32>(EZoneLaneTurnFlags::RightTurn));
+
+	FSignalPreviewLampOverride PreviewOverride;
+	if (GetIntersectionSignalPreviewOverride(ZoneIndex, PreviewOverride))
+	{
+		OutSnapshot.bValid = true;
+		OutSnapshot.bIsPreview = true;
+		OutSnapshot.bInClearance = PreviewOverride.bInClearance;
+		OutSnapshot.PrimaryRemainingSeconds = -1;
+		if (PreviewOverride.bInClearance)
+		{
+			OutSnapshot.PrimaryState = ELaneSignalState::Yellow;
+			OutSnapshot.OpenTurnMask = 0;
+		}
+		else
+		{
+			OutSnapshot.OpenTurnMask = PreviewOverride.OpenTurnMaskBySide.FindRef(EntryId) & EffectiveAllowedMask;
+			OutSnapshot.PrimaryState = (OutSnapshot.OpenTurnMask != 0)
+				? ELaneSignalState::Green
+				: ELaneSignalState::Red;
+		}
+		return true;
+	}
+
+	if (const FIntersectionSignalPlan* Plan = ActiveSignalPlans.Find(ZoneIndex))
+	{
+		struct FEnabledPhaseRef
+		{
+			int32 SourceIndex = INDEX_NONE;
+			const FSignalPhaseConfig* Config = nullptr;
+			double Green = 0.0;
+			double Clearance = 0.0;
+		};
+
+		TArray<FEnabledPhaseRef, TInlineAllocator<8>> EnabledPhases;
+		double TotalCycle = 0.0;
+		for (int32 Idx = 0; Idx < Plan->Phases.Num(); ++Idx)
+		{
+			const FSignalPhaseConfig& Phase = Plan->Phases[Idx];
+			if (!Phase.bEnabled)
+			{
+				continue;
+			}
+			const double Green = static_cast<double>(FMath::Max(0.0f, Phase.GreenDuration));
+			const double Clearance = static_cast<double>(FMath::Max(0.0f, Phase.ClearanceDuration));
+			const double SegTotal = Green + Clearance;
+			if (SegTotal <= 1e-4)
+			{
+				continue;
+			}
+			FEnabledPhaseRef& Ref = EnabledPhases.AddDefaulted_GetRef();
+			Ref.SourceIndex = Idx;
+			Ref.Config = &Phase;
+			Ref.Green = Green;
+			Ref.Clearance = Clearance;
+			TotalCycle += SegTotal;
+		}
+
+		if (EnabledPhases.Num() > 0 && TotalCycle > 1e-4)
+		{
+			const double RawOffsetTime = SignalSimTimeSeconds - static_cast<double>(Plan->CycleOffset);
+			double CyclePos = FMath::Fmod(FMath::Fmod(RawOffsetTime, TotalCycle) + TotalCycle, TotalCycle);
+			if (CyclePos >= TotalCycle)
+			{
+				CyclePos = 0.0;
+			}
+
+			double Cursor = 0.0;
+			int32 ActiveEnabledIdx = 0;
+			double LocalPos = 0.0;
+			for (int32 EIdx = 0; EIdx < EnabledPhases.Num(); ++EIdx)
+			{
+				const double SegTotal = EnabledPhases[EIdx].Green + EnabledPhases[EIdx].Clearance;
+				if (CyclePos < Cursor + SegTotal || EIdx == EnabledPhases.Num() - 1)
+				{
+					ActiveEnabledIdx = EIdx;
+					LocalPos = FMath::Max(0.0, CyclePos - Cursor);
+					break;
+				}
+				Cursor += SegTotal;
+			}
+
+			const FEnabledPhaseRef& ActiveRef = EnabledPhases[ActiveEnabledIdx];
+			const double SegTotal = ActiveRef.Green + ActiveRef.Clearance;
+			const bool bInClearance = (LocalPos >= ActiveRef.Green) && (ActiveRef.Clearance > 1e-4);
+
+			OutSnapshot.bValid = true;
+			OutSnapshot.ActivePhaseIndex = ActiveRef.SourceIndex;
+			OutSnapshot.ActivePhaseId = ActiveRef.Config->PhaseId;
+			OutSnapshot.bInClearance = bInClearance;
+
+			const int32 ActiveEdgeOpenMask = ActiveRef.Config->GetSideAllowedTurnMask(EntryId) & EffectiveAllowedMask;
+			if (bInClearance)
+			{
+				OutSnapshot.PrimaryState = ELaneSignalState::Yellow;
+				OutSnapshot.OpenTurnMask = 0;
+				OutSnapshot.PrimaryRemainingSeconds = FMath::Clamp(FMath::CeilToInt(FMath::Max(0.0, SegTotal - LocalPos)), 0, 99);
+				return true;
+			}
+
+			if (ActiveEdgeOpenMask != 0)
+			{
+				OutSnapshot.PrimaryState = ELaneSignalState::Green;
+				OutSnapshot.OpenTurnMask = ActiveEdgeOpenMask;
+				OutSnapshot.PrimaryRemainingSeconds = FMath::Clamp(FMath::CeilToInt(FMath::Max(0.0, ActiveRef.Green - LocalPos)), 0, 99);
+				return true;
+			}
+
+			// 红灯期间：累计当前相位剩余时间（绿剩余+清空）与后续连续未放行相位直到下一次放行
+			OutSnapshot.PrimaryState = ELaneSignalState::Red;
+			OutSnapshot.OpenTurnMask = 0;
+			double WaitSeconds = FMath::Max(0.0, SegTotal - LocalPos);
+			bool bFoundFutureGreen = false;
+			for (int32 Step = 1; Step < EnabledPhases.Num(); ++Step)
+			{
+				const FEnabledPhaseRef& NextRef = EnabledPhases[(ActiveEnabledIdx + Step) % EnabledPhases.Num()];
+				if ((NextRef.Config->GetSideAllowedTurnMask(EntryId) & EffectiveAllowedMask) != 0)
+				{
+					bFoundFutureGreen = true;
+					break;
+				}
+				WaitSeconds += NextRef.Green + NextRef.Clearance;
+			}
+			OutSnapshot.PrimaryRemainingSeconds = bFoundFutureGreen
+				? FMath::Clamp(FMath::CeilToInt(WaitSeconds), 0, 99)
+				: -1;
+			return true;
+		}
+	}
+
+	// 兜底：无 ActiveSignalPlans 时退化为直接从 IntersectionDatas + 快照读取红/黄/绿灯与开放流向
+	if (const FIntersectionData* IntersectionData = IntersectionDatas.Find(ZoneIndex))
+	{
+		const FSide* MatchedSide = nullptr;
+		for (const FSide& CandidateSide : IntersectionData->Sides)
+		{
+			if (CandidateSide.EntryIndex.Contains(static_cast<uint8>(EntryId)))
+			{
+				MatchedSide = &CandidateSide;
+				break;
+			}
+		}
+		if (!MatchedSide && IntersectionData->Sides.IsValidIndex(EntryId))
+		{
+			MatchedSide = &IntersectionData->Sides[EntryId];
+		}
+
+		if (MatchedSide && MatchedSide->Lanes.Num() > 0)
+		{
+			bool bAnyGreen = false;
+			bool bAnyYellow = false;
+			for (const int32 LaneIdx : MatchedSide->Lanes)
+			{
+				const ELaneSignalState FastState = QueryLaneSignalStateFast(LaneIdx);
+				if (FastState == ELaneSignalState::Green || (FastState == ELaneSignalState::Uncontrolled && IntersectionData->OpenLanes.FindRef(LaneIdx)))
+				{
+					bAnyGreen = true;
+				}
+				else if (FastState == ELaneSignalState::Yellow)
+				{
+					bAnyYellow = true;
+				}
+			}
+
+			int32 OpenMask = 0;
+			for (auto It = MatchedSide->TurnTypeToLanes.CreateConstIterator(); It; ++It)
+			{
+				const int32 LaneIdx = It.Value();
+				const ELaneSignalState FastState = QueryLaneSignalStateFast(LaneIdx);
+				if (FastState == ELaneSignalState::Green || (FastState == ELaneSignalState::Uncontrolled && IntersectionData->OpenLanes.FindRef(LaneIdx)))
+				{
+					OpenMask |= TrafficSignalUtils::TurnTypeToTurnFlags(It.Key());
+				}
+			}
+
+			OutSnapshot.bValid = true;
+			OutSnapshot.bInClearance = (!bAnyGreen && bAnyYellow);
+			OutSnapshot.OpenTurnMask = OpenMask & EffectiveAllowedMask;
+			OutSnapshot.PrimaryState = bAnyGreen
+				? ELaneSignalState::Green
+				: (bAnyYellow ? ELaneSignalState::Yellow : ELaneSignalState::Red);
+			OutSnapshot.PrimaryRemainingSeconds = -1;
+			return true;
+		}
+	}
+
+	return false;
 }
 
 void UTrafficLightSubsystem::RebindActiveSignalPlansAfterGraphRebuild()

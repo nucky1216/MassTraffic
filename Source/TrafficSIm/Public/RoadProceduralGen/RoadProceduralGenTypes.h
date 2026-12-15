@@ -538,6 +538,15 @@ enum class EProceduralSignalHeadSymbol : uint8
 	RightArrow = 3 UMETA(DisplayName = "右转箭头")
 };
 
+/** 路口信号灯箱排布朝向策略（GB 14886-2016 同路口统一横排或竖排，均严格按 红→黄→绿 顺序）。 */
+UENUM(BlueprintType)
+enum class EProceduralSignalOrientationMode : uint8
+{
+	AutoRandom = 0 UMETA(DisplayName = "按路口确定性随机(横/竖)"),
+	ForceHorizontal = 1 UMETA(DisplayName = "强制全部横排三联"),
+	ForceVertical = 2 UMETA(DisplayName = "强制全部竖排三联")
+};
+
 /** 程序化信号灯与路口边的语义绑定记录。 */
 USTRUCT(BlueprintType)
 struct TRAFFICSIM_API FProceduralSignalHeadBinding
@@ -557,6 +566,9 @@ struct TRAFFICSIM_API FProceduralSignalHeadBinding
 	EProceduralSignalHeadSymbol HeadSymbol = EProceduralSignalHeadSymbol::FullCircle;
 
 	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
+	bool bUseVerticalHead = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
 	int32 HeadInstanceIndex = INDEX_NONE;
 
 	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
@@ -567,6 +579,34 @@ struct TRAFFICSIM_API FProceduralSignalHeadBinding
 
 	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
 	FTransform WorldTransform = FTransform::Identity;
+};
+
+/** 每条路口进口边对应的 3D 主倒计时器与俯视角 HUD 锚点绑定记录。 */
+USTRUCT(BlueprintType)
+struct TRAFFICSIM_API FProceduralSignalCountdownBinding
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
+	int32 IntersectionZoneIndex = INDEX_NONE;
+
+	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
+	int32 EntryId = INDEX_NONE;
+
+	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
+	int32 CombinedAllowedTurns = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
+	int32 CountdownInstanceIndex = INDEX_NONE;
+
+	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
+	FVector HUDAnchorWorldPos = FVector::ZeroVector;
+
+	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
+	int32 LastDisplayedSeconds = -2;
+
+	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
+	ELaneSignalState LastDisplayedState = ELaneSignalState::Uncontrolled;
 };
 
 /** T_CN_VariableLaneLED_Atlas (4x2) 显式图集索引映射。 */

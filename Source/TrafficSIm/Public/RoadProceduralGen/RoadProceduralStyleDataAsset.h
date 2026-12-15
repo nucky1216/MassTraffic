@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Engine/DataAsset.h"
+#include "RoadProceduralGen/RoadProceduralGenTypes.h"
 #include "RoadProceduralStyleDataAsset.generated.h"
 
 class UMaterialInterface;
@@ -134,6 +135,12 @@ struct TRAFFICSIM_API FCNGantryAndFacilityStyle
 
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "CNFacility", meta = (DisplayName = "车行横三联信号灯箱"))
 	TObjectPtr<UStaticMesh> SignalVehHead_Horiz3;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "CNFacility", meta = (DisplayName = "车行竖三联信号灯箱"))
+	TObjectPtr<UStaticMesh> SignalVehHead_Vert3;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "CNFacility", meta = (DisplayName = "LED信号倒计时器灯箱"))
+	TObjectPtr<UStaticMesh> SignalCountdownBox;
 
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "CNFacility", meta = (DisplayName = "两联行人信号灯箱"))
 	TObjectPtr<UStaticMesh> SignalPedHead_Vert2;
@@ -346,6 +353,15 @@ struct TRAFFICSIM_API FRoadProceduralLayoutParams
 
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Layout", meta = (DisplayName = "自动生成国标交通信号灯"))
 	bool bEnableTrafficLights = true;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Layout", meta = (DisplayName = "路口信号灯横竖排模式"))
+	EProceduralSignalOrientationMode SignalHeadOrientationMode = EProceduralSignalOrientationMode::AutoRandom;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Layout", meta = (DisplayName = "自动挂载信号灯倒计时器"))
+	bool bEnableSignalCountdown = true;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Layout", meta = (DisplayName = "倒计时显示阈值秒数(0=全程,>0=末段)", ClampMin = "0", ClampMax = "99"))
+	int32 CountdownDisplayThresholdSeconds = 0;
 
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Layout", meta = (DisplayName = "自动生成单行与禁转路侧标志牌"))
 	bool bEnableRoadsideSigns = true;

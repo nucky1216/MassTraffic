@@ -186,6 +186,8 @@ void FCNRoadFacilityISMSet::ClearAllInstances()
 	ClearIfValid(SignalCantileverPoleISM);
 	ClearIfValid(SignalAuxPoleISM);
 	ClearIfValid(SignalVehHeadISM);
+	ClearIfValid(SignalVehHeadVertISM);
+	ClearIfValid(SignalCountdownISM);
 	ClearIfValid(SignalPedHeadISM);
 	ClearIfValid(SignalLensIndicatorISM);
 	ClearIfValid(RoadsideSignPoleISM);
@@ -207,6 +209,8 @@ void FCNRoadFacilityISMSet::ResetPointers()
 	SignalCantileverPoleISM = nullptr;
 	SignalAuxPoleISM = nullptr;
 	SignalVehHeadISM = nullptr;
+	SignalVehHeadVertISM = nullptr;
+	SignalCountdownISM = nullptr;
 	SignalPedHeadISM = nullptr;
 	SignalLensIndicatorISM = nullptr;
 	RoadsideSignPoleISM = nullptr;
@@ -242,11 +246,20 @@ void FCNRoadFacilityAssembler::EnsureComponents(
 	EnsureFacilityISM(Owner, RootComp, InOutSet.CameraStrobeISM, Fac.Camera_StrobeLight.Get(), -1, nullptr, 0, false, false, InOutAllGeneratedComponents);
 	EnsureFacilityISM(Owner, RootComp, InOutSet.CameraDomePTZISM, Fac.Camera_DomePTZ.Get(), -1, nullptr, 0, false, false, InOutAllGeneratedComponents);
 
-	// 信号灯与自发光灯盘图集指示器（NoCollision & 无阴影；主灯组 4 个 CustomData 槽位：[0]=红,[1]=黄,[2]=绿,[3]=语义编码）
+	// 信号灯与自发光灯盘图集指示器（NoCollision & 无阴影；主灯组与倒计时屏均配 4 个 CustomData 槽位）
+	UStaticMesh* VertHeadMesh = Fac.SignalVehHead_Vert3.Get()
+		? Fac.SignalVehHead_Vert3.Get()
+		: LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/SM_TL_CN_Head_Vertical3.SM_TL_CN_Head_Vertical3"));
+	UStaticMesh* CountdownBoxMesh = Fac.SignalCountdownBox.Get()
+		? Fac.SignalCountdownBox.Get()
+		: LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/SM_TL_CN_CountdownBox.SM_TL_CN_CountdownBox"));
+
 	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalCantileverPoleISM, Fac.SignalCantileverPole_6m.Get(), -1, nullptr, 0, true, true, InOutAllGeneratedComponents);
 	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalAuxPoleISM, Fac.SignalAuxPole_3m5.Get(), -1, nullptr, 0, true, true, InOutAllGeneratedComponents);
 	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalVehHeadISM, Fac.SignalVehHead_Horiz3.Get(), -1, nullptr, 4, false, false, InOutAllGeneratedComponents);
 	ApplyGBHorizontalLensSlotOrder(InOutSet.SignalVehHeadISM.Get());
+	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalVehHeadVertISM, VertHeadMesh, -1, nullptr, 4, false, false, InOutAllGeneratedComponents);
+	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalCountdownISM, CountdownBoxMesh, -1, nullptr, 4, false, false, InOutAllGeneratedComponents);
 	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalPedHeadISM, Fac.SignalPedHead_Vert2.Get(), -1, nullptr, 4, false, false, InOutAllGeneratedComponents);
 	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalLensIndicatorISM, Style->SurfaceMarkings.LaneNumberQuad.Get(), 0, Fac.SignalLensMaterial.Get(), 4, false, false, InOutAllGeneratedComponents);
 	UpdateDebugSignalIndicatorVisibility(InOutSet, false);
@@ -265,12 +278,18 @@ void FCNRoadFacilityAssembler::RebuildFacilities(
 	const TMap<int32, FRoadSegmentSpecialMasks>& SpecialMasksBySplineSnap,
 	FCNRoadFacilityISMSet& InOutSet,
 	FCNRoadFacilityStats& OutStats,
-	TArray<FProceduralSignalHeadBinding>& OutSignalBindings)
+	TArray<FProceduralSignalHeadBinding>& OutSignalBindings,
+	TArray<FProceduralSignalCountdownBinding>* OutCountdownBindings,
+	const int32 LayoutSeed)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(RoadProcedural_RebuildCNGantryFacilities);
 
 	OutStats = FCNRoadFacilityStats();
 	OutSignalBindings.Reset();
+	if (OutCountdownBindings)
+	{
+		OutCountdownBindings->Reset();
+	}
 	InOutSet.ClearAllInstances();
 
 	if (!Style)
@@ -488,6 +507,12 @@ void FCNRoadFacilityAssembler::RebuildFacilities(
 	// 3. 每个路口边的国标信号灯 + 单行/禁转路侧标志牌联动
 	for (const FIntersectionPolygonTopology& Poly : Intersections)
 	{
+		const bool bUseVerticalForPoly = ResolveIntersectionUsesVerticalHeads(Style, LayoutSeed, Poly.ZoneIndex);
+		UInstancedStaticMeshComponent* PolyHeadISM = (bUseVerticalForPoly && IsValid(InOutSet.SignalVehHeadVertISM.Get()))
+			? InOutSet.SignalVehHeadVertISM.Get()
+			: InOutSet.SignalVehHeadISM.Get();
+		const bool bUsingVerticalISM = (PolyHeadISM == InOutSet.SignalVehHeadVertISM.Get()) && bUseVerticalForPoly;
+
 		for (const FIntersectionEdgeAnchor& Edge : Poly.Edges)
 		{
 			if (Edge.TotalWidthCm <= KINDA_SMALL_NUMBER)
@@ -571,28 +596,54 @@ void FCNRoadFacilityAssembler::RebuildFacilities(
 				InOutSet.SignalCantileverPoleISM->AddInstance(FTransform(PoleRot, PolePos, FVector::OneVector), true);
 				++OutStats.SignalPoleCount;
 
-				if (InOutSet.SignalVehHeadISM)
+				if (PolyHeadISM)
 				{
 					const FQuat HeadRot = FRotationMatrix::MakeFromXZ(TravelFwd, Up).ToQuat();
-					// 自发光灯盘面片（+X=Up, +Z=-TravelFwd 朝向来车）置于横三联车行灯箱正下方 44cm，避免遮挡上方 3D 三色物理灯盘
+					// 自发光灯盘面片（+X=Up, +Z=-TravelFwd 朝向来车）置于车行灯箱正下方，避免遮挡上方 3D 三色物理灯盘
 					const FQuat LensRot = FRotationMatrix::MakeFromXZ(Up, -TravelFwd).ToQuat();
 					const FVector LensScale(0.24f, 0.24f, 1.0f);
+					const float DebugLensZOffset = bUsingVerticalISM ? -84.0f : -44.0f;
 
 					TArray<TPair<ETurnType, EProceduralSignalHeadSymbol>> HeadSpecs;
 					BuildSignalHeadSpecsForAllowedTurns(CombinedAllowedTurns, HeadSpecs);
 
 					TArray<float, TInlineAllocator<3>> HeadOffsetsCm;
-					if (HeadSpecs.Num() == 1)
+					float CountdownOffsetCm = 165.0f;
+					if (bUsingVerticalISM)
 					{
-						HeadOffsetsCm = { 290.0f };
-					}
-					else if (HeadSpecs.Num() == 2)
-					{
-						HeadOffsetsCm = { 385.0f, 235.0f };
+						if (HeadSpecs.Num() == 1)
+						{
+							HeadOffsetsCm = { 300.0f };
+							CountdownOffsetCm = 210.0f;
+						}
+						else if (HeadSpecs.Num() == 2)
+						{
+							HeadOffsetsCm = { 350.0f, 275.0f };
+							CountdownOffsetCm = 185.0f;
+						}
+						else
+						{
+							HeadOffsetsCm = { 390.0f, 315.0f, 240.0f };
+							CountdownOffsetCm = 150.0f;
+						}
 					}
 					else
 					{
-						HeadOffsetsCm = { 445.0f, 303.0f, 161.0f };
+						if (HeadSpecs.Num() == 1)
+						{
+							HeadOffsetsCm = { 320.0f };
+							CountdownOffsetCm = 165.0f;
+						}
+						else if (HeadSpecs.Num() == 2)
+						{
+							HeadOffsetsCm = { 420.0f, 275.0f };
+							CountdownOffsetCm = 145.0f;
+						}
+						else
+						{
+							HeadOffsetsCm = { 475.0f, 340.0f, 205.0f };
+							CountdownOffsetCm = 95.0f;
+						}
 					}
 
 					auto EmitSignalHeadAndLens = [&](
@@ -600,7 +651,7 @@ void FCNRoadFacilityAssembler::RebuildFacilities(
 						const ETurnType TurnType,
 						const EProceduralSignalHeadSymbol HeadSymbol)
 					{
-						const int32 HeadIdx = InOutSet.SignalVehHeadISM->AddInstance(FTransform(HeadRot, HeadPos, FVector::OneVector), true);
+						const int32 HeadIdx = PolyHeadISM->AddInstance(FTransform(HeadRot, HeadPos, FVector::OneVector), true);
 						++OutStats.SignalHeadCount;
 
 						EProceduralSignalVisualState InitialPreviewState = EProceduralSignalVisualState::GreenFull;
@@ -624,7 +675,7 @@ void FCNRoadFacilityAssembler::RebuildFacilities(
 						float GreenMask = 0.0f;
 						EncodeSignalHeadLensMask(InitialPreviewState, RedMask, YellowMask, GreenMask);
 						const float AtlasCell = static_cast<float>(MapSignalStateToAtlasIndex(InitialPreviewState));
-						InOutSet.SignalVehHeadISM->SetCustomData(
+						PolyHeadISM->SetCustomData(
 							HeadIdx,
 							{ RedMask, YellowMask, GreenMask, static_cast<float>(HeadSymbol) },
 							false);
@@ -632,7 +683,7 @@ void FCNRoadFacilityAssembler::RebuildFacilities(
 						int32 LensIdx = INDEX_NONE;
 						if (InOutSet.SignalLensIndicatorISM)
 						{
-							const FVector LensPos = HeadPos - TravelFwd * 20.0f + FVector(0.0f, 0.0f, -44.0f);
+							const FVector LensPos = HeadPos - TravelFwd * 20.0f + FVector(0.0f, 0.0f, DebugLensZOffset);
 							LensIdx = InOutSet.SignalLensIndicatorISM->AddInstance(FTransform(LensRot, LensPos, LensScale), true);
 							InOutSet.SignalLensIndicatorISM->SetCustomData(
 								LensIdx,
@@ -645,6 +696,7 @@ void FCNRoadFacilityAssembler::RebuildFacilities(
 						Bind.EntryId = Edge.EntryId;
 						Bind.SignalTurnType = TurnType;
 						Bind.HeadSymbol = HeadSymbol;
+						Bind.bUseVerticalHead = bUsingVerticalISM;
 						Bind.HeadInstanceIndex = HeadIdx;
 						Bind.LensIndicatorInstanceIndex = LensIdx;
 						Bind.CurrentVisualState = InitialPreviewState;
@@ -655,6 +707,24 @@ void FCNRoadFacilityAssembler::RebuildFacilities(
 					{
 						const FVector HeadPos = PolePos - TravelRight * HeadOffsetsCm[SpecIdx] + FVector(0.0f, 0.0f, 595.0f);
 						EmitSignalHeadAndLens(HeadPos, HeadSpecs[SpecIdx].Key, HeadSpecs[SpecIdx].Value);
+					}
+
+					// 每进口边挂载 1 块主倒计时器（悬臂近杆侧），并同步产出俯视角 HUD 锚点
+					int32 CountdownIdx = INDEX_NONE;
+					if (Layout.bEnableSignalCountdown && IsValid(InOutSet.SignalCountdownISM.Get()))
+					{
+						const FVector CountdownPos = PolePos - TravelRight * CountdownOffsetCm + FVector(0.0f, 0.0f, 595.0f);
+						CountdownIdx = InOutSet.SignalCountdownISM->AddInstance(FTransform(HeadRot, CountdownPos, FVector::OneVector), true);
+						InOutSet.SignalCountdownISM->SetCustomData(CountdownIdx, { -1.0f, -1.0f, 2.0f, 0.0f }, false);
+					}
+					if (OutCountdownBindings)
+					{
+						FProceduralSignalCountdownBinding& CDBind = OutCountdownBindings->AddDefaulted_GetRef();
+						CDBind.IntersectionZoneIndex = Poly.ZoneIndex;
+						CDBind.EntryId = Edge.EntryId;
+						CDBind.CombinedAllowedTurns = CombinedAllowedTurns;
+						CDBind.CountdownInstanceIndex = CountdownIdx;
+						CDBind.HUDAnchorWorldPos = Edge.CenterPos + TravelRight * (HalfW + 85.0f) - TravelFwd * 210.0f + FVector(0.0f, 0.0f, 140.0f);
 					}
 				}
 
@@ -730,6 +800,30 @@ void FCNRoadFacilityAssembler::RebuildFacilities(
 	}
 
 	UpdateDebugSignalIndicatorVisibility(InOutSet, false);
+}
+
+bool FCNRoadFacilityAssembler::ResolveIntersectionUsesVerticalHeads(
+	const URoadProceduralStyleDataAsset* Style,
+	const int32 LayoutSeed,
+	const int32 ZoneIndex)
+{
+	if (!Style)
+	{
+		return false;
+	}
+	switch (Style->LayoutParams.SignalHeadOrientationMode)
+	{
+	case EProceduralSignalOrientationMode::ForceHorizontal:
+		return false;
+	case EProceduralSignalOrientationMode::ForceVertical:
+		return true;
+	case EProceduralSignalOrientationMode::AutoRandom:
+	default:
+	{
+		const uint32 H = HashCombineFast(GetTypeHash(LayoutSeed), GetTypeHash(ZoneIndex));
+		return ((H & 1u) != 0);
+	}
+	}
 }
 
 void FCNRoadFacilityAssembler::BuildSignalHeadSpecsForAllowedTurns(
@@ -824,7 +918,9 @@ void FCNRoadFacilityAssembler::ApplySignalHeadVisualState(
 	InOutBinding.CurrentVisualState = NewState;
 	const float AtlasCell = static_cast<float>(MapSignalStateToAtlasIndex(NewState));
 
-	UInstancedStaticMeshComponent* HeadISM = InOutSet.SignalVehHeadISM.Get();
+	UInstancedStaticMeshComponent* HeadISM = InOutBinding.bUseVerticalHead
+		? InOutSet.SignalVehHeadVertISM.Get()
+		: InOutSet.SignalVehHeadISM.Get();
 	if (IsValid(HeadISM) && InOutBinding.HeadInstanceIndex != INDEX_NONE
 		&& InOutBinding.HeadInstanceIndex < HeadISM->GetInstanceCount())
 	{
@@ -853,6 +949,7 @@ int32 FCNRoadFacilityAssembler::SyncTrafficLightVisualStates(
 {
 	int32 UpdatedCount = 0;
 	UInstancedStaticMeshComponent* HeadISM = InOutSet.SignalVehHeadISM.Get();
+	UInstancedStaticMeshComponent* VertHeadISM = InOutSet.SignalVehHeadVertISM.Get();
 	UInstancedStaticMeshComponent* LensISM = InOutSet.SignalLensIndicatorISM.Get();
 
 	for (int32 i = 0; i < InOutBindings.Num(); ++i)
@@ -999,10 +1096,72 @@ int32 FCNRoadFacilityAssembler::SyncTrafficLightVisualStates(
 		{
 			HeadISM->MarkRenderStateDirty();
 		}
+		if (IsValid(VertHeadISM))
+		{
+			VertHeadISM->MarkRenderStateDirty();
+		}
 		if (IsValid(LensISM))
 		{
 			LensISM->MarkRenderStateDirty();
 		}
+	}
+	return UpdatedCount;
+}
+
+int32 FCNRoadFacilityAssembler::SyncTrafficLightCountdowns(
+	const UTrafficLightSubsystem* LightSubsystem,
+	const URoadProceduralStyleDataAsset* Style,
+	FCNRoadFacilityISMSet& InOutSet,
+	TArray<FProceduralSignalCountdownBinding>& InOutCountdowns)
+{
+	UInstancedStaticMeshComponent* CountdownISM = InOutSet.SignalCountdownISM.Get();
+	const int32 ThresholdSec = Style ? FMath::Max(0, Style->LayoutParams.CountdownDisplayThresholdSeconds) : 0;
+	int32 UpdatedCount = 0;
+
+	for (FProceduralSignalCountdownBinding& Bind : InOutCountdowns)
+	{
+		FEdgeSignalCountdownSnapshot Snapshot;
+		const bool bHasSnapshot = LightSubsystem
+			&& LightSubsystem->QueryEdgeSignalCountdownState(Bind.IntersectionZoneIndex, Bind.EntryId, Bind.CombinedAllowedTurns, Snapshot)
+			&& Snapshot.bValid;
+
+		const ELaneSignalState NextState = bHasSnapshot ? Snapshot.PrimaryState : ELaneSignalState::Uncontrolled;
+		const int32 NextSeconds = bHasSnapshot ? Snapshot.PrimaryRemainingSeconds : -1;
+
+		if (Bind.LastDisplayedSeconds == NextSeconds && Bind.LastDisplayedState == NextState)
+		{
+			continue;
+		}
+		Bind.LastDisplayedSeconds = NextSeconds;
+		Bind.LastDisplayedState = NextState;
+
+		if (IsValid(CountdownISM)
+			&& Bind.CountdownInstanceIndex != INDEX_NONE
+			&& Bind.CountdownInstanceIndex < CountdownISM->GetInstanceCount())
+		{
+			const bool bShow = bHasSnapshot && NextSeconds >= 0 && (ThresholdSec <= 0 || NextSeconds <= ThresholdSec);
+			float Tens = -1.0f;
+			float Ones = -1.0f;
+			if (bShow)
+			{
+				const int32 ClampedSec = FMath::Clamp(NextSeconds, 0, 99);
+				Tens = (ClampedSec >= 10) ? static_cast<float>(ClampedSec / 10) : -1.0f;
+				Ones = static_cast<float>(ClampedSec % 10);
+			}
+			const float ColorMode = (NextState == ELaneSignalState::Red)
+				? 0.0f
+				: ((NextState == ELaneSignalState::Yellow) ? 1.0f : 2.0f);
+			CountdownISM->SetCustomData(
+				Bind.CountdownInstanceIndex,
+				{ Tens, Ones, ColorMode, bShow ? 1.0f : 0.0f },
+				false);
+			++UpdatedCount;
+		}
+	}
+
+	if (UpdatedCount > 0 && IsValid(CountdownISM))
+	{
+		CountdownISM->MarkRenderStateDirty();
 	}
 	return UpdatedCount;
 }

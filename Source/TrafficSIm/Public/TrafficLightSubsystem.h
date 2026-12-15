@@ -18,6 +18,7 @@ struct FMassEntityManager;
 
 DECLARE_MULTICAST_DELEGATE_OneParam(FOnIntersectionSignalStateChanged, int32 /*ZoneIndex*/);
 DECLARE_MULTICAST_DELEGATE_OneParam(FOnIntersectionSignalPlanApplied, int32 /*ZoneIndex*/);
+DECLARE_MULTICAST_DELEGATE_OneParam(FOnSignalCountdownSecondChanged, int32 /*ZoneIndex*/);
 
 UCLASS()
 class TRAFFICSIM_API UTrafficLightSubsystem : public UTickableWorldSubsystem
@@ -170,6 +171,10 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "TrafficLightSim|SignalPlan", meta = (DisplayName = "获取路口运行时信号状态"))
 	bool GetIntersectionRuntimeState(int32 ZoneIndex, FIntersectionSignalRuntimeState& OutState) const;
 
+	/** 查询指定路口边当前的放行转向与主倒计时秒数（3D 倒计时屏与俯视角 HUD 统一数据源） */
+	UFUNCTION(BlueprintCallable, Category = "TrafficLightSim|SignalPlan", meta = (DisplayName = "查询路口边当前通行相位与倒计时"))
+	bool QueryEdgeSignalCountdownState(int32 ZoneIndex, int32 EntryId, int32 AllowedTurnsMask, FEdgeSignalCountdownSnapshot& OutSnapshot) const;
+
 	/** 路网重建并发布后，保留既有信号配时方案并重新绑定到新路网的 LaneIndex */
 	void RebindActiveSignalPlansAfterGraphRebuild();
 
@@ -188,6 +193,7 @@ public:
 
 	FOnIntersectionSignalStateChanged OnIntersectionSignalStateChanged;
 	FOnIntersectionSignalPlanApplied OnIntersectionSignalPlanApplied;
+	FOnSignalCountdownSecondChanged OnSignalCountdownSecondChanged;
 
 	FZoneGraphTagFilter IntersectionTagFilter;
 	TMap<FName, FPhaseLanes> CrossPhaseLaneInfor;
