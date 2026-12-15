@@ -371,7 +371,7 @@ namespace
 			}
 		}
 
-		bool Initialize(FAutomationTestBase& Test)
+		bool Initialize(FAutomationTestBase& Test, const float RoadLengthCm = 2000.0f)
 		{
 			World = UWorld::CreateWorld(EWorldType::Game, false);
 			if (!Test.TestNotNull(TEXT("Transient game world created"), World))
@@ -428,7 +428,7 @@ namespace
 			IntersectionSnapshot.AdjustedPoints = IntersectionSnapshot.Points;
 			Data->GetShapeSnapshotsMutable().Add(IntersectionSnapshot);
 
-			// Zones 1..4: 四条连接到路口的外围 Spline 路段（长度 2000cm）
+			// Zones 1..4: 四条连接到路口的外围 Spline 路段
 			for (int32 Side = 0; Side < 4; ++Side)
 			{
 				FZoneShapeSnapshot RoadSnap;
@@ -436,7 +436,7 @@ namespace
 				RoadSnap.ZoneIndex = Side + 1;
 				RoadSnap.Tags = FZoneGraphTagMask(RoadTag);
 
-				const FVector OuterPos = EdgeDirections[Side] * 3000.0f;
+				const FVector OuterPos = EdgeDirections[Side] * (1000.0f + RoadLengthCm);
 				const FVector InnerPos = EdgeDirections[Side] * 1000.0f;
 				const FVector InwardDir = -EdgeDirections[Side];
 
@@ -469,7 +469,7 @@ namespace
 			return Traffic->ZoneGraphStorage == &Data->GetStorage();
 		}
 
-		UMassEntityConfigAsset* MakeVehicleAsset(FAutomationTestBase& Test) const
+		UMassEntityConfigAsset* MakeVehicleAsset(FAutomationTestBase& Test, const float VehicleLengthCm = 400.0f) const
 		{
 			UMassEntityConfigAsset* Asset = NewObject<UMassEntityConfigAsset>(GetTransientPackage());
 			UMassAssortedFragmentsTrait* Trait = NewObject<UMassAssortedFragmentsTrait>(Asset);
@@ -480,7 +480,9 @@ namespace
 			}
 			TArray<FInstancedStruct>* Fragments = Prop->ContainerPtrToValuePtr<TArray<FInstancedStruct>>(Trait);
 			Fragments->Add(FInstancedStruct::Make<FTransformFragment>());
-			Fragments->Add(FInstancedStruct::Make<FMassVehicleMovementFragment>());
+			FInstancedStruct MoveStruct = FInstancedStruct::Make<FMassVehicleMovementFragment>();
+			MoveStruct.GetMutable<FMassVehicleMovementFragment>().VehicleLength = VehicleLengthCm;
+			Fragments->Add(MoveTemp(MoveStruct));
 			Asset->GetMutableConfig().AddTrait(*Trait);
 			return Asset;
 		}
@@ -602,6 +604,180 @@ bool FTrafficSimManagedSignalAllowsDraftPublishTest::RunTest(const FString& Para
 	TestFalse(TEXT("CanPublishDraft still blocks legacy CrossPhaseLaneInfor bindings"),
 		Fixture.EditControl->CanPublishDraft(Fixture.Data, PublishError));
 	Fixture.Lights->CrossPhaseLaneInfor.Remove(TEXT("LegacyPhase"));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTrafficSimFollowingNoPenetrationTest,
+	"TrafficSim.SignalPerceptionP0.FollowingVehicleNeverPenetratesStoppedLeader",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FTrafficSimFollowingNoPenetrationTest::RunTest(const FString& Parameters)
+{
+	constexpr float KmhToCmPerSec = 100000.0f / 3600.0f;
+	const float DeltaTime = 1.0f / 60.0f;
+
+	auto RunShortApproach = [this, KmhToCmPerSec, DeltaTime](const float InitSpeedKmh, const float VehLenCm, const float InitGapCm, const TCHAR* Label)
+	{
+		FSpeedControlEvalInput Input;
+		Input.DeltaTime = DeltaTime;
+		Input.CurrentSpeedKmh = InitSpeedKmh;
+		Input.CruiseSpeedKmh = InitSpeedKmh;
+		Input.MaxSpeedKmh = 60.0f;
+		Input.VehicleLengthCm = VehLenCm;
+		Input.LeftDistanceCm = 4000.0f;
+		Input.NextLaneSignal = ELaneSignalState::Green;
+		Input.bHasRealFront = true;
+		Input.RealFrontGapCm = InitGapCm;
+		Input.RealFrontSpeedKmh = 0.0f;
+		Input.bRealFrontWaitingForSignal = true;
+
+		float MinObservedGapCm = Input.RealFrontGapCm;
+		for (int32 Step = 0; Step < 300; ++Step)
+		{
+			const FSpeedControlEvalOutput Out = USpeedControlProcessor::EvaluateVehicleSpeedControl(Input);
+			Input.RealFrontGapCm -= Out.NewSpeedKmh * KmhToCmPerSec * DeltaTime;
+			MinObservedGapCm = FMath::Min(MinObservedGapCm, Input.RealFrontGapCm);
+			Input.CurrentSpeedKmh = Out.NewSpeedKmh;
+			Input.CurrentSignalWaitTime = Out.NewSignalWaitTime;
+			Input.CurrentFreezeTime = Out.NewFreezeTime;
+		}
+
+		TestTrue(FString::Printf(TEXT("%s never penetrates stopped leader (MinGap=%.1f >= 115)"), Label, MinObservedGapCm), MinObservedGapCm >= 115.0f);
+		TestTrue(FString::Printf(TEXT("%s stops behind leader (Speed=%.2f)"), Label, Input.CurrentSpeedKmh), Input.CurrentSpeedKmh < 0.5f);
+		TestTrue(FString::Printf(TEXT("%s counts wait as SignalWaitTime instead of FreezeTime"), Label), Input.CurrentSignalWaitTime > 0.5f && Input.CurrentFreezeTime == 0.0f);
+	};
+
+	RunShortApproach(50.0f, 420.0f, 600.0f, TEXT("Sedan50KmhAt6m"));
+	RunShortApproach(45.0f, 1150.0f, 600.0f, TEXT("Bus45KmhAt6m"));
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTrafficSimManagedSpawnClearanceTest,
+	"TrafficSim.SignalPerceptionP0.ManagedSpawnRespectsVehicleLengthClearance",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FTrafficSimManagedSpawnClearanceTest::RunTest(const FString& Parameters)
+{
+	FManagedBootstrapTestFixture Fixture;
+	if (!Fixture.Initialize(*this, 5000.0f))
+	{
+		return false;
+	}
+
+	// 配置 1150cm 长车型（如大巴），MinSpawnClearanceCm = 750cm
+	UMassEntityConfigAsset* BusAsset = Fixture.MakeVehicleAsset(*this, 1150.0f);
+	if (!TestNotNull(TEXT("Bus EntityConfigAsset created"), BusAsset))
+	{
+		return false;
+	}
+
+	UTrafficSimulationConfig* SimConfig = NewObject<UTrafficSimulationConfig>(GetTransientPackage());
+	FMassSpawnedEntityType TypeEntry;
+	TypeEntry.EntityConfig = BusAsset;
+	TypeEntry.Proportion = 1.0f;
+	SimConfig->VehicleTypes.Add(TypeEntry);
+	SimConfig->ConnectorTag = FZoneGraphTag(1);
+	SimConfig->IntersectionTagFilter.AnyTags = FZoneGraphTagMask(FZoneGraphTag(1));
+	SimConfig->MinSpawnClearanceCm = 750.0f;
+	SimConfig->SpawnIntervalSeconds = 1.0f;
+	SimConfig->MaxActiveVehicles = 10;
+	SimConfig->bSpawnInitialWaveOnStart = false;
+
+	FString Error;
+	if (!TestTrue(TEXT("InitializeSimulationRuntime succeeds"), Fixture.Traffic->InitializeSimulationRuntime(SimConfig, Error))
+		|| !TestTrue(TEXT("StartManagedSimulation succeeds without initial wave"), Fixture.Traffic->StartManagedSimulation(Error)))
+	{
+		return false;
+	}
+
+	// 找到第一条外围入口车道（假设 4 条之一），手工放置一辆阻塞在发车净空区内的停驻大巴
+	int32 TestLaneIdx = INDEX_NONE;
+	for (int32 Idx = 0; Idx < Fixture.Data->GetStorage().Lanes.Num(); ++Idx)
+	{
+		const FZoneLaneData& Lane = Fixture.Data->GetStorage().Lanes[Idx];
+		if (Lane.ZoneIndex == 1)
+		{
+			bool bHasIncoming = false;
+			for (int32 L = Lane.LinksBegin; L < Lane.LinksEnd; ++L)
+			{
+				if (Fixture.Data->GetStorage().LaneLinks[L].Type == EZoneLaneLinkType::Incoming)
+				{
+					bHasIncoming = true;
+					break;
+				}
+			}
+			if (!bHasIncoming)
+			{
+				TestLaneIdx = Idx;
+				break;
+			}
+		}
+	}
+	if (!TestTrue(TEXT("Found perimeter incoming lane for clearance test"), TestLaneIdx != INDEX_NONE))
+	{
+		return false;
+	}
+
+	FManagedVehicleSpawnSpec LeaderSpec;
+	LeaderSpec.LaneIndex = TestLaneIdx;
+	LeaderSpec.DistanceAlongLane = 1800.0f; // 车尾在 1800-575=1225，新车(625+575=1200)净空仅 25cm < 750cm
+	LeaderSpec.InitialSpeedRatio = 0.0f;
+	LeaderSpec.VehID = TEXT("LeaderBus");
+	TArray<FMassEntityHandle> LeaderHandles;
+	TestTrue(TEXT("Spawn stopped leader bus near entrance"), Fixture.Traffic->SpawnVehiclesBatch({ LeaderSpec }, &LeaderHandles));
+	TestEqual(TEXT("Leader handle returned"), LeaderHandles.Num(), 1);
+
+	FMassEntityManager& EM = Fixture.Entities->GetMutableEntityManager();
+	auto SyncLaneMapAndCount = [&Fixture, &EM, TestLaneIdx](int32& OutCount, float& OutNewestSpeedKmh)
+	{
+		OutCount = 0;
+		OutNewestSpeedKmh = -1.0f;
+		Fixture.Traffic->InitializeLaneToEntitiesMap();
+		FMassEntityQuery Query;
+		Query.AddRequirement<FMassVehicleMovementFragment>(EMassFragmentAccess::ReadOnly);
+		FMassExecutionContext Context(EM, 0.0f, false);
+		Query.ForEachEntityChunk(EM, Context, [&Fixture, TestLaneIdx, &OutCount, &OutNewestSpeedKmh](FMassExecutionContext& Chunk)
+		{
+			const TConstArrayView<FMassVehicleMovementFragment> Frags = Chunk.GetFragmentView<FMassVehicleMovementFragment>();
+			for (int32 i = 0; i < Chunk.GetNumEntities(); ++i)
+			{
+				Fixture.Traffic->CollectLaneVehicles(Chunk.GetEntity(i), Frags[i]);
+				if (Frags[i].LaneLocation.LaneHandle.Index == TestLaneIdx)
+				{
+					++OutCount;
+					if (Frags[i].VehID != TEXT("LeaderBus"))
+					{
+						OutNewestSpeedKmh = Frags[i].Speed;
+					}
+				}
+			}
+		});
+	};
+
+	int32 LaneVehCount = 0;
+	float NewestSpeed = -1.0f;
+	SyncLaneMapAndCount(LaneVehCount, NewestSpeed);
+	TestEqual(TEXT("Only leader bus is in test lane initially"), LaneVehCount, 1);
+
+	// 在净空不足时触发 TickManagedSpawning：其他无阻塞的 3 条入口可以正常发车，但 TestLaneIdx 严禁叠车
+	Fixture.Traffic->TickManagedSpawning(5.0f, EM);
+	SyncLaneMapAndCount(LaneVehCount, NewestSpeed);
+	TestEqual(TEXT("Blocked entrance lane refuses spawning overlapping vehicle"), LaneVehCount, 1);
+
+	// 把前车挪到 2700cm（车尾 2700-575=2125cm，与新车车头 1200cm 净距 925cm >= 750cm）并停驻
+	FMassVehicleMovementFragment& LeaderFrag = EM.GetFragmentDataChecked<FMassVehicleMovementFragment>(LeaderHandles[0]);
+	LeaderFrag.LaneLocation.DistanceAlongLane = 2700.0f;
+	LeaderFrag.DistanceAlongLane = 2700.0f;
+	LeaderFrag.Speed = 0.0f;
+	SyncLaneMapAndCount(LaneVehCount, NewestSpeed);
+
+	Fixture.Traffic->TickManagedSpawning(5.0f, EM);
+	SyncLaneMapAndCount(LaneVehCount, NewestSpeed);
+	TestEqual(TEXT("Cleared entrance lane allows spawning second bus"), LaneVehCount, 2);
+	TestTrue(FString::Printf(TEXT("Second bus clamps initial speed to safe stopping speed (Speed=%.2f)"), NewestSpeed),
+		NewestSpeed >= 0.0f && NewestSpeed <= 25.0f);
+
+	Fixture.Traffic->StopManagedSimulation(true);
 	return true;
 }
 

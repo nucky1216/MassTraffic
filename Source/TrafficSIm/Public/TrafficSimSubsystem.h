@@ -72,6 +72,11 @@ struct FLaneVehicle
 		VehicleMovementFragment.TargetSpeed = InFrag.TargetSpeed;
 		VehicleMovementFragment.VehicleHandle = InFrag.VehicleHandle;
 		VehicleMovementFragment.VehicleLength = InFrag.VehicleLength;
+		VehicleMovementFragment.bWaitingForSignal = InFrag.bWaitingForSignal;
+		VehicleMovementFragment.SignalWaitTime = InFrag.SignalWaitTime;
+		VehicleMovementFragment.FreezeTime = InFrag.FreezeTime;
+		VehicleMovementFragment.ConflictYieldProbability = InFrag.ConflictYieldProbability;
+		VehicleMovementFragment.VehID = InFrag.VehID;
 	}
 };
 UCLASS()
@@ -243,6 +248,8 @@ private:
 	int32 ChooseNextLaneDeterministic(int32 CurLaneIndex, TArray<int32>& NextLanes);
 	float GetLaneSpeedByTagDeterministic(FZoneGraphTagMask LaneTagMask, float& OutMaxSpeed, float& OutMinSpeed, FZoneGraphTag& ZoneLaneTag);
 	int32 PickVehicleTypeIndexDeterministic();
+	float GetCachedVehicleLengthForType(int32 TypeIndex) const;
+	bool TryBuildManagedSpawnSpecForSource(const FTrafficSpawnSource& Source, float ClearanceCm, float InitialSpeedRatio, float YieldProb, FManagedVehicleSpawnSpec& OutSpec);
 	int32 SpawnInitialWave();
 
 	TAtomic<uint64> TrafficSpawnGeneration{0};
@@ -250,6 +257,7 @@ private:
 	bool bManagedSimulationRunning = false;
 	uint64 NextManagedVehicleSerial = 1;
 	FRandomStream ManagedRandomStream;
+	TArray<float> CachedVehicleLengths;
 
 	UPROPERTY(Transient)
 	TObjectPtr<UTrafficSimulationConfig> ActiveSimulationConfig = nullptr;

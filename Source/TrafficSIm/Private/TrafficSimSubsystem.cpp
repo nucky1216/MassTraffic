@@ -21,10 +21,12 @@
 #include "MassRepresentationSubsystem.h"
 #include "TrafficCommonFragments.h"
 #include "Engine/InstancedStaticMesh.h"
+#include "Engine/StaticMesh.h"
 #include "HAL/IConsoleManager.h"
 #include "MassActorSubsystem.h"
 #include "MassRepresentationTypes.h"
 #include "MassRepresentationFragments.h"
+#include "MassVisualizationTrait.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "RoadTrafficEditSubsystem.h"
 
@@ -32,6 +34,12 @@ static TAutoConsoleVariable<int32> CVarTrafficManagedSpawningEnable(
 	TEXT("TrafficSim.ManagedSpawn.Enable"),
 	1,
 	TEXT("是否启用零 AMassSpawner 架构的托管确定性发车 (1=启用, 0=关闭)"),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarTrafficAutoCalibrateVehicleLength(
+	TEXT("TrafficSim.Spawn.AutoCalibrateLengthFromMesh"),
+	1,
+	TEXT("是否自动从静态网格体 Bounds 校准逻辑车长 (1=启用, 0=仅使用资产手填 VehicleLength)"),
 	ECVF_Default);
 
 DEFINE_LOG_CATEGORY(LogTrafficSim);
@@ -127,6 +135,7 @@ void UTrafficSimSubsystem::Deinitialize()
 	bManagedSimulationRunning = false;
 	ManagedSpawnSources.Empty();
 	OwnedVehicleConfigTypes.Empty();
+	CachedVehicleLengths.Empty();
 	EntityTemplates.Empty();
 	ActiveSimulationConfig = nullptr;
 	FWorldDelegates::OnWorldInitializedActors.RemoveAll(this);
@@ -1879,6 +1888,8 @@ bool UTrafficSimSubsystem::InitializeSimulationRuntime(const UTrafficSimulationC
 
 	OwnedVehicleConfigTypes.Reset();
 	EntityTemplates.Reset();
+	CachedVehicleLengths.Reset();
+	UMassRepresentationSubsystem* RepSubsystem = UWorld::GetSubsystem<UMassRepresentationSubsystem>(OwnerWorld);
 	for (const FMassSpawnedEntityType& Type : Config->VehicleTypes)
 	{
 		const UMassEntityConfigAsset* EntityConfig = Type.EntityConfig.LoadSynchronous();
@@ -1893,8 +1904,89 @@ bool UTrafficSimSubsystem::InitializeSimulationRuntime(const UTrafficSimulationC
 			UE_LOG(LogTrafficSim, Warning, TEXT("InitializeSimulationRuntime: 车型模板 %s 无效，已跳过。"), *EntityConfig->GetName());
 			continue;
 		}
+
+		float ManualLength = 400.0f;
+		int32 StaticMeshDescIdx = INDEX_NONE;
+		for (const FInstancedStruct& Frag : Template.GetInitialFragmentValues())
+		{
+			if (Frag.GetScriptStruct() == TBaseStructure<FMassVehicleMovementFragment>::Get())
+			{
+				if (const FMassVehicleMovementFragment* InitMove = Frag.GetPtr<FMassVehicleMovementFragment>())
+				{
+					ManualLength = FMath::Max(200.0f, InitMove->VehicleLength);
+				}
+			}
+			else if (Frag.GetScriptStruct() == FMassRepresentationFragment::StaticStruct())
+			{
+				if (const FMassRepresentationFragment* RepFrag = Frag.GetPtr<FMassRepresentationFragment>())
+				{
+					StaticMeshDescIdx = RepFrag->StaticMeshDescIndex;
+				}
+			}
+		}
+
+		auto MeasureVisualDescXLength = [](const FStaticMeshInstanceVisualizationDesc& Desc) -> float
+		{
+			float MaxLen = 0.0f;
+			for (const FMassStaticMeshInstanceVisualizationMeshDesc& MeshDesc : Desc.Meshes)
+			{
+				if (IsValid(MeshDesc.Mesh))
+				{
+					FBox Box = MeshDesc.Mesh->GetBoundingBox();
+					if (Box.IsValid)
+					{
+						if (Desc.bUseTransformOffset)
+						{
+							Box = Box.TransformBy(Desc.TransformOffset);
+						}
+						const float MeshSpanX = static_cast<float>(Box.Max.X - Box.Min.X);
+						const float SymmetricSpanX = static_cast<float>(2.0 * FMath::Max(FMath::Max(0.0, Box.Max.X), FMath::Max(0.0, -Box.Min.X)));
+						const float CandidateLength = FMath::Max(MeshSpanX, SymmetricSpanX);
+						if (CandidateLength > 100.0f && CandidateLength < 3000.0f)
+						{
+							MaxLen = FMath::Max(MaxLen, CandidateLength);
+						}
+					}
+				}
+			}
+			return MaxLen;
+		};
+
+		float ResolvedLength = ManualLength;
+		bool bCalibratedFromMesh = false;
+		const bool bAllowMeshCalibration = Config->bAutoCalibrateVehicleLengthFromMeshBounds
+			&& (CVarTrafficAutoCalibrateVehicleLength.GetValueOnGameThread() != 0);
+		if (bAllowMeshCalibration)
+		{
+			float MaxMeshLength = 0.0f;
+			for (const UMassEntityTraitBase* Trait : EntityConfig->GetConfig().GetTraits())
+			{
+				if (const UMassVisualizationTrait* VisTrait = Cast<UMassVisualizationTrait>(Trait))
+				{
+					MaxMeshLength = FMath::Max(MaxMeshLength, MeasureVisualDescXLength(VisTrait->StaticMeshInstanceDesc));
+				}
+			}
+			if (MaxMeshLength <= 100.0f && RepSubsystem && StaticMeshDescIdx >= 0)
+			{
+				FMassInstancedStaticMeshInfoArrayView MeshInfos = RepSubsystem->GetMutableInstancedStaticMeshInfos();
+				MaxMeshLength = FMath::Max(MaxMeshLength, MeasureVisualDescXLength(MeshInfos[StaticMeshDescIdx].GetDesc()));
+			}
+			if (MaxMeshLength > 100.0f)
+			{
+				ResolvedLength = MaxMeshLength;
+				bCalibratedFromMesh = true;
+			}
+		}
+
 		OwnedVehicleConfigTypes.Add(Type);
 		EntityTemplates.Add(&Template);
+		CachedVehicleLengths.Add(FMath::Max(200.0f, ResolvedLength));
+		UE_LOG(LogTrafficSim, Log, TEXT("InitializeSimulationRuntime: 车型[%d] %s 车长=%s (手填=%.1f -> 生效=%.1f cm)"),
+			EntityTemplates.Num() - 1,
+			*EntityConfig->GetName(),
+			bCalibratedFromMesh ? TEXT("SM Bounds自动校准") : TEXT("手填配置"),
+			ManualLength,
+			CachedVehicleLengths.Last());
 	}
 
 	if (EntityTemplates.IsEmpty())
@@ -2103,6 +2195,7 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 		FZoneGraphTag LaneSpeedTag;
 		float CruiseSpeed = 50.0f;
 		float InitialSpeed = 35.0f;
+		float VehicleLength = 400.0f;
 		float ConflictYieldProb = 0.8f;
 		int32 NextLane = INDEX_NONE;
 		FName VehID = NAME_None;
@@ -2139,6 +2232,11 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 		const float SampledCruise = GetLaneSpeedByTagDeterministic(LaneData.Tags, Item.MaxSpeed, Item.MinSpeed, Item.LaneSpeedTag);
 		Item.CruiseSpeed = (Spec.OverrideCruiseSpeed > KINDA_SMALL_NUMBER) ? Spec.OverrideCruiseSpeed : SampledCruise;
 		Item.InitialSpeed = FMath::Clamp(Item.CruiseSpeed * Spec.InitialSpeedRatio, 0.0f, Item.CruiseSpeed);
+		if (Spec.MaxInitialSpeedKmh >= 0.0f)
+		{
+			Item.InitialSpeed = FMath::Min(Item.InitialSpeed, Spec.MaxInitialSpeedKmh);
+		}
+		Item.VehicleLength = GetCachedVehicleLengthForType(SafeTypeIndex);
 		Item.ConflictYieldProb = FMath::Clamp(Spec.ConflictYieldProbability, 0.0f, 1.0f);
 		TArray<int32> NextLanes;
 		Item.NextLane = ChooseNextLaneDeterministic(Spec.LaneIndex, NextLanes);
@@ -2213,6 +2311,7 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 						MoveFrag->CruiseSpeed = Item.CruiseSpeed;
 						MoveFrag->TargetSpeed = Item.CruiseSpeed;
 						MoveFrag->Speed = Item.InitialSpeed;
+						MoveFrag->VehicleLength = Item.VehicleLength;
 						MoveFrag->NextLane = Item.NextLane;
 						MoveFrag->VehicleHandle = Entity;
 						MoveFrag->VehID = Item.VehID;
@@ -2256,6 +2355,83 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 	return true;
 }
 
+float UTrafficSimSubsystem::GetCachedVehicleLengthForType(const int32 TypeIndex) const
+{
+	if (CachedVehicleLengths.IsValidIndex(TypeIndex))
+	{
+		return CachedVehicleLengths[TypeIndex];
+	}
+	return 400.0f;
+}
+
+bool UTrafficSimSubsystem::TryBuildManagedSpawnSpecForSource(
+	const FTrafficSpawnSource& Source,
+	const float ClearanceCm,
+	const float InitialSpeedRatio,
+	const float YieldProb,
+	FManagedVehicleSpawnSpec& OutSpec)
+{
+	const int32 TypeIndex = PickVehicleTypeIndexDeterministic();
+	const float NewVehLen = GetCachedVehicleLengthForType(TypeIndex);
+	const float NewHalfLen = NewVehLen * 0.5f;
+	const float EffectiveSpawnDist = FMath::Clamp(
+		FMath::Max(Source.SpawnDistance, NewHalfLen + 50.0f),
+		0.0f,
+		FMath::Max(0.0f, Source.LaneLength - 200.0f));
+	const float NewFrontDist = EffectiveSpawnDist + NewHalfLen;
+
+	bool bHasFrontInLane = false;
+	float NearestBumperGapCm = FLT_MAX;
+	float NearestFrontSpeedKmh = 0.0f;
+
+	if (const TArray<FLaneVehicle>* LaneVehs = LaneToEntitiesMap.Find(Source.LaneIndex))
+	{
+		for (const FLaneVehicle& Existing : *LaneVehs)
+		{
+			const float ExistingDist = Existing.VehicleMovementFragment.LaneLocation.DistanceAlongLane;
+			const float ExistingHalfLen = FMath::Max(150.0f, Existing.VehicleMovementFragment.VehicleLength * 0.5f);
+			const float BumperGapCm = (ExistingDist - ExistingHalfLen) - NewFrontDist;
+			if (BumperGapCm < ClearanceCm)
+			{
+				return false;
+			}
+			if (ExistingDist > EffectiveSpawnDist && BumperGapCm < NearestBumperGapCm)
+			{
+				bHasFrontInLane = true;
+				NearestBumperGapCm = BumperGapCm;
+				NearestFrontSpeedKmh = Existing.VehicleMovementFragment.Speed;
+			}
+		}
+	}
+
+	constexpr float KmhToCmPerSec = 100000.0f / 3600.0f;
+	constexpr float SafeComfortDecelCm = 280.0f;
+	constexpr float SafeStandstillGapCm = 250.0f;
+
+	OutSpec = FManagedVehicleSpawnSpec();
+	OutSpec.VehicleTypeIndex = TypeIndex;
+	OutSpec.LaneIndex = Source.LaneIndex;
+	OutSpec.DistanceAlongLane = EffectiveSpawnDist;
+	OutSpec.InitialSpeedRatio = InitialSpeedRatio;
+	OutSpec.ConflictYieldProbability = YieldProb;
+
+	if (bHasFrontInLane)
+	{
+		const float FrontVCm = FMath::Max(0.0f, NearestFrontSpeedKmh) * KmhToCmPerSec;
+		const float SafeHeadwayCm = FMath::Max(0.0f, NearestBumperGapCm - SafeStandstillGapCm);
+		const float SafeVCm = FMath::Sqrt(FrontVCm * FrontVCm + 2.0f * SafeComfortDecelCm * SafeHeadwayCm);
+		OutSpec.MaxInitialSpeedKmh = SafeVCm / KmhToCmPerSec;
+	}
+	else
+	{
+		// 短路段前方即便暂无前车，也确保在到达车道末端停止线前可按舒适减速度刹停
+		const float DistToLaneEndStopCm = FMath::Max(0.0f, Source.LaneLength - NewFrontDist - 120.0f);
+		const float SafeEndStopVCm = FMath::Sqrt(2.0f * SafeComfortDecelCm * DistToLaneEndStopCm);
+		OutSpec.MaxInitialSpeedKmh = SafeEndStopVCm / KmhToCmPerSec;
+	}
+	return true;
+}
+
 int32 UTrafficSimSubsystem::SpawnInitialWave()
 {
 	if (!IsManagedSimulationConfigured() || ManagedSpawnSources.IsEmpty())
@@ -2280,30 +2456,11 @@ int32 UTrafficSimSubsystem::SpawnInitialWave()
 		{
 			break;
 		}
-		bool bBlocked = false;
-		if (const TArray<FLaneVehicle>* LaneVehs = LaneToEntitiesMap.Find(Source.LaneIndex))
-		{
-			for (const FLaneVehicle& Existing : *LaneVehs)
-			{
-				if (Existing.VehicleMovementFragment.DistanceAlongLane < Source.SpawnDistance + ClearanceCm)
-				{
-					bBlocked = true;
-					break;
-				}
-			}
-		}
-		if (bBlocked)
-		{
-			continue;
-		}
-
 		FManagedVehicleSpawnSpec Spec;
-		Spec.VehicleTypeIndex = PickVehicleTypeIndexDeterministic();
-		Spec.LaneIndex = Source.LaneIndex;
-		Spec.DistanceAlongLane = Source.SpawnDistance;
-		Spec.InitialSpeedRatio = InitialSpeedRatio;
-		Spec.ConflictYieldProbability = YieldProb;
-		Specs.Add(Spec);
+		if (TryBuildManagedSpawnSpecForSource(Source, ClearanceCm, InitialSpeedRatio, YieldProb, Spec))
+		{
+			Specs.Add(Spec);
+		}
 	}
 
 	TArray<FMassEntityHandle> Spawned;
@@ -2470,37 +2627,18 @@ void UTrafficSimSubsystem::TickManagedSpawning(const float DeltaSeconds, FMassEn
 		{
 			continue;
 		}
-		Source.NextSpawnCooldown = Interval * ManagedRandomStream.FRandRange(0.75f, 1.25f);
+		Source.NextSpawnCooldown = FMath::Max(0.5f, Interval * ManagedRandomStream.FRandRange(0.75f, 1.25f));
 
 		if (ActiveVehicleCount + Specs.Num() >= MaxActive)
 		{
 			continue;
 		}
 
-		bool bBlocked = false;
-		if (const TArray<FLaneVehicle>* LaneVehs = LaneToEntitiesMap.Find(Source.LaneIndex))
-		{
-			for (const FLaneVehicle& Existing : *LaneVehs)
-			{
-				if (Existing.VehicleMovementFragment.DistanceAlongLane < Source.SpawnDistance + ClearanceCm)
-				{
-					bBlocked = true;
-					break;
-				}
-			}
-		}
-		if (bBlocked)
-		{
-			continue;
-		}
-
 		FManagedVehicleSpawnSpec Spec;
-		Spec.VehicleTypeIndex = PickVehicleTypeIndexDeterministic();
-		Spec.LaneIndex = Source.LaneIndex;
-		Spec.DistanceAlongLane = Source.SpawnDistance;
-		Spec.InitialSpeedRatio = InitialSpeedRatio;
-		Spec.ConflictYieldProbability = YieldProb;
-		Specs.Add(Spec);
+		if (TryBuildManagedSpawnSpecForSource(Source, ClearanceCm, InitialSpeedRatio, YieldProb, Spec))
+		{
+			Specs.Add(Spec);
+		}
 	}
 
 	if (!Specs.IsEmpty())

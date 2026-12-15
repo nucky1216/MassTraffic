@@ -63,6 +63,9 @@ struct TRAFFICSIM_API FManagedVehicleSpawnSpec
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Spawn", meta = (DisplayName = "初始速度比例", ClampMin = "0.0", ClampMax = "1.0"))
 	float InitialSpeedRatio = 0.7f;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Spawn", meta = (DisplayName = "初始速度上限(km/h, <0不限制)"))
+	float MaxInitialSpeedKmh = -1.0f;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Spawn", meta = (DisplayName = "交叉口礼让概率", ClampMin = "0.0", ClampMax = "1.0"))
 	float ConflictYieldProbability = 0.8f;
 
@@ -82,6 +85,10 @@ public:
 	/** 车型与生成权重列表（引用 DA_MassTraffic_* 等 MassEntityConfigAsset） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Vehicles", meta = (DisplayName = "车型配置列表"))
 	TArray<FMassSpawnedEntityType> VehicleTypes;
+
+	/** 是否自动读取车型 Visualization 静态网格体（经 TransformOffset 变换后）的 X 方向包围盒覆盖车长（无模型时回退手填 VehicleLength） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Vehicles", meta = (DisplayName = "按模型包围盒自动校准车长"))
+	bool bAutoCalibrateVehicleLengthFromMeshBounds = true;
 
 	/** 路口连接器 Zone 标签（可选；为空时自动按多入口边特征跳过路口 Zone） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|ZoneGraph", meta = (DisplayName = "路口连接器标签"))

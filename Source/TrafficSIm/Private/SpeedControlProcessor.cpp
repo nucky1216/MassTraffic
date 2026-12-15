@@ -164,6 +164,32 @@ FSpeedControlEvalOutput USpeedControlProcessor::EvaluateVehicleSpeedControl(cons
 			TargetVCm = FMath::Min(TargetVCm, SafeMaxStepVCm);
 		}
 	}
+	else if (Input.bHasRealFront)
+	{
+		constexpr float MinSafeBumperGapCm = 120.0f;
+		if (Input.RealFrontGapCm <= MinSafeBumperGapCm)
+		{
+			TargetVCm = (EffectiveFrontVCm <= 5.0f) ? 0.0f : FMath::Min(TargetVCm, EffectiveFrontVCm);
+		}
+		else
+		{
+			const float ExcessVCm = FMath::Max(0.0f, vCm - EffectiveFrontVCm);
+			const float EmergencyDistCm = (ExcessVCm > 0.0f)
+				? ((vCm * vCm - EffectiveFrontVCm * EffectiveFrontVCm) / (2.0f * bMaxBrakeCm) + MinSafeBumperGapCm)
+				: MinSafeBumperGapCm;
+			if (Input.RealFrontGapCm <= EmergencyDistCm)
+			{
+				const float EmergencyBrakeVCm = FMath::Max(EffectiveFrontVCm, vCm - bMaxBrakeCm * Input.DeltaTime);
+				TargetVCm = FMath::Min(TargetVCm, EmergencyBrakeVCm);
+			}
+			const float AllowedAdvanceCm = FMath::Max(0.0f, Input.RealFrontGapCm - MinSafeBumperGapCm) + EffectiveFrontVCm * Input.DeltaTime;
+			const float SafeFollowStepVCm = AllowedAdvanceCm / Input.DeltaTime;
+			if (TargetVCm * Input.DeltaTime > AllowedAdvanceCm)
+			{
+				TargetVCm = FMath::Min(TargetVCm, SafeFollowStepVCm);
+			}
+		}
+	}
 
 	float NewVCm = FMath::Clamp(TargetVCm, 0.0f, MaxVCm);
 	if (bUseFrontConstraint && EffectiveFrontVCm <= 5.0f && NewVCm <= 15.0f && EffectiveGapCm <= s0Cm + 40.0f)
@@ -254,14 +280,17 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 					const FVector SelfFrontPos = VM.LaneLocation.Position
 						+ VM.LaneLocation.Direction * (VM.VehicleLength * 0.5f);
 					float ForwardGapCm = FVector::DotProduct(VM.LaneLocation.Direction, FrontRearPos - SelfFrontPos);
-					const float CenterDot = FVector::DotProduct(
-						VM.LaneLocation.Direction,
-						RealFront->LaneLocation.Position - VM.LaneLocation.Position);
-					if (CenterDot > 0.0f)
+					if (RealFront->LaneLocation.LaneHandle.Index == VM.LaneLocation.LaneHandle.Index)
 					{
-						const float EuclideanGapCm = FVector::Distance(VM.LaneLocation.Position, RealFront->LaneLocation.Position)
+						const float ArcGapCm = (RealFront->LaneLocation.DistanceAlongLane - VM.LaneLocation.DistanceAlongLane)
 							- 0.5f * (VM.VehicleLength + RealFront->VehicleLength);
-						ForwardGapCm = FMath::Max(ForwardGapCm, EuclideanGapCm);
+						ForwardGapCm = FMath::Min(ForwardGapCm, ArcGapCm);
+					}
+					else if (RealFront->LaneLocation.LaneHandle.Index == VM.NextLane && VM.NextLane != INDEX_NONE)
+					{
+						const float CrossLaneGapCm = VM.LeftDistance + RealFront->LaneLocation.DistanceAlongLane
+							- 0.5f * (VM.VehicleLength + RealFront->VehicleLength);
+						ForwardGapCm = FMath::Min(ForwardGapCm, CrossLaneGapCm);
 					}
 					RealFrontGapCm = ForwardGapCm;
 				}
