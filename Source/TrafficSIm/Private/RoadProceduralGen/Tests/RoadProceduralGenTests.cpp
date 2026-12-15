@@ -747,6 +747,104 @@ bool FRoadProceduralSignalStateAndHeatmapSyncTest::RunTest(const FString& Parame
 	if (HeadISM)
 	{
 		TestEqual(TEXT("上方 SignalVehHeadISM 应分配 4 个 CustomData 通道"), HeadISM->NumCustomDataFloats, 4);
+		if (HeadISM->GetStaticMesh())
+		{
+			const TArray<FStaticMaterial>& StaticMats = HeadISM->GetStaticMesh()->GetStaticMaterials();
+			for (int32 SlotIdx = 0; SlotIdx < StaticMats.Num(); ++SlotIdx)
+			{
+				const FString SlotStr = StaticMats[SlotIdx].MaterialSlotName.ToString();
+				if (SlotStr.Contains(TEXT("M_TL_Lens_Green")) && HeadISM->GetMaterial(SlotIdx))
+				{
+					TestTrue(TEXT("GB 14886 横排灯序左槽(原Green)应替换为 M_TL_Lens_Red"),
+						HeadISM->GetMaterial(SlotIdx)->GetName().Contains(TEXT("M_TL_Lens_Red")));
+				}
+				else if (SlotStr.Contains(TEXT("M_TL_Lens_Red")) && HeadISM->GetMaterial(SlotIdx))
+				{
+					TestTrue(TEXT("GB 14886 横排灯序右槽(原Red)应替换为 M_TL_Lens_Green"),
+						HeadISM->GetMaterial(SlotIdx)->GetName().Contains(TEXT("M_TL_Lens_Green")));
+				}
+			}
+		}
+	}
+
+	// 验证 GB 14886-2016 四种典型允许转向组合逻辑
+	{
+		TArray<TPair<ETurnType, EProceduralSignalHeadSymbol>> Specs;
+		FCNRoadFacilityAssembler::BuildSignalHeadSpecsForAllowedTurns(1, Specs); // 仅直行
+		TestTrue(TEXT("仅直行 -> 1组满屏圆饼"),
+			Specs.Num() == 1 && Specs[0].Key == ETurnType::Straight && Specs[0].Value == EProceduralSignalHeadSymbol::FullCircle);
+
+		FCNRoadFacilityAssembler::BuildSignalHeadSpecsForAllowedTurns(3, Specs); // 左+直
+		TestTrue(TEXT("左+直 -> 左箭头 + 满屏圆饼"),
+			Specs.Num() == 2
+			&& Specs[0].Key == ETurnType::LeftTurn && Specs[0].Value == EProceduralSignalHeadSymbol::LeftArrow
+			&& Specs[1].Key == ETurnType::Straight && Specs[1].Value == EProceduralSignalHeadSymbol::FullCircle);
+
+		FCNRoadFacilityAssembler::BuildSignalHeadSpecsForAllowedTurns(5, Specs); // 直+右
+		TestTrue(TEXT("直+右 -> 满屏圆饼 + 右箭头"),
+			Specs.Num() == 2
+			&& Specs[0].Key == ETurnType::Straight && Specs[0].Value == EProceduralSignalHeadSymbol::FullCircle
+			&& Specs[1].Key == ETurnType::RightTurn && Specs[1].Value == EProceduralSignalHeadSymbol::RightArrow);
+
+		FCNRoadFacilityAssembler::BuildSignalHeadSpecsForAllowedTurns(7, Specs); // 左+直+右
+		TestTrue(TEXT("左+直+右 -> 左箭头 + 直行上箭头 + 右箭头"),
+			Specs.Num() == 3
+			&& Specs[0].Key == ETurnType::LeftTurn && Specs[0].Value == EProceduralSignalHeadSymbol::LeftArrow
+			&& Specs[1].Key == ETurnType::Straight && Specs[1].Value == EProceduralSignalHeadSymbol::StraightArrow
+			&& Specs[2].Key == ETurnType::RightTurn && Specs[2].Value == EProceduralSignalHeadSymbol::RightArrow);
+	}
+
+	// 验证 Entry 0 对向出口远端安装位置与左/直/右 3 组灯箱横向排列顺序及 SymbolMode
+	if (GenActor->GetExtractedIntersections().Num() > 0)
+	{
+		const FIntersectionPolygonTopology& IntPoly = GenActor->GetExtractedIntersections()[0];
+		const FIntersectionEdgeAnchor* Entry0Edge = IntPoly.Edges.FindByPredicate([](const FIntersectionEdgeAnchor& E) { return E.EntryId == 0; });
+		if (TestNotNull(TEXT("应存在 Entry 0 路口边拓扑"), Entry0Edge))
+		{
+			FVector LeftHeadPos = FVector::ZeroVector;
+			FVector StraightHeadPos = FVector::ZeroVector;
+			FVector RightHeadPos = FVector::ZeroVector;
+			int32 Entry0HeadCount = 0;
+
+			for (const FProceduralSignalHeadBinding& Bind : GenActor->GetSignalHeadBindings())
+			{
+				if (Bind.IntersectionZoneIndex == IntPoly.ZoneIndex && Bind.EntryId == 0)
+				{
+					++Entry0HeadCount;
+					const float FarProj = FVector::DotProduct(Bind.WorldTransform.GetLocation() - IntPoly.CenterPos, Entry0Edge->IntoPolyForward);
+					TestTrue(TEXT("GB 14886 信号灯应安装在入口边对向出口远端 (>0)"), FarProj > 0.0f);
+
+					const int32 HeadSymOffset = Bind.HeadInstanceIndex * 4 + 3;
+					if (HeadISM && HeadISM->PerInstanceSMCustomData.IsValidIndex(HeadSymOffset))
+					{
+						TestEqual(TEXT("Head CustomData[3] 应等于 HeadSymbol"),
+							FMath::RoundToInt(HeadISM->PerInstanceSMCustomData[HeadSymOffset]),
+							static_cast<int32>(Bind.HeadSymbol));
+					}
+
+					if (Bind.SignalTurnType == ETurnType::LeftTurn)
+					{
+						TestEqual(TEXT("Entry 0 左转灯符号应为 LeftArrow"), Bind.HeadSymbol, EProceduralSignalHeadSymbol::LeftArrow);
+						LeftHeadPos = Bind.WorldTransform.GetLocation();
+					}
+					else if (Bind.SignalTurnType == ETurnType::Straight)
+					{
+						TestEqual(TEXT("Entry 0 直行灯符号应为 StraightArrow"), Bind.HeadSymbol, EProceduralSignalHeadSymbol::StraightArrow);
+						StraightHeadPos = Bind.WorldTransform.GetLocation();
+					}
+					else if (Bind.SignalTurnType == ETurnType::RightTurn)
+					{
+						TestEqual(TEXT("Entry 0 右转灯符号应为 RightArrow"), Bind.HeadSymbol, EProceduralSignalHeadSymbol::RightArrow);
+						RightHeadPos = Bind.WorldTransform.GetLocation();
+					}
+				}
+			}
+			TestEqual(TEXT("Entry 0 配置左+直+右时应生成 3 组独立信号灯"), Entry0HeadCount, 3);
+			const float LeftX = FVector::DotProduct(LeftHeadPos, Entry0Edge->RightDir);
+			const float StraightX = FVector::DotProduct(StraightHeadPos, Entry0Edge->RightDir);
+			const float RightX = FVector::DotProduct(RightHeadPos, Entry0Edge->RightDir);
+			TestTrue(TEXT("司机视角由左至右必须严格为 左转 < 直行 < 右转"), LeftX < StraightX && StraightX < RightX);
+		}
 	}
 	if (LensISM)
 	{

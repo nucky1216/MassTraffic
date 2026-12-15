@@ -107,23 +107,6 @@ namespace
 		return static_cast<int32>(EZoneLaneTurnFlags::Straight);
 	}
 
-	FZoneLaneSlotType GetSlotPresetTypeSafe(
-		TConstArrayView<FZoneShapeSnapshot> Snapshots,
-		const int32 PolySnapIdx,
-		const int32 EntryId,
-		const int32 SlotIndex)
-	{
-		if (Snapshots.IsValidIndex(PolySnapIdx) && Snapshots[PolySnapIdx].SlotTypes.IsValidIndex(EntryId))
-		{
-			const TArray<FSlotInfor>& LaneSlots = Snapshots[PolySnapIdx].SlotTypes[EntryId].LaneSlots;
-			if (LaneSlots.IsValidIndex(SlotIndex) && LaneSlots[SlotIndex].bIsConfigured)
-			{
-				return LaneSlots[SlotIndex].GetPresetType();
-			}
-		}
-		return FZoneLaneSlotType::Straight;
-	}
-
 	const FIntersectionPolygonTopology* FindPolyBySnap(
 		TConstArrayView<FIntersectionPolygonTopology> Intersections,
 		const int32 PolySnapIdx)
@@ -136,6 +119,49 @@ namespace
 			}
 		}
 		return nullptr;
+	}
+
+	/** 修正横排三联灯材质槽顺序以对齐 GB 14886-2016：司机视角由左至右严格为 红 → 黄 → 绿。 */
+	void ApplyGBHorizontalLensSlotOrder(UInstancedStaticMeshComponent* HeadISM)
+	{
+		if (!IsValid(HeadISM) || !HeadISM->GetStaticMesh())
+		{
+			return;
+		}
+		const TArray<FStaticMaterial>& StaticMats = HeadISM->GetStaticMesh()->GetStaticMaterials();
+		int32 GreenSlotIdx = INDEX_NONE;
+		int32 RedSlotIdx = INDEX_NONE;
+		UMaterialInterface* OrigGreenMat = nullptr;
+		UMaterialInterface* OrigRedMat = nullptr;
+
+		for (int32 SlotIdx = 0; SlotIdx < StaticMats.Num(); ++SlotIdx)
+		{
+			const FStaticMaterial& Slot = StaticMats[SlotIdx];
+			const FString SlotStr = Slot.MaterialSlotName.ToString();
+			const FString MatStr = Slot.MaterialInterface ? Slot.MaterialInterface->GetName() : FString();
+			if (SlotStr.Contains(TEXT("M_TL_Lens_Green")) || MatStr.Contains(TEXT("M_TL_Lens_Green")))
+			{
+				GreenSlotIdx = SlotIdx;
+				OrigGreenMat = Slot.MaterialInterface;
+			}
+			else if (SlotStr.Contains(TEXT("M_TL_Lens_Red")) || MatStr.Contains(TEXT("M_TL_Lens_Red")))
+			{
+				RedSlotIdx = SlotIdx;
+				OrigRedMat = Slot.MaterialInterface;
+			}
+		}
+
+		if (GreenSlotIdx != INDEX_NONE && RedSlotIdx != INDEX_NONE && OrigGreenMat && OrigRedMat)
+		{
+			if (HeadISM->GetMaterial(GreenSlotIdx) != OrigRedMat)
+			{
+				HeadISM->SetMaterial(GreenSlotIdx, OrigRedMat);
+			}
+			if (HeadISM->GetMaterial(RedSlotIdx) != OrigGreenMat)
+			{
+				HeadISM->SetMaterial(RedSlotIdx, OrigGreenMat);
+			}
+		}
 	}
 }
 
@@ -220,6 +246,7 @@ void FCNRoadFacilityAssembler::EnsureComponents(
 	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalCantileverPoleISM, Fac.SignalCantileverPole_6m.Get(), -1, nullptr, 0, true, true, InOutAllGeneratedComponents);
 	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalAuxPoleISM, Fac.SignalAuxPole_3m5.Get(), -1, nullptr, 0, true, true, InOutAllGeneratedComponents);
 	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalVehHeadISM, Fac.SignalVehHead_Horiz3.Get(), -1, nullptr, 4, false, false, InOutAllGeneratedComponents);
+	ApplyGBHorizontalLensSlotOrder(InOutSet.SignalVehHeadISM.Get());
 	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalPedHeadISM, Fac.SignalPedHead_Vert2.Get(), -1, nullptr, 4, false, false, InOutAllGeneratedComponents);
 	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalLensIndicatorISM, Style->SurfaceMarkings.LaneNumberQuad.Get(), 0, Fac.SignalLensMaterial.Get(), 4, false, false, InOutAllGeneratedComponents);
 	UpdateDebugSignalIndicatorVisibility(InOutSet, false);
@@ -471,19 +498,13 @@ void FCNRoadFacilityAssembler::RebuildFacilities(
 			int32 ForwardCount = 0;
 			int32 BackwardCount = 0;
 			int32 CombinedAllowedTurns = 0;
-			bool bHasLeftPhase = false;
 
 			for (const FRoadLaneSlotProjection& Proj : Edge.LaneProjections)
 			{
 				if (Proj.Direction == EZoneLaneDirection::Forward)
 				{
 					++ForwardCount;
-					const int32 SlotAllowed = GetSlotAllowedTurnsSafe(Snapshots, Poly.SnapshotIndex, Edge.EntryId, Proj.SlotIndex);
-					CombinedAllowedTurns |= SlotAllowed;
-					if ((SlotAllowed & static_cast<int32>(EZoneLaneTurnFlags::LeftTurn)) != 0)
-					{
-						bHasLeftPhase = true;
-					}
+					CombinedAllowedTurns |= GetSlotAllowedTurnsSafe(Snapshots, Poly.SnapshotIndex, Edge.EntryId, Proj.SlotIndex);
 				}
 				else if (Proj.Direction == EZoneLaneDirection::Backward)
 				{
@@ -497,11 +518,53 @@ void FCNRoadFacilityAssembler::RebuildFacilities(
 			const FVector TravelRight = Edge.RightDir;
 			const FVector Up = Edge.UpDir;
 
-			// A) 国标悬臂信号灯 + 辅助人行信号灯
+			// A) 国标悬臂信号灯（GB 14886-2016：设于对向出口右侧、正对来车；按允许转向组合 1~3 组灯箱）+ 辅助柱式人行信号灯
 			if (Layout.bEnableTrafficLights && ForwardCount > 0 && InOutSet.SignalCantileverPoleISM)
 			{
-				const FVector PolePos = Edge.CenterPos + TravelRight * (HalfW + 65.0f) - TravelFwd * 120.0f;
-				// 悬臂沿本地 Y，需让本地 Y 朝向 -TravelRight（伸向车道中心）
+				const FIntersectionEdgeAnchor* OppositeEdge = nullptr;
+				float BestOppositeDot = -0.5f;
+				for (const FIntersectionEdgeAnchor& CandidateEdge : Poly.Edges)
+				{
+					if (CandidateEdge.EntryId == Edge.EntryId)
+					{
+						continue;
+					}
+					const float DirDot = FVector::DotProduct(TravelFwd, CandidateEdge.IntoPolyForward);
+					if (DirDot < BestOppositeDot)
+					{
+						BestOppositeDot = DirDot;
+						OppositeEdge = &CandidateEdge;
+					}
+				}
+
+				FVector PolePos = FVector::ZeroVector;
+				FVector AuxPos = FVector::ZeroVector;
+				if (OppositeEdge)
+				{
+					const float OppHalfW = OppositeEdge->TotalWidthCm * 0.5f;
+					PolePos = OppositeEdge->CenterPos + TravelRight * (OppHalfW + 70.0f) + TravelFwd * 130.0f;
+					AuxPos = OppositeEdge->CenterPos - TravelRight * (OppHalfW + 70.0f) + TravelFwd * 40.0f;
+				}
+				else
+				{
+					float MaxFwdDist = 1400.0f;
+					if (Poly.BoundaryPolygonWorld.Num() > 0)
+					{
+						float ComputedMax = -MAX_flt;
+						for (const FVector& PolyPt : Poly.BoundaryPolygonWorld)
+						{
+							ComputedMax = FMath::Max(ComputedMax, FVector::DotProduct(PolyPt - Edge.CenterPos, TravelFwd));
+						}
+						if (ComputedMax > 200.0f)
+						{
+							MaxFwdDist = ComputedMax;
+						}
+					}
+					PolePos = Edge.CenterPos + TravelFwd * (MaxFwdDist + 130.0f) + TravelRight * (HalfW + 70.0f);
+					AuxPos = Edge.CenterPos + TravelFwd * (MaxFwdDist + 40.0f) - TravelRight * (HalfW + 70.0f);
+				}
+
+				// 悬臂沿本地 Y，需让本地 Y 朝向 -TravelRight（伸向对向出口道路中心）
 				const FVector TargetArmWorldDir = -TravelRight * CantileverPoleOutwardSign;
 				const FVector PoleX = FVector::CrossProduct(TargetArmWorldDir, Up).GetSafeNormal();
 				const FQuat PoleRot = FRotationMatrix::MakeFromXY(PoleX, TargetArmWorldDir).ToQuat();
@@ -515,14 +578,46 @@ void FCNRoadFacilityAssembler::RebuildFacilities(
 					const FQuat LensRot = FRotationMatrix::MakeFromXZ(Up, -TravelFwd).ToQuat();
 					const FVector LensScale(0.24f, 0.24f, 1.0f);
 
-					auto EmitSignalHeadAndLens = [&](const FVector& HeadPos, const ETurnType TurnType)
+					TArray<TPair<ETurnType, EProceduralSignalHeadSymbol>> HeadSpecs;
+					BuildSignalHeadSpecsForAllowedTurns(CombinedAllowedTurns, HeadSpecs);
+
+					TArray<float, TInlineAllocator<3>> HeadOffsetsCm;
+					if (HeadSpecs.Num() == 1)
+					{
+						HeadOffsetsCm = { 290.0f };
+					}
+					else if (HeadSpecs.Num() == 2)
+					{
+						HeadOffsetsCm = { 385.0f, 235.0f };
+					}
+					else
+					{
+						HeadOffsetsCm = { 445.0f, 303.0f, 161.0f };
+					}
+
+					auto EmitSignalHeadAndLens = [&](
+						const FVector& HeadPos,
+						const ETurnType TurnType,
+						const EProceduralSignalHeadSymbol HeadSymbol)
 					{
 						const int32 HeadIdx = InOutSet.SignalVehHeadISM->AddInstance(FTransform(HeadRot, HeadPos, FVector::OneVector), true);
 						++OutStats.SignalHeadCount;
 
-						const EProceduralSignalVisualState InitialPreviewState = (TurnType == ETurnType::LeftTurn)
-							? EProceduralSignalVisualState::RedLeftArrow
-							: EProceduralSignalVisualState::GreenStraightArrow;
+						EProceduralSignalVisualState InitialPreviewState = EProceduralSignalVisualState::GreenFull;
+						if (TurnType == ETurnType::LeftTurn)
+						{
+							InitialPreviewState = EProceduralSignalVisualState::RedLeftArrow;
+						}
+						else if (TurnType == ETurnType::RightTurn)
+						{
+							InitialPreviewState = EProceduralSignalVisualState::GreenRightArrow;
+						}
+						else
+						{
+							InitialPreviewState = (HeadSymbol == EProceduralSignalHeadSymbol::StraightArrow)
+								? EProceduralSignalVisualState::GreenStraightArrow
+								: EProceduralSignalVisualState::GreenFull;
+						}
 
 						float RedMask = 0.0f;
 						float YellowMask = 0.0f;
@@ -531,7 +626,7 @@ void FCNRoadFacilityAssembler::RebuildFacilities(
 						const float AtlasCell = static_cast<float>(MapSignalStateToAtlasIndex(InitialPreviewState));
 						InOutSet.SignalVehHeadISM->SetCustomData(
 							HeadIdx,
-							{ RedMask, YellowMask, GreenMask, AtlasCell },
+							{ RedMask, YellowMask, GreenMask, static_cast<float>(HeadSymbol) },
 							false);
 
 						int32 LensIdx = INDEX_NONE;
@@ -549,28 +644,22 @@ void FCNRoadFacilityAssembler::RebuildFacilities(
 						Bind.IntersectionZoneIndex = Poly.ZoneIndex;
 						Bind.EntryId = Edge.EntryId;
 						Bind.SignalTurnType = TurnType;
+						Bind.HeadSymbol = HeadSymbol;
 						Bind.HeadInstanceIndex = HeadIdx;
 						Bind.LensIndicatorInstanceIndex = LensIdx;
 						Bind.CurrentVisualState = InitialPreviewState;
 						Bind.WorldTransform = FTransform(HeadRot, HeadPos, FVector::OneVector);
 					};
 
-					const FVector MainHeadPos = PolePos - TravelRight * 280.0f + FVector(0.0f, 0.0f, 585.0f);
-					EmitSignalHeadAndLens(MainHeadPos, ConvertSlotTypeToSignalTurnType(FZoneLaneSlotType::Straight));
-
-					if (bHasLeftPhase)
+					for (int32 SpecIdx = 0; SpecIdx < HeadSpecs.Num() && SpecIdx < HeadOffsetsCm.Num(); ++SpecIdx)
 					{
-						const FVector LeftHeadPos = PolePos - TravelRight * 430.0f + FVector(0.0f, 0.0f, 585.0f);
-						const FZoneLaneSlotType LeftSlotEnum = GetSlotPresetTypeSafe(Snapshots, Poly.SnapshotIndex, Edge.EntryId, ForwardCount - 1);
-						EmitSignalHeadAndLens(
-							LeftHeadPos,
-							ConvertSlotTypeToSignalTurnType(LeftSlotEnum == FZoneLaneSlotType::RightTurn ? FZoneLaneSlotType::LeftTurn : LeftSlotEnum));
+						const FVector HeadPos = PolePos - TravelRight * HeadOffsetsCm[SpecIdx] + FVector(0.0f, 0.0f, 595.0f);
+						EmitSignalHeadAndLens(HeadPos, HeadSpecs[SpecIdx].Key, HeadSpecs[SpecIdx].Value);
 					}
 				}
 
 				if (InOutSet.SignalAuxPoleISM)
 				{
-					const FVector AuxPos = Edge.CenterPos - TravelRight * (HalfW + 65.0f) - TravelFwd * 120.0f;
 					const FQuat AuxRot = FRotationMatrix::MakeFromXZ(TravelFwd, Up).ToQuat();
 					InOutSet.SignalAuxPoleISM->AddInstance(FTransform(AuxRot, AuxPos, FVector::OneVector), true);
 					++OutStats.SignalPoleCount;
@@ -641,6 +730,36 @@ void FCNRoadFacilityAssembler::RebuildFacilities(
 	}
 
 	UpdateDebugSignalIndicatorVisibility(InOutSet, false);
+}
+
+void FCNRoadFacilityAssembler::BuildSignalHeadSpecsForAllowedTurns(
+	const int32 CombinedAllowedTurns,
+	TArray<TPair<ETurnType, EProceduralSignalHeadSymbol>>& OutSpecs)
+{
+	OutSpecs.Reset();
+	const bool bHasLeft = (CombinedAllowedTurns & static_cast<int32>(EZoneLaneTurnFlags::LeftTurn)) != 0;
+	const bool bHasStraight = (CombinedAllowedTurns & static_cast<int32>(EZoneLaneTurnFlags::Straight)) != 0;
+	const bool bHasRight = (CombinedAllowedTurns & static_cast<int32>(EZoneLaneTurnFlags::RightTurn)) != 0;
+
+	if (bHasLeft)
+	{
+		OutSpecs.Emplace(ETurnType::LeftTurn, EProceduralSignalHeadSymbol::LeftArrow);
+	}
+	if (bHasStraight)
+	{
+		const EProceduralSignalHeadSymbol StraightSym = (bHasLeft && bHasRight)
+			? EProceduralSignalHeadSymbol::StraightArrow
+			: EProceduralSignalHeadSymbol::FullCircle;
+		OutSpecs.Emplace(ETurnType::Straight, StraightSym);
+	}
+	if (bHasRight)
+	{
+		OutSpecs.Emplace(ETurnType::RightTurn, EProceduralSignalHeadSymbol::RightArrow);
+	}
+	if (OutSpecs.IsEmpty())
+	{
+		OutSpecs.Emplace(ETurnType::Straight, EProceduralSignalHeadSymbol::FullCircle);
+	}
 }
 
 void FCNRoadFacilityAssembler::EncodeSignalHeadLensMask(
@@ -715,7 +834,7 @@ void FCNRoadFacilityAssembler::ApplySignalHeadVisualState(
 		EncodeSignalHeadLensMask(NewState, RedMask, YellowMask, GreenMask);
 		HeadISM->SetCustomData(
 			InOutBinding.HeadInstanceIndex,
-			{ RedMask, YellowMask, GreenMask, AtlasCell },
+			{ RedMask, YellowMask, GreenMask, static_cast<float>(InOutBinding.HeadSymbol) },
 			bMarkRenderStateDirty);
 	}
 

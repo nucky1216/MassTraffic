@@ -528,6 +528,16 @@ FORCEINLINE int32 MapSignalStateToAtlasIndex(const EProceduralSignalVisualState 
 	return FMath::Clamp(static_cast<int32>(State), 0, 11);
 }
 
+/** 3D 横三联信号灯组图形模式（对齐 GB 14886-2016：0=满屏圆饼, 1=直行上箭头, 2=左转向左箭头, 3=右转向右箭头）。 */
+UENUM(BlueprintType)
+enum class EProceduralSignalHeadSymbol : uint8
+{
+	FullCircle = 0 UMETA(DisplayName = "满屏圆饼"),
+	StraightArrow = 1 UMETA(DisplayName = "直行箭头"),
+	LeftArrow = 2 UMETA(DisplayName = "左转箭头"),
+	RightArrow = 3 UMETA(DisplayName = "右转箭头")
+};
+
 /** 程序化信号灯与路口边的语义绑定记录。 */
 USTRUCT(BlueprintType)
 struct TRAFFICSIM_API FProceduralSignalHeadBinding
@@ -542,6 +552,9 @@ struct TRAFFICSIM_API FProceduralSignalHeadBinding
 
 	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
 	ETurnType SignalTurnType = ETurnType::Straight;
+
+	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
+	EProceduralSignalHeadSymbol HeadSymbol = EProceduralSignalHeadSymbol::FullCircle;
 
 	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
 	int32 HeadInstanceIndex = INDEX_NONE;

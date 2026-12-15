@@ -60,6 +60,11 @@ public:
 		FCNRoadFacilityStats& OutStats,
 		TArray<FProceduralSignalHeadBinding>& OutSignalBindings);
 
+	/** 根据入口边合并后的允许转向掩码生成 GB 14886-2016 信号灯组序列（司机视角由左至右）。 */
+	static void BuildSignalHeadSpecsForAllowedTurns(
+		int32 CombinedAllowedTurns,
+		TArray<TPair<ETurnType, EProceduralSignalHeadSymbol>>& OutSpecs);
+
 	/** 将信号灯语义状态编码为 3D 灯盘三通道点亮掩码（Channel0=红, Channel1=黄, Channel2=绿）。 */
 	static void EncodeSignalHeadLensMask(
 		EProceduralSignalVisualState State,

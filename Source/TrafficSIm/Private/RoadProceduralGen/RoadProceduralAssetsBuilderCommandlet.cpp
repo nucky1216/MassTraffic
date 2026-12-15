@@ -30,6 +30,7 @@ URoadProceduralAssetsBuilderCommandlet::URoadProceduralAssetsBuilderCommandlet()
 #include "Materials/MaterialExpressionTextureCoordinate.h"
 #include "Materials/MaterialExpressionTextureSampleParameter2D.h"
 #include "Materials/MaterialExpressionTime.h"
+#include "Materials/MaterialExpressionTransformPosition.h"
 #include "Materials/MaterialExpressionWorldPosition.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "Misc/CommandLine.h"
@@ -817,6 +818,7 @@ namespace
 		const float EmissiveMult,
 		const int32 CustomDataChannelIndex,
 		const float DefaultActiveValue,
+		const bool bSupportDirectionSymbols,
 		FString& OutError)
 	{
 		UMaterial* Mat = LoadObject<UMaterial>(nullptr, AssetObjectPath);
@@ -875,19 +877,92 @@ namespace
 		ActiveIn.InputName = TEXT("ActiveMask");
 		ActiveIn.Input.Connect(0, ActiveMaskExpr);
 
-		Custom->Code = FString::Printf(
-			TEXT("float3 c = float3(%.4f, %.4f, %.4f);\n"
-			"float active = saturate(ActiveMask);\n"
-			"float2 g = frac(UV * 16.0) - 0.5;\n"
-			"float dotMask = smoothstep(0.46, 0.18, length(g));\n"
-			"float ledBoost = lerp(0.55, 1.35, dotMask);\n"
-			"float3 offBase = c * 0.03 + float3(0.015, 0.015, 0.018);\n"
-			"float3 onBase = c * 0.22;\n"
-			"OutRoughness = lerp(0.28, 0.12, active);\n"
-			"OutEmissive = c * (%.2f * ledBoost * active);\n"
-			"return lerp(offBase, onBase, active);"),
-			LensColor.R, LensColor.G, LensColor.B,
-			EmissiveMult);
+		if (bSupportDirectionSymbols)
+		{
+			UMaterialExpression* SymbolModeExpr = NewObject<UMaterialExpression>(Mat, PerInstScalarClass);
+			SymbolModeExpr->MaterialExpressionEditorX = -520;
+			SymbolModeExpr->MaterialExpressionEditorY = 260;
+			if (FProperty* Prop = PerInstScalarClass->FindPropertyByName(TEXT("DataIndex")))
+			{
+				CastFieldChecked<FNumericProperty>(Prop)->SetIntPropertyValue(
+					Prop->ContainerPtrToValuePtr<void>(SymbolModeExpr),
+					static_cast<uint64>(3));
+			}
+			if (FProperty* Prop = PerInstScalarClass->FindPropertyByName(TEXT("ConstDefaultValue")))
+			{
+				CastFieldChecked<FFloatProperty>(Prop)->SetFloatingPointPropertyValue(
+					Prop->ContainerPtrToValuePtr<void>(SymbolModeExpr),
+					0.0);
+			}
+			Mat->GetExpressionCollection().AddExpression(SymbolModeExpr);
+
+			auto* WorldPos = AddMatExpr<UMaterialExpressionWorldPosition>(Mat, -760, 400);
+			auto* ToInstPos = AddMatExpr<UMaterialExpressionTransformPosition>(Mat, -520, 400);
+			ToInstPos->TransformSourceType = TRANSFORMPOSSOURCE_World;
+			ToInstPos->TransformType = TRANSFORMPOSSOURCE_Instance;
+			ToInstPos->Input.Connect(0, WorldPos);
+
+			FCustomInput& SymbolIn = Custom->Inputs.AddDefaulted_GetRef();
+			SymbolIn.InputName = TEXT("SymbolMode");
+			SymbolIn.Input.Connect(0, SymbolModeExpr);
+
+			FCustomInput& LocalPosIn = Custom->Inputs.AddDefaulted_GetRef();
+			LocalPosIn.InputName = TEXT("LocalPos");
+			LocalPosIn.Input.Connect(0, ToInstPos);
+
+			Custom->Code = FString::Printf(
+				TEXT("float3 c = float3(%.4f, %.4f, %.4f);\n"
+				"float active = saturate(ActiveMask);\n"
+				"float cy = round(LocalPos.y / 38.0) * 38.0;\n"
+				"float cz = round(LocalPos.z / 38.0) * 38.0;\n"
+				"float2 p = float2(LocalPos.y - cy, LocalPos.z - cz) / 14.0;\n"
+				"float r = length(p);\n"
+				"float discMask = 1.0 - smoothstep(0.84, 0.94, r);\n"
+				"int sym = (int)floor(SymbolMode + 0.5);\n"
+				"float shapeMask = discMask;\n"
+				"if (sym > 0)\n"
+				"{\n"
+				"    float2 q = p;\n"
+				"    if (sym == 2) { q = float2(p.y, -p.x); }\n"
+				"    else if (sym == 3) { q = float2(-p.y, p.x); }\n"
+				"    float2 ds = abs(q - float2(0.0, -0.14)) - float2(0.145, 0.48);\n"
+				"    float dShaft = length(max(ds, 0.0)) + min(max(ds.x, ds.y), 0.0);\n"
+				"    float2 pa = float2(abs(q.x), q.y) - float2(0.0, 0.64);\n"
+				"    float2 ba = float2(0.50, -0.50);\n"
+				"    float h = saturate(dot(pa, ba) / dot(ba, ba));\n"
+				"    float dHead = length(pa - ba * h) - 0.135;\n"
+				"    float dArrow = min(dShaft, dHead);\n"
+				"    shapeMask = (1.0 - smoothstep(-0.04, 0.04, dArrow)) * discMask;\n"
+				"}\n"
+				"float2 g = frac(p * 7.5) - 0.5;\n"
+				"float dotMask = 1.0 - smoothstep(0.18, 0.46, length(g));\n"
+				"float ledBoost = lerp(0.60, 1.35, dotMask);\n"
+				"float litMask = active * shapeMask;\n"
+				"float arrowGain = (sym > 0) ? 1.35 : 1.0;\n"
+				"float3 offBase = c * 0.025 + float3(0.015, 0.015, 0.018);\n"
+				"float3 onBase = c * 0.24;\n"
+				"OutRoughness = lerp(0.28, 0.12, litMask);\n"
+				"OutEmissive = c * (%.2f * arrowGain * ledBoost * litMask);\n"
+				"return lerp(offBase, onBase, litMask);"),
+				LensColor.R, LensColor.G, LensColor.B,
+				EmissiveMult);
+		}
+		else
+		{
+			Custom->Code = FString::Printf(
+				TEXT("float3 c = float3(%.4f, %.4f, %.4f);\n"
+				"float active = saturate(ActiveMask);\n"
+				"float2 g = frac(UV * 16.0) - 0.5;\n"
+				"float dotMask = 1.0 - smoothstep(0.18, 0.46, length(g));\n"
+				"float ledBoost = lerp(0.55, 1.35, dotMask);\n"
+				"float3 offBase = c * 0.03 + float3(0.015, 0.015, 0.018);\n"
+				"float3 onBase = c * 0.22;\n"
+				"OutRoughness = lerp(0.28, 0.12, active);\n"
+				"OutEmissive = c * (%.2f * ledBoost * active);\n"
+				"return lerp(offBase, onBase, active);"),
+				LensColor.R, LensColor.G, LensColor.B,
+				EmissiveMult);
+		}
 
 		UMaterialEditorOnlyData* EditorData = Mat->GetEditorOnlyData();
 		EditorData->BaseColor.Connect(0, Custom);
@@ -899,11 +974,11 @@ namespace
 
 	bool UpgradeAllTrafficSignalLensMaterials(FString& OutError)
 	{
-		return UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Lens_Red.M_TL_Lens_Red"), FLinearColor(1.0f, 0.12f, 0.08f), 5.0f, 0, 1.0f, OutError)
-			&& UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Lens_Yellow.M_TL_Lens_Yellow"), FLinearColor(1.0f, 0.68f, 0.04f), 4.2f, 1, 0.0f, OutError)
-			&& UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Lens_Green.M_TL_Lens_Green"), FLinearColor(0.08f, 0.94f, 0.38f), 5.0f, 2, 0.0f, OutError)
-			&& UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Ped_Red.M_TL_Ped_Red"), FLinearColor(1.0f, 0.12f, 0.08f), 3.5f, 0, 1.0f, OutError)
-			&& UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Ped_Green.M_TL_Ped_Green"), FLinearColor(0.08f, 0.94f, 0.38f), 3.5f, 2, 0.0f, OutError);
+		return UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Lens_Red.M_TL_Lens_Red"), FLinearColor(1.0f, 0.12f, 0.08f), 5.0f, 0, 1.0f, true, OutError)
+			&& UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Lens_Yellow.M_TL_Lens_Yellow"), FLinearColor(1.0f, 0.68f, 0.04f), 4.2f, 1, 0.0f, true, OutError)
+			&& UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Lens_Green.M_TL_Lens_Green"), FLinearColor(0.08f, 0.94f, 0.38f), 5.0f, 2, 0.0f, true, OutError)
+			&& UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Ped_Red.M_TL_Ped_Red"), FLinearColor(1.0f, 0.12f, 0.08f), 3.5f, 0, 1.0f, false, OutError)
+			&& UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Ped_Green.M_TL_Ped_Green"), FLinearColor(0.08f, 0.94f, 0.38f), 3.5f, 2, 0.0f, false, OutError);
 	}
 
 	void RepairMeterScaleStaticMeshesInDirs(TConstArrayView<const TCHAR*> MeshDirs, TArray<FString>& OutErrors)
