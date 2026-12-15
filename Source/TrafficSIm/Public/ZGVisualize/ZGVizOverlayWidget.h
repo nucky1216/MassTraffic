@@ -67,6 +67,12 @@ protected:
 	UFUNCTION()
 	void HandleCloseClicked();
 
+	UFUNCTION()
+	void HandleStartClicked();
+
+	UFUNCTION()
+	void HandleManagedSimulationStateChanged(bool bIsRunning);
+
 	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
 	TObjectPtr<UCanvasPanel> ContentCanvas = nullptr;
 

@@ -3054,6 +3054,7 @@ bool AZoneGraphDrawActor::CommitZoneGraph(const bool bFromEditor)
 		if (UTrafficSimSubsystem* SimSub = GetWorld()->GetSubsystem<UTrafficSimSubsystem>())
 		{
 			SimSub->InitializeLaneToEntitiesMap();
+			SimSub->RefreshManagedSpawnSourcesAfterGraphRebuild();
 		}
 		if (UTrafficLightSubsystem* LightSub = GetWorld()->GetSubsystem<UTrafficLightSubsystem>())
 		{
@@ -3878,4 +3879,83 @@ bool AZoneGraphDrawActor::QuerySlotCandidateConnectedTurns(
 	}
 
 	return false;
+}
+
+bool AZoneGraphDrawActor::CanToggleManagedSimulation() const
+{
+	if (OnStartRunRequested.IsBound())
+	{
+		return true;
+	}
+	if (const UWorld* World = GetWorld())
+	{
+		if (const UTrafficSimSubsystem* SimSub = World->GetSubsystem<UTrafficSimSubsystem>())
+		{
+			return SimSub->IsManagedSimulationConfigured();
+		}
+	}
+	return false;
+}
+
+bool AZoneGraphDrawActor::IsManagedSimulationRunning() const
+{
+	if (const UWorld* World = GetWorld())
+	{
+		if (const UTrafficSimSubsystem* SimSub = World->GetSubsystem<UTrafficSimSubsystem>())
+		{
+			return SimSub->IsManagedSimulationRunning();
+		}
+	}
+	return false;
+}
+
+bool AZoneGraphDrawActor::RequestToggleManagedSimulation(FString& OutFeedback)
+{
+	OutFeedback.Reset();
+	UWorld* World = GetWorld();
+	UTrafficSimSubsystem* SimSub = World ? World->GetSubsystem<UTrafficSimSubsystem>() : nullptr;
+	if (!SimSub)
+	{
+		OutFeedback = TEXT("TrafficSimSubsystem 不可用。");
+		return false;
+	}
+
+	if (SimSub->IsManagedSimulationRunning())
+	{
+		if (OnStopRunRequested.IsBound())
+		{
+			OnStopRunRequested.Execute();
+		}
+		else
+		{
+			SimSub->StopManagedSimulation(true);
+		}
+		OutFeedback = TEXT("已停止车流仿真并清理在途车辆。");
+		return true;
+	}
+
+	if (HasPendingZoneGraphEdits())
+	{
+		OutFeedback = TEXT("存在未应用的路网草稿，请先应用或放弃草稿后再开始运行。");
+		return false;
+	}
+
+	ClearSelection();
+	HideSignalPanel();
+	HideEdgeMarkers();
+	HideIntersectionMarkers();
+	SetIdleHideNetworkLines(true);
+
+	FString StartError;
+	const bool bStarted = OnStartRunRequested.IsBound()
+		? OnStartRunRequested.Execute(StartError)
+		: SimSub->StartManagedSimulation(StartError);
+	if (!bStarted)
+	{
+		OutFeedback = StartError.IsEmpty() ? TEXT("启动车流仿真失败。") : StartError;
+		return false;
+	}
+
+	OutFeedback = TEXT("车流仿真已启动。");
+	return true;
 }

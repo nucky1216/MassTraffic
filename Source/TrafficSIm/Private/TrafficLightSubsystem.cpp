@@ -2444,3 +2444,120 @@ void UTrafficLightSubsystem::RebindActiveSignalPlansAfterGraphRebuild()
 	RebuildSignalSnapshotTable(ZoneGraphStorage);
 }
 
+bool UTrafficLightSubsystem::HasLegacyUnrebindableSignalBindings() const
+{
+	if (!CrossPhaseLaneInfor.IsEmpty() || !CrossEntityHandleMap.IsEmpty())
+	{
+		return true;
+	}
+	for (const TPair<int32, FIntersectionData>& Pair : IntersectionDatas)
+	{
+		if (!SubsystemDrivenZones.Contains(Pair.Key))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+int32 UTrafficLightSubsystem::EnsureAllIntersectionsSignalPlansActive(const FZoneGraphTagFilter& TagFilter)
+{
+	if (!IsInGameThread())
+	{
+		return 0;
+	}
+
+	const FZoneGraphStorage* Storage = ResolveActiveZoneGraphStorage();
+	if (!Storage)
+	{
+		return 0;
+	}
+	ZoneGraphStorage = Storage;
+
+	const bool bHasTagFilter =
+		TagFilter.AnyTags != FZoneGraphTagMask::None
+		|| TagFilter.AllTags != FZoneGraphTagMask::None
+		|| TagFilter.NotTags != FZoneGraphTagMask::None;
+	if (bHasTagFilter)
+	{
+		IntersectionTagFilter = TagFilter;
+	}
+
+	TMap<int32, FZoneShapeType> ZoneToShapeType;
+	if (UWorld* OwnerWorld = GetWorld())
+	{
+		for (TActorIterator<AZoneGraphData> It(OwnerWorld); It; ++It)
+		{
+			const AZoneGraphData* GraphData = *It;
+			if (IsValid(GraphData) && &GraphData->GetStorage() == Storage)
+			{
+				const TArray<FZoneShapeSnapshot>& Snapshots = GraphData->GetShapeSnapshots();
+				for (int32 SnapIdx = 0; SnapIdx < Snapshots.Num(); ++SnapIdx)
+				{
+					const int32 MappedZoneIdx = (Snapshots[SnapIdx].ZoneIndex != INDEX_NONE) ? Snapshots[SnapIdx].ZoneIndex : SnapIdx;
+					ZoneToShapeType.Add(MappedZoneIdx, Snapshots[SnapIdx].ShapeType);
+				}
+				break;
+			}
+		}
+	}
+
+	int32 ActivatedCount = 0;
+	for (int32 ZoneIndex = 0; ZoneIndex < Storage->Zones.Num(); ++ZoneIndex)
+	{
+		const FZoneData& ZoneData = Storage->Zones[ZoneIndex];
+		bool bIsIntersection = false;
+		if (bHasTagFilter)
+		{
+			bIsIntersection = TagFilter.Pass(ZoneData.Tags);
+		}
+		else if (const FZoneShapeType* ShapeType = ZoneToShapeType.Find(ZoneIndex))
+		{
+			bIsIntersection = (*ShapeType == FZoneShapeType::Polygon);
+		}
+		else
+		{
+			TSet<uint16> DistinctEntries;
+			for (int32 LaneIdx = ZoneData.LanesBegin; LaneIdx < ZoneData.LanesEnd; ++LaneIdx)
+			{
+				if (Storage->Lanes.IsValidIndex(LaneIdx))
+				{
+					DistinctEntries.Add(Storage->Lanes[LaneIdx].StartEntryId);
+					if (DistinctEntries.Num() >= 3)
+					{
+						bIsIntersection = true;
+						break;
+					}
+				}
+			}
+		}
+
+		if (!bIsIntersection)
+		{
+			continue;
+		}
+
+		if (!ActiveSignalPlans.Contains(ZoneIndex))
+		{
+			FIntersectionSignalPlan Plan;
+			if (BuildDefaultLegalSignalPlan(ZoneIndex, Plan))
+			{
+				FString ApplyError;
+				if (RequestApplyIntersectionSignalPlan(ZoneIndex, Plan, ApplyError))
+				{
+					++ActivatedCount;
+				}
+			}
+		}
+		else
+		{
+			EnsureLazyIntersectionDataForZone(ZoneIndex);
+			SubsystemDrivenZones.Add(ZoneIndex);
+			++ActivatedCount;
+		}
+	}
+
+	RebuildSignalSnapshotTable(Storage);
+	return ActivatedCount;
+}
+

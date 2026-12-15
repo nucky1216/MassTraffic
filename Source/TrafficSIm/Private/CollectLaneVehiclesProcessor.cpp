@@ -27,6 +27,10 @@ void UCollectLaneVehiclesProcessor::Initialize(UObject& Owner)
 void UCollectLaneVehiclesProcessor::Execute(FMassEntityManager& EntityManager, FMassExecutionContext& Context)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(UCollectLaneVehiclesProcessor_Execute);
+	if (!TrafficSimSubsystem || !TrafficSimSubsystem->ZoneGraphStorage)
+	{
+		return;
+	}
 	UE_LOG(LogTrafficSim, VeryVerbose, TEXT("CollectLaneVehiclesProcessor Executing..."));
 	TrafficSimSubsystem->InitializeLaneToEntitiesMap();
 

@@ -9,11 +9,39 @@
 #include "Components/CanvasPanelSlot.h"
 #include "Components/HorizontalBox.h"
 #include "Components/HorizontalBoxSlot.h"
+#include "Components/PanelWidget.h"
 #include "Components/SizeBox.h"
 #include "Components/TextBlock.h"
 #include "Components/VerticalBox.h"
 #include "Components/VerticalBoxSlot.h"
+#include "TrafficSimSubsystem.h"
 #include "ZGVisualize/ZoneGraphDrawActor.h"
+
+namespace
+{
+	UTextBlock* FindDescendantTextBlock(UWidget* Widget)
+	{
+		if (!Widget)
+		{
+			return nullptr;
+		}
+		if (UTextBlock* TextBlock = Cast<UTextBlock>(Widget))
+		{
+			return TextBlock;
+		}
+		if (UPanelWidget* Panel = Cast<UPanelWidget>(Widget))
+		{
+			for (int32 Idx = 0; Idx < Panel->GetChildrenCount(); ++Idx)
+			{
+				if (UTextBlock* Found = FindDescendantTextBlock(Panel->GetChildAt(Idx)))
+				{
+					return Found;
+				}
+			}
+		}
+		return nullptr;
+	}
+}
 
 void UZGVizOverlayWidget::SetDrawActor(AZoneGraphDrawActor* InDrawActor)
 {
@@ -69,6 +97,10 @@ void UZGVizOverlayWidget::NativeConstruct()
 		{
 			TrafficControl->OnPhaseChanged.AddUniqueDynamic(this, &UZGVizOverlayWidget::HandleTrafficPhaseChanged);
 		}
+		if (UTrafficSimSubsystem* TrafficSim = World->GetSubsystem<UTrafficSimSubsystem>())
+		{
+			TrafficSim->OnManagedSimulationStateChanged.AddUniqueDynamic(this, &UZGVizOverlayWidget::HandleManagedSimulationStateChanged);
+		}
 	}
 	if (ScanButton != nullptr) ScanButton->OnClicked.AddUniqueDynamic(this, &UZGVizOverlayWidget::HandleScanClicked);
 	if (PublishButton != nullptr) PublishButton->OnClicked.AddUniqueDynamic(this, &UZGVizOverlayWidget::HandlePublishClicked);
@@ -76,6 +108,7 @@ void UZGVizOverlayWidget::NativeConstruct()
 	if (PrepareTrafficButton != nullptr) PrepareTrafficButton->OnClicked.AddUniqueDynamic(this, &UZGVizOverlayWidget::HandlePrepareTrafficClicked);
 	if (DiscardButton != nullptr) DiscardButton->OnClicked.AddUniqueDynamic(this, &UZGVizOverlayWidget::HandleDiscardClicked);
 	if (CloseButton != nullptr) CloseButton->OnClicked.AddUniqueDynamic(this, &UZGVizOverlayWidget::HandleCloseClicked);
+	if (StartButton != nullptr) StartButton->OnClicked.AddUniqueDynamic(this, &UZGVizOverlayWidget::HandleStartClicked);
 	if (RoadModeButton != nullptr) RoadModeButton->OnClicked.AddUniqueDynamic(this, &UZGVizOverlayWidget::HandleRoadModeClicked);
 	if (SignalModeButton != nullptr) SignalModeButton->OnClicked.AddUniqueDynamic(this, &UZGVizOverlayWidget::HandleSignalModeClicked);
 	RefreshStatus();
@@ -88,6 +121,10 @@ void UZGVizOverlayWidget::NativeDestruct()
 		if (URoadTrafficEditSubsystem* TrafficControl = World->GetSubsystem<URoadTrafficEditSubsystem>())
 		{
 			TrafficControl->OnPhaseChanged.RemoveDynamic(this, &UZGVizOverlayWidget::HandleTrafficPhaseChanged);
+		}
+		if (UTrafficSimSubsystem* TrafficSim = World->GetSubsystem<UTrafficSimSubsystem>())
+		{
+			TrafficSim->OnManagedSimulationStateChanged.RemoveDynamic(this, &UZGVizOverlayWidget::HandleManagedSimulationStateChanged);
 		}
 	}
 	if (AZoneGraphDrawActor* Actor = DrawActor.Get())
@@ -144,6 +181,11 @@ void UZGVizOverlayWidget::HandleScanClicked()
 {
 	if (AZoneGraphDrawActor* Actor = DrawActor.Get())
 	{
+		if (Actor->IsManagedSimulationRunning())
+		{
+			FString StopFeedback;
+			Actor->RequestToggleManagedSimulation(StopFeedback);
+		}
 		Actor->SetIdleHideNetworkLines(false);
 		Actor->ScanIntersectionsInView();
 		if (!Actor->IsRoadEditorDataSetCurrent())
@@ -253,6 +295,25 @@ void UZGVizOverlayWidget::HandleCloseClicked()
 	}
 }
 
+void UZGVizOverlayWidget::HandleStartClicked()
+{
+	if (AZoneGraphDrawActor* Actor = DrawActor.Get())
+	{
+		FString Feedback;
+		const bool bToggled = Actor->RequestToggleManagedSimulation(Feedback);
+		if (bToggled && Actor->IsManagedSimulationRunning())
+		{
+			bEditToolsExpanded = false;
+		}
+		SetFeedback(FText::FromString(Feedback));
+	}
+}
+
+void UZGVizOverlayWidget::HandleManagedSimulationStateChanged(bool /*bIsRunning*/)
+{
+	RefreshStatus();
+}
+
 void UZGVizOverlayWidget::RefreshStatus()
 {
 	AZoneGraphDrawActor* Actor = DrawActor.Get();
@@ -288,7 +349,7 @@ void UZGVizOverlayWidget::RefreshStatus()
 			}
 			else if (!bExpanded)
 			{
-				Status = FText::FromString(TEXT("待机 · 路口"));
+				Status = FText::FromString(Actor->IsManagedSimulationRunning() ? TEXT("运行中 · 车流仿真") : TEXT("待机 · 路口"));
 			}
 			else if (Actor->ActiveEditMode == ERoadEditorToolMode::SignalPhase)
 			{
@@ -352,6 +413,11 @@ void UZGVizOverlayWidget::RefreshStatus()
 			break;
 		}
 	}
+	const bool bIsSimRunning = (Actor != nullptr && Actor->IsManagedSimulationRunning());
+	if (bIsSimRunning && TrafficControl != nullptr && TrafficControl->Phase == ERoadTrafficEditPhase::Unmanaged)
+	{
+		TrafficStatus = FText::FromString(bSupportsCollapsedToolbar ? TEXT("仿真运行中") : TEXT("托管确定性车流仿真正在运行。"));
+	}
 	if (StatusText != nullptr) StatusText->SetText(Status);
 	if (TrafficStatusText != nullptr) TrafficStatusText->SetText(TrafficStatus);
 	if (FeedbackText != nullptr) FeedbackText->SetText(FeedbackMessage);
@@ -363,7 +429,25 @@ void UZGVizOverlayWidget::RefreshStatus()
 	if (CloseButton != nullptr) CloseButton->SetIsEnabled(Actor != nullptr);
 	if (PublishButton != nullptr) PublishButton->SetIsEnabled(Actor && Actor->HasPendingZoneGraphEdits()
 		&& TrafficControl && TrafficControl->Phase == ERoadTrafficEditPhase::DraftEditing);
-	if (StartButton != nullptr) StartButton->SetIsEnabled(false);
+	if (StartButton != nullptr)
+	{
+		const bool bCanToggleRun = (Actor != nullptr && Actor->CanToggleManagedSimulation())
+			&& (TrafficControl == nullptr || (TrafficControl->Phase != ERoadTrafficEditPhase::Preparing && TrafficControl->Phase != ERoadTrafficEditPhase::Blocked))
+			&& (bIsSimRunning || (Actor != nullptr && !Actor->HasPendingZoneGraphEdits()));
+		StartButton->SetIsEnabled(bCanToggleRun);
+		if (UTextBlock* StartLabel = FindDescendantTextBlock(StartButton))
+		{
+			StartLabel->SetText(FText::FromString(bIsSimRunning ? TEXT("停止运行") : (bCanToggleRun ? TEXT("开始运行") : TEXT("开始运行（待接入）"))));
+		}
+		if (bIsSimRunning)
+		{
+			StartButton->SetBackgroundColor(FLinearColor(0.82f, 0.26f, 0.20f, 1.0f));
+		}
+		else if (bCanToggleRun)
+		{
+			StartButton->SetBackgroundColor(FLinearColor(0.10f, 0.62f, 0.36f, 1.0f));
+		}
+	}
 
 	const bool bSignalMode = (Actor != nullptr && Actor->ActiveEditMode == ERoadEditorToolMode::SignalPhase);
 	if (RoadModeButton != nullptr)

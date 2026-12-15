@@ -2,12 +2,14 @@
 
 
 #include "TrafficSimSubsystem.h"
+#include "CesiumGeoreference.h"
 #include "EngineUtils.h"
 #include "MassCommonFragments.h"
 #include "ZoneGraphQuery.h"
 #include "MassVehicleMovementFragment.h"
 #include "MassSpawnerSubsystem.h"
 #include "MassSpawnLocationProcessor.h"
+#include "MassEntityQuery.h"
 #include "MassEntitySubsystem.h"
 #include "TrafficLightSubsystem.h"
 #include "MassEntitySpawnDataGeneratorBase.h"
@@ -19,9 +21,19 @@
 #include "MassRepresentationSubsystem.h"
 #include "TrafficCommonFragments.h"
 #include "Engine/InstancedStaticMesh.h"
+#include "HAL/IConsoleManager.h"
 #include "MassActorSubsystem.h"
 #include "MassRepresentationTypes.h"
 #include "MassRepresentationFragments.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
+#include "RoadTrafficEditSubsystem.h"
+
+static TAutoConsoleVariable<int32> CVarTrafficManagedSpawningEnable(
+	TEXT("TrafficSim.ManagedSpawn.Enable"),
+	1,
+	TEXT("是否启用零 AMassSpawner 架构的托管确定性发车 (1=启用, 0=关闭)"),
+	ECVF_Default);
+
 DEFINE_LOG_CATEGORY(LogTrafficSim);
 
 
@@ -112,6 +124,11 @@ void UTrafficSimSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 void UTrafficSimSubsystem::Deinitialize()
 {
+	bManagedSimulationRunning = false;
+	ManagedSpawnSources.Empty();
+	OwnedVehicleConfigTypes.Empty();
+	EntityTemplates.Empty();
+	ActiveSimulationConfig = nullptr;
 	FWorldDelegates::OnWorldInitializedActors.RemoveAll(this);
 	LaneToEntitiesMap.Empty();
 	AdjMergeLanes.Empty();
@@ -1530,6 +1547,21 @@ void UTrafficSimSubsystem::SuspendTrafficSpawning()
 {
 	check(IsInGameThread());
 	TrafficSpawnGeneration.Store((TrafficSpawnGeneration.Load() + 2u) | 1u);
+	if (bManagedSimulationRunning)
+	{
+		bManagedSimulationRunning = false;
+		OnManagedSimulationStateChanged.Broadcast(false);
+	}
+}
+
+void UTrafficSimSubsystem::ResumeTrafficSpawning()
+{
+	check(IsInGameThread());
+	const uint64 CurrentGen = TrafficSpawnGeneration.Load();
+	if ((CurrentGen & 1u) != 0)
+	{
+		TrafficSpawnGeneration.Store((CurrentGen + 1u) & ~1ull);
+	}
 }
 
 void UTrafficSimSubsystem::ClearRemovedTrafficState(const TArray<FName>& RemovedVehicleIds)
@@ -1704,6 +1736,777 @@ void UTrafficSimSubsystem::GetZonesByViewBounds(TArray<FVector> BoundPoints, FZo
 		return;
 	}
 	UE::ZoneGraph::Query::GetZonesByBoundPoints(*ZoneGraphStorage, BoundPoints, Height, TagFilter, OutZoneIndices);
+}
+
+bool UTrafficSimSubsystem::IsManagedSimulationConfigured() const
+{
+	return IsValid(ActiveSimulationConfig) && ZoneGraphStorage != nullptr && !EntityTemplates.IsEmpty();
+}
+
+int32 UTrafficSimSubsystem::ChooseNextLaneDeterministic(int32 CurLaneIndex, TArray<int32>& NextLanes)
+{
+	NextLanes.Reset();
+	if (!ZoneGraphStorage || !ZoneGraphStorage->Lanes.IsValidIndex(CurLaneIndex))
+	{
+		return INDEX_NONE;
+	}
+	const FZoneLaneData& CurLaneData = ZoneGraphStorage->Lanes[CurLaneIndex];
+	for (int32 LinkIndex = CurLaneData.LinksBegin; LinkIndex < CurLaneData.LinksEnd; ++LinkIndex)
+	{
+		if (ZoneGraphStorage->LaneLinks.IsValidIndex(LinkIndex))
+		{
+			const FZoneLaneLinkData& LaneLink = ZoneGraphStorage->LaneLinks[LinkIndex];
+			if (LaneLink.Type == EZoneLaneLinkType::Outgoing && ZoneGraphStorage->Lanes.IsValidIndex(LaneLink.DestLaneIndex))
+			{
+				NextLanes.Add(LaneLink.DestLaneIndex);
+			}
+		}
+	}
+	if (NextLanes.IsEmpty())
+	{
+		return INDEX_NONE;
+	}
+	const int32 Picked = ManagedRandomStream.RandHelper(NextLanes.Num());
+	return NextLanes[Picked];
+}
+
+float UTrafficSimSubsystem::GetLaneSpeedByTagDeterministic(
+	FZoneGraphTagMask LaneTagMask,
+	float& OutMaxSpeed,
+	float& OutMinSpeed,
+	FZoneGraphTag& ZoneLaneTag)
+{
+	for (const TPair<FZoneGraphTag, FTagLaneSpeed>& TagSpeedPair : TagLaneSpeed)
+	{
+		if (LaneTagMask.Contains(TagSpeedPair.Key))
+		{
+			OutMaxSpeed = TagSpeedPair.Value.MaxSpeed;
+			OutMinSpeed = TagSpeedPair.Value.MinSpeed;
+			ZoneLaneTag = TagSpeedPair.Key;
+			return ManagedRandomStream.FRandRange(OutMinSpeed, OutMaxSpeed);
+		}
+	}
+	OutMaxSpeed = 60.0f;
+	OutMinSpeed = 40.0f;
+	ZoneLaneTag = FZoneGraphTag::None;
+	return ManagedRandomStream.FRandRange(OutMinSpeed, OutMaxSpeed);
+}
+
+int32 UTrafficSimSubsystem::PickVehicleTypeIndexDeterministic()
+{
+	if (OwnedVehicleConfigTypes.Num() <= 1 || EntityTemplates.Num() <= 1)
+	{
+		return 0;
+	}
+	float TotalWeight = 0.0f;
+	const int32 Count = FMath::Min(OwnedVehicleConfigTypes.Num(), EntityTemplates.Num());
+	for (int32 Idx = 0; Idx < Count; ++Idx)
+	{
+		TotalWeight += FMath::Max(0.0f, OwnedVehicleConfigTypes[Idx].Proportion);
+	}
+	if (TotalWeight <= KINDA_SMALL_NUMBER)
+	{
+		return ManagedRandomStream.RandHelper(Count);
+	}
+	float Roll = ManagedRandomStream.FRandRange(0.0f, TotalWeight);
+	for (int32 Idx = 0; Idx < Count; ++Idx)
+	{
+		Roll -= FMath::Max(0.0f, OwnedVehicleConfigTypes[Idx].Proportion);
+		if (Roll <= 0.0f)
+		{
+			return Idx;
+		}
+	}
+	return Count - 1;
+}
+
+bool UTrafficSimSubsystem::InitializeSimulationRuntime(const UTrafficSimulationConfig* Config, FString& OutError)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(UTrafficSimSubsystem_InitializeSimulationRuntime);
+	OutError.Reset();
+
+	if (!IsInGameThread())
+	{
+		OutError = TEXT("初始化交通仿真运行时必须在游戏线程执行。");
+		return false;
+	}
+	if (!IsValid(Config))
+	{
+		OutError = TEXT("统一仿真配置资产 (UTrafficSimulationConfig) 为空或无效。");
+		return false;
+	}
+
+	UWorld* OwnerWorld = GetWorld();
+	if (!OwnerWorld)
+	{
+		OutError = TEXT("World 无效，无法初始化交通仿真运行时。");
+		return false;
+	}
+	World = OwnerWorld;
+	if (!ZoneGraphSubsystem)
+	{
+		ZoneGraphSubsystem = UWorld::GetSubsystem<UZoneGraphSubsystem>(OwnerWorld);
+	}
+
+	// 确保同时绑定活动 AZoneGraphData 与 ZoneGraphStorage
+	if (!ZoneGraphStorage || !IsValid(ZoneGraphData) || &ZoneGraphData->GetStorage() != ZoneGraphStorage)
+	{
+		for (TActorIterator<AZoneGraphData> It(OwnerWorld); It; ++It)
+		{
+			AZoneGraphData* CandidateData = *It;
+			if (IsValid(CandidateData) && !CandidateData->IsActorBeingDestroyed())
+			{
+				if (!ZoneGraphStorage || &CandidateData->GetStorage() == ZoneGraphStorage)
+				{
+					ZoneGraphData = CandidateData;
+					ZoneGraphStorage = &CandidateData->GetStorage();
+					mutableZoneGraphSotrage = &CandidateData->GetStorageMutable();
+					break;
+				}
+			}
+		}
+	}
+	if (!ZoneGraphStorage)
+	{
+		OutError = TEXT("当前世界未找到有效的 ZoneGraphData，请先构建路网。");
+		return false;
+	}
+	if (Config->VehicleTypes.IsEmpty())
+	{
+		OutError = TEXT("UTrafficSimulationConfig::VehicleTypes 为空，请至少配置一种车型。");
+		return false;
+	}
+
+	OwnedVehicleConfigTypes.Reset();
+	EntityTemplates.Reset();
+	for (const FMassSpawnedEntityType& Type : Config->VehicleTypes)
+	{
+		const UMassEntityConfigAsset* EntityConfig = Type.EntityConfig.LoadSynchronous();
+		if (!IsValid(EntityConfig))
+		{
+			UE_LOG(LogTrafficSim, Warning, TEXT("InitializeSimulationRuntime: 跳过无效的 EntityConfigAsset。"));
+			continue;
+		}
+		const FMassEntityTemplate& Template = EntityConfig->GetOrCreateEntityTemplate(*OwnerWorld);
+		if (!Template.IsValid())
+		{
+			UE_LOG(LogTrafficSim, Warning, TEXT("InitializeSimulationRuntime: 车型模板 %s 无效，已跳过。"), *EntityConfig->GetName());
+			continue;
+		}
+		OwnedVehicleConfigTypes.Add(Type);
+		EntityTemplates.Add(&Template);
+	}
+
+	if (EntityTemplates.IsEmpty())
+	{
+		VehicleConfigTypes = TConstArrayView<FMassSpawnedEntityType>();
+		OutError = TEXT("所有车型 EntityConfigAsset 均加载失败或模板无效，请检查车型资产的 Mass Traits。");
+		return false;
+	}
+
+	VehicleConfigTypes = OwnedVehicleConfigTypes;
+	ActiveSimulationConfig = const_cast<UTrafficSimulationConfig*>(Config);
+	ConnectorTag = Config->ConnectorTag;
+	TagLaneSpeed = Config->TagLaneSpeed;
+	TagLaneGap = Config->TagLaneGap;
+	ManagedRandomStream.Initialize(Config->RandomSeed);
+	NextManagedVehicleSerial = 1;
+
+	InitializeLaneToEntitiesMap();
+	RebuildManagedSpawnSources();
+
+	if (UTrafficLightSubsystem* Lights = OwnerWorld->GetSubsystem<UTrafficLightSubsystem>())
+	{
+		Lights->EnsureAllIntersectionsSignalPlansActive(Config->IntersectionTagFilter);
+	}
+
+	UE_LOG(LogTrafficSim, Log, TEXT("InitializeSimulationRuntime 完成: %d 车型模板, %d 外围入口生成源, Seed=%d"),
+		EntityTemplates.Num(), ManagedSpawnSources.Num(), Config->RandomSeed);
+	return true;
+}
+
+int32 UTrafficSimSubsystem::RebuildManagedSpawnSources()
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(UTrafficSimSubsystem_RebuildManagedSpawnSources);
+	ManagedSpawnSources.Reset();
+	if (!ZoneGraphStorage)
+	{
+		return 0;
+	}
+
+	const bool bHasIntersectionFilter = IsValid(ActiveSimulationConfig)
+		&& (ActiveSimulationConfig->IntersectionTagFilter.AnyTags != FZoneGraphTagMask::None
+			|| ActiveSimulationConfig->IntersectionTagFilter.AllTags != FZoneGraphTagMask::None
+			|| ActiveSimulationConfig->IntersectionTagFilter.NotTags != FZoneGraphTagMask::None);
+
+	TMap<int32, FZoneShapeType> ZoneToShapeType;
+	if (IsValid(ZoneGraphData))
+	{
+		const TArray<FZoneShapeSnapshot>& Snapshots = ZoneGraphData->GetShapeSnapshots();
+		for (int32 SnapIdx = 0; SnapIdx < Snapshots.Num(); ++SnapIdx)
+		{
+			const int32 MappedZoneIdx = (Snapshots[SnapIdx].ZoneIndex != INDEX_NONE) ? Snapshots[SnapIdx].ZoneIndex : SnapIdx;
+			ZoneToShapeType.Add(MappedZoneIdx, Snapshots[SnapIdx].ShapeType);
+		}
+	}
+
+	TSet<int32> IntersectionZoneIndices;
+	for (int32 ZoneIdx = 0; ZoneIdx < ZoneGraphStorage->Zones.Num(); ++ZoneIdx)
+	{
+		const FZoneData& ZoneData = ZoneGraphStorage->Zones[ZoneIdx];
+		if ((ConnectorTag.IsValid() && ZoneData.Tags.Contains(ConnectorTag))
+			|| (bHasIntersectionFilter && ActiveSimulationConfig->IntersectionTagFilter.Pass(ZoneData.Tags)))
+		{
+			IntersectionZoneIndices.Add(ZoneIdx);
+			continue;
+		}
+		if (const FZoneShapeType* ShapeType = ZoneToShapeType.Find(ZoneIdx))
+		{
+			if (*ShapeType == FZoneShapeType::Polygon)
+			{
+				IntersectionZoneIndices.Add(ZoneIdx);
+			}
+			continue;
+		}
+		// 无快照且无 Tag 兜底：至少具备 >=3 个不同入口边的 Zone 才视为路口（避免误伤双向 Spline 道路）
+		TSet<uint16> DistinctEntries;
+		for (int32 LaneIdx = ZoneData.LanesBegin; LaneIdx < ZoneData.LanesEnd; ++LaneIdx)
+		{
+			if (ZoneGraphStorage->Lanes.IsValidIndex(LaneIdx))
+			{
+				DistinctEntries.Add(ZoneGraphStorage->Lanes[LaneIdx].StartEntryId);
+				if (DistinctEntries.Num() >= 3)
+				{
+					IntersectionZoneIndices.Add(ZoneIdx);
+					break;
+				}
+			}
+		}
+	}
+
+	const float Interval = IsValid(ActiveSimulationConfig)
+		? FMath::Max(0.2f, ActiveSimulationConfig->SpawnIntervalSeconds)
+		: 2.5f;
+
+	for (int32 LaneIdx = 0; LaneIdx < ZoneGraphStorage->Lanes.Num(); ++LaneIdx)
+	{
+		const FZoneLaneData& LaneData = ZoneGraphStorage->Lanes[LaneIdx];
+		if (IntersectionZoneIndices.Contains(LaneData.ZoneIndex))
+		{
+			continue;
+		}
+
+		bool bHasIncomingLink = false;
+		for (int32 LinkIdx = LaneData.LinksBegin; LinkIdx < LaneData.LinksEnd; ++LinkIdx)
+		{
+			if (ZoneGraphStorage->LaneLinks.IsValidIndex(LinkIdx)
+				&& ZoneGraphStorage->LaneLinks[LinkIdx].Type == EZoneLaneLinkType::Incoming)
+			{
+				bHasIncomingLink = true;
+				break;
+			}
+		}
+		if (bHasIncomingLink)
+		{
+			continue;
+		}
+
+		float LaneLength = 0.0f;
+		if (!UE::ZoneGraph::Query::GetLaneLength(*ZoneGraphStorage, LaneIdx, LaneLength) || LaneLength < 300.0f)
+		{
+			continue;
+		}
+
+		const float SpawnDist = FMath::Min(250.0f, LaneLength * 0.2f);
+		FZoneGraphLaneLocation SpawnLocation;
+		if (!UE::ZoneGraph::Query::CalculateLocationAlongLane(*ZoneGraphStorage, LaneIdx, SpawnDist, SpawnLocation))
+		{
+			continue;
+		}
+
+		FTrafficSpawnSource Source;
+		Source.LaneIndex = LaneIdx;
+		Source.SpawnDistance = SpawnDist;
+		Source.LaneLength = LaneLength;
+		Source.LaneLocation = SpawnLocation;
+		Source.MinSpeed = 40.0f;
+		Source.MaxSpeed = 60.0f;
+		GetLaneSpeedByTagDeterministic(LaneData.Tags, Source.MaxSpeed, Source.MinSpeed, Source.LaneSpeedTag);
+		Source.NextSpawnCooldown = ManagedRandomStream.FRandRange(0.2f, Interval);
+		ManagedSpawnSources.Add(MoveTemp(Source));
+	}
+
+	return ManagedSpawnSources.Num();
+}
+
+void UTrafficSimSubsystem::RefreshManagedSpawnSourcesAfterGraphRebuild()
+{
+	if (!IsInGameThread())
+	{
+		return;
+	}
+	if (IsValid(ZoneGraphData))
+	{
+		ZoneGraphStorage = &ZoneGraphData->GetStorage();
+		mutableZoneGraphSotrage = &ZoneGraphData->GetStorageMutable();
+	}
+	else if (World)
+	{
+		for (TActorIterator<AZoneGraphData> It(const_cast<UWorld*>(World)); It; ++It)
+		{
+			if (IsValid(*It) && !(*It)->IsActorBeingDestroyed())
+			{
+				ZoneGraphData = *It;
+				ZoneGraphStorage = &(*It)->GetStorage();
+				mutableZoneGraphSotrage = &(*It)->GetStorageMutable();
+				break;
+			}
+		}
+	}
+	RebuildManagedSpawnSources();
+}
+
+bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnSpec>& Specs, TArray<FMassEntityHandle>* OutSpawned)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(UTrafficSimSubsystem_SpawnVehiclesBatch);
+	if (OutSpawned)
+	{
+		OutSpawned->Reset();
+	}
+	if (!IsInGameThread() || Specs.IsEmpty() || !World || !ZoneGraphStorage || EntityTemplates.IsEmpty())
+	{
+		return false;
+	}
+
+	const uint64 SpawnGeneration = GetTrafficSpawnGeneration();
+	if (!IsTrafficSpawnRequestCurrent(SpawnGeneration))
+	{
+		return false;
+	}
+
+	UMassEntitySubsystem* EntitySubsystem = UWorld::GetSubsystem<UMassEntitySubsystem>(World);
+	if (!EntitySubsystem)
+	{
+		return false;
+	}
+	FMassEntityManager& EntityManager = EntitySubsystem->GetMutableEntityManager();
+
+	struct FPreparedSpawnItem
+	{
+		int32 TypeIndex = 0;
+		int32 LaneIndex = INDEX_NONE;
+		float DistanceAlongLane = 0.0f;
+		float LeftDistance = 0.0f;
+		FZoneGraphLaneLocation LaneLocation;
+		float MinSpeed = 40.0f;
+		float MaxSpeed = 60.0f;
+		FZoneGraphTag LaneSpeedTag;
+		float CruiseSpeed = 50.0f;
+		float InitialSpeed = 35.0f;
+		float ConflictYieldProb = 0.8f;
+		int32 NextLane = INDEX_NONE;
+		FName VehID = NAME_None;
+	};
+
+	TMap<int32, TArray<FPreparedSpawnItem>> GroupedItems;
+	for (const FManagedVehicleSpawnSpec& Spec : Specs)
+	{
+		if (!ZoneGraphStorage->Lanes.IsValidIndex(Spec.LaneIndex))
+		{
+			continue;
+		}
+		float LaneLength = 0.0f;
+		if (!UE::ZoneGraph::Query::GetLaneLength(*ZoneGraphStorage, Spec.LaneIndex, LaneLength) || LaneLength <= KINDA_SMALL_NUMBER)
+		{
+			continue;
+		}
+		const float ClampedDist = FMath::Clamp(Spec.DistanceAlongLane, 0.0f, LaneLength);
+		FZoneGraphLaneLocation LaneLoc;
+		if (!UE::ZoneGraph::Query::CalculateLocationAlongLane(*ZoneGraphStorage, Spec.LaneIndex, ClampedDist, LaneLoc))
+		{
+			continue;
+		}
+
+		const int32 SafeTypeIndex = EntityTemplates.IsValidIndex(Spec.VehicleTypeIndex) ? Spec.VehicleTypeIndex : 0;
+		const FZoneLaneData& LaneData = ZoneGraphStorage->Lanes[Spec.LaneIndex];
+
+		FPreparedSpawnItem Item;
+		Item.TypeIndex = SafeTypeIndex;
+		Item.LaneIndex = Spec.LaneIndex;
+		Item.DistanceAlongLane = ClampedDist;
+		Item.LeftDistance = FMath::Max(0.0f, LaneLength - ClampedDist);
+		Item.LaneLocation = LaneLoc;
+		const float SampledCruise = GetLaneSpeedByTagDeterministic(LaneData.Tags, Item.MaxSpeed, Item.MinSpeed, Item.LaneSpeedTag);
+		Item.CruiseSpeed = (Spec.OverrideCruiseSpeed > KINDA_SMALL_NUMBER) ? Spec.OverrideCruiseSpeed : SampledCruise;
+		Item.InitialSpeed = FMath::Clamp(Item.CruiseSpeed * Spec.InitialSpeedRatio, 0.0f, Item.CruiseSpeed);
+		Item.ConflictYieldProb = FMath::Clamp(Spec.ConflictYieldProbability, 0.0f, 1.0f);
+		TArray<int32> NextLanes;
+		Item.NextLane = ChooseNextLaneDeterministic(Spec.LaneIndex, NextLanes);
+		Item.VehID = (Spec.VehID != NAME_None)
+			? Spec.VehID
+			: FName(*FString::Printf(TEXT("Veh_M_%llu"), NextManagedVehicleSerial++));
+
+		GroupedItems.FindOrAdd(SafeTypeIndex).Add(MoveTemp(Item));
+	}
+
+	if (GroupedItems.IsEmpty())
+	{
+		return false;
+	}
+
+	TWeakObjectPtr<UTrafficSimSubsystem> WeakTrafficSim(this);
+	auto ExecuteSpawn = [WeakTrafficSim, SpawnGeneration, GroupedItems = MoveTemp(GroupedItems)](
+		FMassEntityManager& System,
+		TArray<FMassEntityHandle>* OptionalOutHandles)
+	{
+		UTrafficSimSubsystem* LiveSim = WeakTrafficSim.Get();
+		if (!LiveSim || !LiveSim->IsTrafficSpawnRequestCurrent(SpawnGeneration) || !LiveSim->ZoneGraphStorage)
+		{
+			return;
+		}
+
+		TArray<FName> BroadcastIDs;
+		TArray<int32> BroadcastTypes;
+		TArray<FVector> BroadcastPositions;
+
+		for (const TPair<int32, TArray<FPreparedSpawnItem>>& Group : GroupedItems)
+		{
+			const int32 TypeIdx = Group.Key;
+			if (!LiveSim->EntityTemplates.IsValidIndex(TypeIdx) || !LiveSim->EntityTemplates[TypeIdx])
+			{
+				continue;
+			}
+			const FMassEntityTemplate& Template = *LiveSim->EntityTemplates[TypeIdx];
+			if (!Template.IsValid())
+			{
+				continue;
+			}
+
+			const TArray<FPreparedSpawnItem>& Items = Group.Value;
+			TArray<FMassEntityHandle> Created;
+			{
+				TSharedRef<FMassEntityManager::FEntityCreationContext> CreationContext = System.BatchCreateEntities(
+					Template.GetArchetype(),
+					Template.GetSharedFragmentValues(),
+					Items.Num(),
+					Created);
+				System.BatchSetEntityFragmentsValues(CreationContext->GetEntityCollection(), Template.GetInitialFragmentValues());
+
+				for (int32 i = 0; i < Created.Num(); ++i)
+				{
+					const FMassEntityHandle Entity = Created[i];
+					const FPreparedSpawnItem& Item = Items[i];
+
+					if (FTransformFragment* TransformFrag = System.GetFragmentDataPtr<FTransformFragment>(Entity))
+					{
+						const FTransform SpawnTransform(FRotationMatrix::MakeFromX(Item.LaneLocation.Direction).ToQuat(), Item.LaneLocation.Position);
+						TransformFrag->SetTransform(SpawnTransform);
+					}
+					if (FMassVehicleMovementFragment* MoveFrag = System.GetFragmentDataPtr<FMassVehicleMovementFragment>(Entity))
+					{
+						MoveFrag->LaneLocation = Item.LaneLocation;
+						MoveFrag->DistanceAlongLane = Item.DistanceAlongLane;
+						MoveFrag->LeftDistance = Item.LeftDistance;
+						MoveFrag->MaxSpeed = Item.MaxSpeed;
+						MoveFrag->MinSpeed = Item.MinSpeed;
+						MoveFrag->LaneSpeedTag = Item.LaneSpeedTag;
+						MoveFrag->CruiseSpeed = Item.CruiseSpeed;
+						MoveFrag->TargetSpeed = Item.CruiseSpeed;
+						MoveFrag->Speed = Item.InitialSpeed;
+						MoveFrag->NextLane = Item.NextLane;
+						MoveFrag->VehicleHandle = Entity;
+						MoveFrag->VehID = Item.VehID;
+						MoveFrag->ConflictYieldProbability = Item.ConflictYieldProb;
+						MoveFrag->FreezeTime = 0.0f;
+						MoveFrag->SignalWaitTime = 0.0f;
+						MoveFrag->bWaitingForSignal = false;
+					}
+
+					LiveSim->RegisterVehPlateID(Item.VehID, Entity);
+					BroadcastIDs.Add(Item.VehID);
+					BroadcastTypes.Add(TypeIdx);
+					BroadcastPositions.Add(Item.LaneLocation.Position);
+
+					if (OptionalOutHandles)
+					{
+						OptionalOutHandles->Add(Entity);
+					}
+				}
+			}
+		}
+
+		if (!BroadcastIDs.IsEmpty())
+		{
+			LiveSim->BroadcastEntitySpawnedEvent(BroadcastIDs, BroadcastTypes, BroadcastPositions);
+		}
+	};
+
+	if (EntityManager.IsProcessing())
+	{
+		EntityManager.Defer().PushCommand<FMassDeferredCreateCommand>(
+			[ExecuteSpawn = MoveTemp(ExecuteSpawn)](FMassEntityManager& System) mutable
+			{
+				ExecuteSpawn(System, nullptr);
+			});
+	}
+	else
+	{
+		ExecuteSpawn(EntityManager, OutSpawned);
+	}
+	return true;
+}
+
+int32 UTrafficSimSubsystem::SpawnInitialWave()
+{
+	if (!IsManagedSimulationConfigured() || ManagedSpawnSources.IsEmpty())
+	{
+		return 0;
+	}
+	const int32 MaxActive = FMath::Max(1, ActiveSimulationConfig->MaxActiveVehicles);
+	const float ClearanceCm = FMath::Max(200.0f, ActiveSimulationConfig->MinSpawnClearanceCm);
+	const float InitialSpeedRatio = FMath::Clamp(ActiveSimulationConfig->InitialSpeedRatio, 0.0f, 1.0f);
+	const float YieldProb = FMath::Clamp(ActiveSimulationConfig->DefaultConflictYieldProbability, 0.0f, 1.0f);
+
+	int32 CurrentVehicleCount = 0;
+	for (const TPair<int32, TArray<FLaneVehicle>>& Pair : LaneToEntitiesMap)
+	{
+		CurrentVehicleCount += Pair.Value.Num();
+	}
+
+	TArray<FManagedVehicleSpawnSpec> Specs;
+	for (const FTrafficSpawnSource& Source : ManagedSpawnSources)
+	{
+		if (CurrentVehicleCount + Specs.Num() >= MaxActive)
+		{
+			break;
+		}
+		bool bBlocked = false;
+		if (const TArray<FLaneVehicle>* LaneVehs = LaneToEntitiesMap.Find(Source.LaneIndex))
+		{
+			for (const FLaneVehicle& Existing : *LaneVehs)
+			{
+				if (Existing.VehicleMovementFragment.DistanceAlongLane < Source.SpawnDistance + ClearanceCm)
+				{
+					bBlocked = true;
+					break;
+				}
+			}
+		}
+		if (bBlocked)
+		{
+			continue;
+		}
+
+		FManagedVehicleSpawnSpec Spec;
+		Spec.VehicleTypeIndex = PickVehicleTypeIndexDeterministic();
+		Spec.LaneIndex = Source.LaneIndex;
+		Spec.DistanceAlongLane = Source.SpawnDistance;
+		Spec.InitialSpeedRatio = InitialSpeedRatio;
+		Spec.ConflictYieldProbability = YieldProb;
+		Specs.Add(Spec);
+	}
+
+	TArray<FMassEntityHandle> Spawned;
+	if (!Specs.IsEmpty() && SpawnVehiclesBatch(Specs, &Spawned))
+	{
+		return Spawned.Num();
+	}
+	return 0;
+}
+
+bool UTrafficSimSubsystem::StartManagedSimulation(FString& OutError)
+{
+	OutError.Reset();
+	if (!IsInGameThread())
+	{
+		OutError = TEXT("启动交通仿真必须在游戏线程执行。");
+		return false;
+	}
+	if (!IsManagedSimulationConfigured())
+	{
+		OutError = TEXT("尚未配置 UTrafficSimulationConfig 或车型模板无效，无法启动仿真。");
+		return false;
+	}
+
+	UWorld* OwnerWorld = GetWorld();
+	if (OwnerWorld)
+	{
+		if (URoadTrafficEditSubsystem* EditControl = OwnerWorld->GetSubsystem<URoadTrafficEditSubsystem>())
+		{
+			if (EditControl->IsTrafficControlActive() && !EditControl->ExitDraftEditingForSimulation(OutError))
+			{
+				return false;
+			}
+		}
+	}
+
+	ResumeTrafficSpawning();
+	ManagedRandomStream.Initialize(ActiveSimulationConfig->RandomSeed);
+	NextManagedVehicleSerial = 1;
+	InitializeLaneToEntitiesMap();
+	if (RebuildManagedSpawnSources() <= 0)
+	{
+		OutError = TEXT("当前路网未检测到任何可用的外围入口车道（可能全部存在 Incoming 连接或长度不足 3m）。");
+		return false;
+	}
+
+	if (OwnerWorld)
+	{
+		if (UTrafficLightSubsystem* Lights = OwnerWorld->GetSubsystem<UTrafficLightSubsystem>())
+		{
+			Lights->ResetSignalSimTime(0.0);
+			Lights->EnsureAllIntersectionsSignalPlansActive(ActiveSimulationConfig->IntersectionTagFilter);
+		}
+	}
+
+	bManagedSimulationRunning = true;
+	OnManagedSimulationStateChanged.Broadcast(true);
+
+	if (ActiveSimulationConfig->bSpawnInitialWaveOnStart)
+	{
+		SpawnInitialWave();
+	}
+	return true;
+}
+
+void UTrafficSimSubsystem::StopManagedSimulation(const bool bClearVehicles)
+{
+	if (!IsInGameThread())
+	{
+		return;
+	}
+
+	const bool bWasRunning = bManagedSimulationRunning;
+	bManagedSimulationRunning = false;
+
+	if (bClearVehicles && World)
+	{
+		if (UMassEntitySubsystem* EntitySubsystem = UWorld::GetSubsystem<UMassEntitySubsystem>(World))
+		{
+			FMassEntityManager& EntityManager = EntitySubsystem->GetMutableEntityManager();
+			if (!EntityManager.IsProcessing())
+			{
+				FMassEntityQuery VehicleQuery;
+				VehicleQuery.AddRequirement<FMassVehicleMovementFragment>(EMassFragmentAccess::ReadOnly);
+
+				TArray<FMassEntityHandle> EntitiesToDestroy;
+				TArray<FName> RemovedIds;
+				FMassExecutionContext Context(EntityManager, 0.0f, false);
+				VehicleQuery.ForEachEntityChunk(EntityManager, Context, [&EntitiesToDestroy, &RemovedIds](FMassExecutionContext& Chunk)
+				{
+					const TConstArrayView<FMassVehicleMovementFragment> Vehicles = Chunk.GetFragmentView<FMassVehicleMovementFragment>();
+					for (int32 Index = 0; Index < Chunk.GetNumEntities(); ++Index)
+					{
+						EntitiesToDestroy.Add(Chunk.GetEntity(Index));
+						if (!Vehicles[Index].VehID.IsNone())
+						{
+							RemovedIds.Add(Vehicles[Index].VehID);
+						}
+					}
+				});
+
+				if (!EntitiesToDestroy.IsEmpty())
+				{
+					if (UMassSpawnerSubsystem* Spawner = UWorld::GetSubsystem<UMassSpawnerSubsystem>(World))
+					{
+						Spawner->DestroyEntities(EntitiesToDestroy);
+					}
+					else
+					{
+						EntityManager.Defer().DestroyEntities(EntitiesToDestroy);
+					}
+				}
+				ClearRemovedTrafficState(RemovedIds);
+			}
+			else
+			{
+				ClearAllEntities();
+			}
+		}
+	}
+
+	if (bWasRunning)
+	{
+		OnManagedSimulationStateChanged.Broadcast(false);
+	}
+}
+
+void UTrafficSimSubsystem::TickManagedSpawning(const float DeltaSeconds, FMassEntityManager& EntityManager)
+{
+	if (CVarTrafficManagedSpawningEnable.GetValueOnGameThread() == 0
+		|| !bManagedSimulationRunning
+		|| !IsValid(ActiveSimulationConfig)
+		|| !ZoneGraphStorage
+		|| EntityTemplates.IsEmpty()
+		|| !IsTrafficSpawnRequestCurrent(GetTrafficSpawnGeneration()))
+	{
+		return;
+	}
+
+	TRACE_CPUPROFILER_EVENT_SCOPE(UTrafficSimSubsystem_TickManagedSpawning);
+
+	int32 ActiveVehicleCount = 0;
+	for (const TPair<int32, TArray<FLaneVehicle>>& Pair : LaneToEntitiesMap)
+	{
+		ActiveVehicleCount += Pair.Value.Num();
+	}
+
+	const int32 MaxActive = FMath::Max(1, ActiveSimulationConfig->MaxActiveVehicles);
+	if (ActiveVehicleCount >= MaxActive)
+	{
+		return;
+	}
+
+	const float Interval = FMath::Max(0.2f, ActiveSimulationConfig->SpawnIntervalSeconds);
+	const float ClearanceCm = FMath::Max(200.0f, ActiveSimulationConfig->MinSpawnClearanceCm);
+	const float InitialSpeedRatio = FMath::Clamp(ActiveSimulationConfig->InitialSpeedRatio, 0.0f, 1.0f);
+	const float YieldProb = FMath::Clamp(ActiveSimulationConfig->DefaultConflictYieldProbability, 0.0f, 1.0f);
+
+	TArray<FManagedVehicleSpawnSpec> Specs;
+	for (FTrafficSpawnSource& Source : ManagedSpawnSources)
+	{
+		Source.NextSpawnCooldown -= DeltaSeconds;
+		if (Source.NextSpawnCooldown > 0.0f)
+		{
+			continue;
+		}
+		Source.NextSpawnCooldown = Interval * ManagedRandomStream.FRandRange(0.75f, 1.25f);
+
+		if (ActiveVehicleCount + Specs.Num() >= MaxActive)
+		{
+			continue;
+		}
+
+		bool bBlocked = false;
+		if (const TArray<FLaneVehicle>* LaneVehs = LaneToEntitiesMap.Find(Source.LaneIndex))
+		{
+			for (const FLaneVehicle& Existing : *LaneVehs)
+			{
+				if (Existing.VehicleMovementFragment.DistanceAlongLane < Source.SpawnDistance + ClearanceCm)
+				{
+					bBlocked = true;
+					break;
+				}
+			}
+		}
+		if (bBlocked)
+		{
+			continue;
+		}
+
+		FManagedVehicleSpawnSpec Spec;
+		Spec.VehicleTypeIndex = PickVehicleTypeIndexDeterministic();
+		Spec.LaneIndex = Source.LaneIndex;
+		Spec.DistanceAlongLane = Source.SpawnDistance;
+		Spec.InitialSpeedRatio = InitialSpeedRatio;
+		Spec.ConflictYieldProbability = YieldProb;
+		Specs.Add(Spec);
+	}
+
+	if (!Specs.IsEmpty())
+	{
+		SpawnVehiclesBatch(Specs);
+	}
 }
 
 

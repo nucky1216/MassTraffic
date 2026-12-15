@@ -173,6 +173,12 @@ public:
 	/** 路网重建并发布后，保留既有信号配时方案并重新绑定到新路网的 LaneIndex */
 	void RebindActiveSignalPlansAfterGraphRebuild();
 
+	/** 检查是否仍存在无法通过 ActiveSignalPlans 重绑的旧版遗留信号绑定 */
+	bool HasLegacyUnrebindableSignalBindings() const;
+
+	/** 确保当前世界内所有匹配条件的路口激活默认信号方案并刷新信号快照表 */
+	int32 EnsureAllIntersectionsSignalPlansActive(const FZoneGraphTagFilter& TagFilter);
+
 	/** 推进或重置确定性信号逻辑时钟 */
 	void AdvanceSignalSimTime(double DeltaSeconds);
 	void ResetSignalSimTime(double NewTime = 0.0);

@@ -10,11 +10,13 @@
 #include "MassVehicleMovementFragment.h"
 #include "MassSpawnerTypes.h"
 #include "MassEntityTemplate.h"
-#include "CesiumGeoreference.h"
 #include "Engine/DataTable.h"
 #include "TrafficTypes.h"
+#include "TrafficSimulationConfig.h"
 #include "TimerManager.h"
 #include "Templates/Atomic.h"
+
+class ACesiumGeoreference;
 // Forward declare congestion enum (defined in LaneCongestionAdjustProcessor.h)
 enum class ELaneCongestionMetric : uint8;
 class URoadTrafficEditSubsystem;
@@ -31,6 +33,9 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_ThreeParams(FOnEntitySpawned,
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnEntityDestroy,
 	const TArray<FName>&, VehIDs);
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnManagedSimulationStateChanged,
+	bool, bIsRunning);
 
 DECLARE_DYNAMIC_DELEGATE_OneParam(FEntityActorReady, AActor*, VeActor);
 
@@ -86,6 +91,42 @@ public:
 
 	UPROPERTY(BlueprintAssignable, Category = "TrafficSim|Event")
 	FOnEntityDestroy OnEntityDestroied;
+
+	UPROPERTY(BlueprintAssignable, Category = "TrafficSim|Runtime")
+	FOnManagedSimulationStateChanged OnManagedSimulationStateChanged;
+
+	/** 统一初始化交通仿真运行时（零 AMassSpawner 模式入口） */
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|Runtime", meta = (DisplayName = "初始化统一交通仿真运行时"))
+	bool InitializeSimulationRuntime(const UTrafficSimulationConfig* Config, FString& OutError);
+
+	/** 启动托管确定性交通仿真与周期发车 */
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|Runtime", meta = (DisplayName = "启动托管交通仿真"))
+	bool StartManagedSimulation(FString& OutError);
+
+	/** 停止托管交通仿真并可选清理所有已生成车辆 */
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|Runtime", meta = (DisplayName = "停止托管交通仿真"))
+	void StopManagedSimulation(bool bClearVehicles = true);
+
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|Runtime", meta = (DisplayName = "是否已配置统一仿真"))
+	bool IsManagedSimulationConfigured() const;
+
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|Runtime", meta = (DisplayName = "托管仿真是否运行中"))
+	bool IsManagedSimulationRunning() const { return bManagedSimulationRunning; }
+
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|Runtime", meta = (DisplayName = "获取轻量化生成源数量"))
+	int32 GetManagedSpawnSourceCount() const { return ManagedSpawnSources.Num(); }
+
+	/** 按当前 ZoneGraphStorage 重建轻量化外围入口生成源 */
+	int32 RebuildManagedSpawnSources();
+
+	/** 路网重建发布后刷新存储指针与生成源 */
+	void RefreshManagedSpawnSourcesAfterGraphRebuild();
+
+	/** 单一确定性车辆批量生成工厂 */
+	bool SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnSpec>& Specs, TArray<FMassEntityHandle>* OutSpawned = nullptr);
+
+	/** 由托管发车处理器每帧推进周期发车 */
+	void TickManagedSpawning(float DeltaSeconds, FMassEntityManager& EntityManager);
 
 
 	UFUNCTION(BlueprintCallable, Category = "TrafficSim| RoadToLane| Utilities")
@@ -149,6 +190,7 @@ public:
 	void GetVehicleConfigs(TArray<float>& VehicleLenth, TArray<float>& PrefixSum);
 	uint64 GetTrafficSpawnGeneration() const;
 	bool IsTrafficSpawnRequestCurrent(uint64 Generation) const;
+	void ResumeTrafficSpawning();
 	void BroadcastEntitySpawnedEvent(const TArray<FName>& VehIDs,
 		const TArray<int32>& VehTypes,
 		const TArray<FVector>& VehPositions);
@@ -198,9 +240,24 @@ private:
 	friend class URoadTrafficEditSubsystem;
 	void SuspendTrafficSpawning();
 	void ClearRemovedTrafficState(const TArray<FName>& RemovedVehicleIds);
+	int32 ChooseNextLaneDeterministic(int32 CurLaneIndex, TArray<int32>& NextLanes);
+	float GetLaneSpeedByTagDeterministic(FZoneGraphTagMask LaneTagMask, float& OutMaxSpeed, float& OutMinSpeed, FZoneGraphTag& ZoneLaneTag);
+	int32 PickVehicleTypeIndexDeterministic();
+	int32 SpawnInitialWave();
 
 	TAtomic<uint64> TrafficSpawnGeneration{0};
 	bool bManualSim = false;
+	bool bManagedSimulationRunning = false;
+	uint64 NextManagedVehicleSerial = 1;
+	FRandomStream ManagedRandomStream;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UTrafficSimulationConfig> ActiveSimulationConfig = nullptr;
+
+	UPROPERTY(Transient)
+	TArray<FMassSpawnedEntityType> OwnedVehicleConfigTypes;
+
+	TArray<FTrafficSpawnSource> ManagedSpawnSources;
 	TMap<FName, FMassEntityHandle> VehIDToEntityMap;
 
 

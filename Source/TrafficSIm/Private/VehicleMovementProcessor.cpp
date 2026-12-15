@@ -38,6 +38,10 @@ void UVehicleMovementProcessor::ConfigureQueries()
 
 void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMassExecutionContext& Context)
 {
+	if (!TrafficSimSubsystem || !TrafficSimSubsystem->ZoneGraphStorage)
+	{
+		return;
+	}
 	UE_LOG(LogTrafficSim, VeryVerbose, TEXT("Executing VehicleMovementProcessor..."));
 	float DeltaTime = Context.GetDeltaTimeSeconds();
 	TArray<FMassEntityHandle> DestroyedEntities;
@@ -143,6 +147,7 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 
 				UE::ZoneGraph::Query::GetLaneLength(*TrafficSimSubsystem->ZoneGraphStorage, QueryLaneIndex, CurLaneDistance);
 
+				VehicleMovementFragment.DistanceAlongLane = TargetDist;
 				VehicleMovementFragment.LeftDistance = CurLaneDistance - TargetDist;
 
 				

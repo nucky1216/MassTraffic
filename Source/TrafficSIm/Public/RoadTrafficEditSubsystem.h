@@ -36,6 +36,9 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadEdit")
 	bool RequestEnterDraftEditing();
 
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadEdit", meta = (DisplayName = "退出草稿编辑并恢复运行"))
+	bool ExitDraftEditingForSimulation(FString& OutError);
+
 	bool CanPublishDraft(const AZoneGraphData* Data, FString& Error);
 
 	UFUNCTION(BlueprintPure, Category = "TrafficSim|RoadEdit")

@@ -252,6 +252,19 @@ public:
 	FPresentSignalPanel PresentSignalPanel;
 	FSimpleDelegate CloseSignalPanel;
 
+	DECLARE_DELEGATE_RetVal_OneParam(bool, FOnZGVizStartRunRequested, FString& /*OutError*/);
+	FOnZGVizStartRunRequested OnStartRunRequested;
+	FSimpleDelegate OnStopRunRequested;
+
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|RoadEdit")
+	bool CanToggleManagedSimulation() const;
+
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|RoadEdit")
+	bool IsManagedSimulationRunning() const;
+
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadEdit")
+	bool RequestToggleManagedSimulation(FString& OutFeedback);
+
 	UPROPERTY(BlueprintReadOnly, Category = "TrafficSim|RoadEdit")
 	ERoadEditorToolMode ActiveEditMode = ERoadEditorToolMode::RoadLane;
 

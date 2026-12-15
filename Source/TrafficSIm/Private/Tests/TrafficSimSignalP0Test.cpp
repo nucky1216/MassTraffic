@@ -1,10 +1,25 @@
 #include "Misc/AutomationTest.h"
+#include "Engine/World.h"
 #include "HAL/IConsoleManager.h"
+#include "InstancedStruct.h"
+#include "MassAssortedFragmentsTrait.h"
+#include "MassCommonFragments.h"
+#include "MassEntityConfigAsset.h"
+#include "MassEntitySubsystem.h"
+#include "MassExecutionContext.h"
+#include "MassSimulationSubsystem.h"
+#include "MassVehicleMovementFragment.h"
+#include "RoadNetworkRebuilder.h"
+#include "RoadTrafficEditSubsystem.h"
 #include "SpawnPointGenerator.h"
 #include "SpeedControlProcessor.h"
 #include "TrafficLightGenerator.h"
 #include "TrafficLightSubsystem.h"
+#include "TrafficSimSubsystem.h"
+#include "TrafficSimulationConfig.h"
+#include "UObject/UnrealType.h"
 #include "VehiclePointsGenerator.h"
+#include "ZoneGraphData.h"
 #include "ZoneGraphTypes.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -333,6 +348,260 @@ bool FTrafficSimGeneratorsSafeCallbackTest::RunTest(const FString& Parameters)
 	VerifyGeneratorSafeCallback(*this, NewObject<UTrafficLightGenerator>(), EmptyTypes, TEXT("UTrafficLightGenerator"));
 	VerifyGeneratorSafeCallback(*this, NewObject<USpawnPointGenerator>(), EmptyTypes, TEXT("USpawnPointGenerator"));
 	VerifyGeneratorSafeCallback(*this, NewObject<UVehiclePointsGenerator>(), EmptyTypes, TEXT("UVehiclePointsGenerator"));
+	return true;
+}
+
+namespace
+{
+	struct FManagedBootstrapTestFixture
+	{
+		UWorld* World = nullptr;
+		AZoneGraphData* Data = nullptr;
+		UTrafficSimSubsystem* Traffic = nullptr;
+		UTrafficLightSubsystem* Lights = nullptr;
+		URoadTrafficEditSubsystem* EditControl = nullptr;
+		UMassEntitySubsystem* Entities = nullptr;
+		UMassSimulationSubsystem* Simulation = nullptr;
+
+		~FManagedBootstrapTestFixture()
+		{
+			if (World)
+			{
+				World->DestroyWorld(false);
+			}
+		}
+
+		bool Initialize(FAutomationTestBase& Test)
+		{
+			World = UWorld::CreateWorld(EWorldType::Game, false);
+			if (!Test.TestNotNull(TEXT("Transient game world created"), World))
+			{
+				return false;
+			}
+			Data = World->SpawnActor<AZoneGraphData>();
+			Traffic = World->GetSubsystem<UTrafficSimSubsystem>();
+			Lights = World->GetSubsystem<UTrafficLightSubsystem>();
+			EditControl = World->GetSubsystem<URoadTrafficEditSubsystem>();
+			Entities = World->GetSubsystem<UMassEntitySubsystem>();
+			Simulation = World->GetSubsystem<UMassSimulationSubsystem>();
+			if (!Data || !Traffic || !Lights || !EditControl || !Entities || !Simulation)
+			{
+				return false;
+			}
+
+			FZoneLaneProfile Profile;
+			FZoneLaneDesc IncomingLane;
+			IncomingLane.Width = 350.0f;
+			IncomingLane.Direction = EZoneLaneDirection::Forward;
+			Profile.Lanes.Add(IncomingLane);
+			FZoneLaneDesc OutgoingLane;
+			OutgoingLane.Width = 350.0f;
+			OutgoingLane.Direction = EZoneLaneDirection::Backward;
+			Profile.Lanes.Add(OutgoingLane);
+
+			// Zone 0: 十字路口 Polygon
+			FZoneShapeSnapshot IntersectionSnapshot;
+			IntersectionSnapshot.ShapeType = FZoneShapeType::Polygon;
+			IntersectionSnapshot.PolygonRoutingType = EZoneShapePolygonRoutingType::Arcs;
+			IntersectionSnapshot.ZoneIndex = 0;
+			const FZoneGraphTag RoadTag(0);
+			const FZoneGraphTag IntersectionTag(1);
+			IntersectionSnapshot.Tags = FZoneGraphTagMask(IntersectionTag);
+
+			const FVector EdgeDirections[4] = {
+				FVector(1.0f, 0.0f, 0.0f),
+				FVector(0.0f, 1.0f, 0.0f),
+				FVector(-1.0f, 0.0f, 0.0f),
+				FVector(0.0f, -1.0f, 0.0f)
+			};
+			for (int32 Side = 0; Side < 4; ++Side)
+			{
+				const FVector EdgePos = EdgeDirections[Side] * 1000.0f;
+				FZoneShapePoint PolyPt(EdgePos);
+				PolyPt.Type = FZoneShapePointType::LaneProfile;
+				PolyPt.TangentLength = Profile.GetLanesTotalWidth() * 0.5f;
+				PolyPt.SetRotationFromForwardAndUp(-EdgeDirections[Side], FVector::UpVector);
+				IntersectionSnapshot.Points.Add(PolyPt);
+				IntersectionSnapshot.LaneProfiles.Add(Profile);
+				IntersectionSnapshot.SlotTypes.AddDefaulted_GetRef().LaneSlots.AddDefaulted_GetRef().SetPresetType(FZoneLaneSlotType::StrLeftRightRound);
+			}
+			IntersectionSnapshot.AdjustedPoints = IntersectionSnapshot.Points;
+			Data->GetShapeSnapshotsMutable().Add(IntersectionSnapshot);
+
+			// Zones 1..4: 四条连接到路口的外围 Spline 路段（长度 2000cm）
+			for (int32 Side = 0; Side < 4; ++Side)
+			{
+				FZoneShapeSnapshot RoadSnap;
+				RoadSnap.ShapeType = FZoneShapeType::Spline;
+				RoadSnap.ZoneIndex = Side + 1;
+				RoadSnap.Tags = FZoneGraphTagMask(RoadTag);
+
+				const FVector OuterPos = EdgeDirections[Side] * 3000.0f;
+				const FVector InnerPos = EdgeDirections[Side] * 1000.0f;
+				const FVector InwardDir = -EdgeDirections[Side];
+
+				FZoneShapePoint StartPt(OuterPos);
+				StartPt.Type = FZoneShapePointType::Sharp;
+				StartPt.SetRotationFromForwardAndUp(InwardDir, FVector::UpVector);
+				RoadSnap.Points.Add(StartPt);
+
+				FZoneShapePoint EndPt(InnerPos);
+				EndPt.Type = FZoneShapePointType::Sharp;
+				EndPt.SetRotationFromForwardAndUp(InwardDir, FVector::UpVector);
+				RoadSnap.Points.Add(EndPt);
+
+				RoadSnap.AdjustedPoints = RoadSnap.Points;
+				RoadSnap.LaneProfiles.Add(Profile);
+				RoadSnap.SlotTypes.AddDefaulted_GetRef().LaneSlots.AddDefaulted_GetRef().SetPresetType(FZoneLaneSlotType::StrLeftRightRound);
+				Data->GetShapeSnapshotsMutable().Add(MoveTemp(RoadSnap));
+			}
+
+			FZoneGraphStorage Storage;
+			Storage.DataHandle = Data->GetStorage().DataHandle;
+			FString Error;
+			if (!Test.TestTrue(TEXT("Test road network rebuild succeeds"), FRoadNetworkRebuilder::TryRebuild(Data->GetShapeSnapshots(), Storage, Error)))
+			{
+				Test.AddError(Error);
+				return false;
+			}
+			Data->GetStorageMutable() = MoveTemp(Storage);
+			Traffic->InitOnPostLoadMap(UWorld::FActorsInitializedParams(World, false));
+			return Traffic->ZoneGraphStorage == &Data->GetStorage();
+		}
+
+		UMassEntityConfigAsset* MakeVehicleAsset(FAutomationTestBase& Test) const
+		{
+			UMassEntityConfigAsset* Asset = NewObject<UMassEntityConfigAsset>(GetTransientPackage());
+			UMassAssortedFragmentsTrait* Trait = NewObject<UMassAssortedFragmentsTrait>(Asset);
+			const FArrayProperty* Prop = FindFProperty<FArrayProperty>(UMassAssortedFragmentsTrait::StaticClass(), TEXT("Fragments"));
+			if (!Test.TestNotNull(TEXT("Trait exposes Fragments"), Prop))
+			{
+				return nullptr;
+			}
+			TArray<FInstancedStruct>* Fragments = Prop->ContainerPtrToValuePtr<TArray<FInstancedStruct>>(Trait);
+			Fragments->Add(FInstancedStruct::Make<FTransformFragment>());
+			Fragments->Add(FInstancedStruct::Make<FMassVehicleMovementFragment>());
+			Asset->GetMutableConfig().AddTrait(*Trait);
+			return Asset;
+		}
+	};
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTrafficSimManagedBootstrapDeterministicTest,
+	"TrafficSim.SignalPerceptionP0.ManagedBootstrapZeroSpawnerDeterministic",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FTrafficSimManagedBootstrapDeterministicTest::RunTest(const FString& Parameters)
+{
+	FManagedBootstrapTestFixture Fixture;
+	if (!Fixture.Initialize(*this))
+	{
+		return false;
+	}
+
+	UMassEntityConfigAsset* VehicleAsset = Fixture.MakeVehicleAsset(*this);
+	if (!TestNotNull(TEXT("Vehicle EntityConfigAsset created"), VehicleAsset))
+	{
+		return false;
+	}
+
+	UTrafficSimulationConfig* SimConfig = NewObject<UTrafficSimulationConfig>(GetTransientPackage());
+	FMassSpawnedEntityType TypeEntry;
+	TypeEntry.EntityConfig = VehicleAsset;
+	TypeEntry.Proportion = 1.0f;
+	SimConfig->VehicleTypes.Add(TypeEntry);
+	SimConfig->ConnectorTag = FZoneGraphTag(1);
+	SimConfig->IntersectionTagFilter.AnyTags = FZoneGraphTagMask(FZoneGraphTag(1));
+	SimConfig->RandomSeed = 42;
+	SimConfig->MaxActiveVehicles = 16;
+	SimConfig->bSpawnInitialWaveOnStart = true;
+
+	FString Error;
+	TestTrue(TEXT("InitializeSimulationRuntime succeeds with zero AMassSpawner"),
+		Fixture.Traffic->InitializeSimulationRuntime(SimConfig, Error));
+	TestTrue(TEXT("TrafficSim reports configured"), Fixture.Traffic->IsManagedSimulationConfigured());
+	TestEqual(TEXT("ManagedSpawnSources finds all 4 perimeter incoming lanes"),
+		Fixture.Traffic->GetManagedSpawnSourceCount(), 4);
+	TestTrue(TEXT("Intersection signal plan activated automatically"),
+		Fixture.Lights->ActiveSignalPlans.Contains(0));
+
+	auto CollectVehicles = [&Fixture]() -> TArray<TPair<int32, float>>
+	{
+		TArray<TPair<int32, float>> Snapshot;
+		FMassEntityManager& EM = Fixture.Entities->GetMutableEntityManager();
+		FMassEntityQuery Query;
+		Query.AddRequirement<FMassVehicleMovementFragment>(EMassFragmentAccess::ReadOnly);
+		FMassExecutionContext Context(EM, 0.0f, false);
+		Query.ForEachEntityChunk(EM, Context, [&Snapshot](FMassExecutionContext& Chunk)
+		{
+			const TConstArrayView<FMassVehicleMovementFragment> Frags = Chunk.GetFragmentView<FMassVehicleMovementFragment>();
+			for (int32 i = 0; i < Chunk.GetNumEntities(); ++i)
+			{
+				Snapshot.Add(TPair<int32, float>(Frags[i].LaneLocation.LaneHandle.Index, Frags[i].CruiseSpeed));
+			}
+		});
+		Snapshot.Sort([](const TPair<int32, float>& A, const TPair<int32, float>& B)
+		{
+			return A.Key < B.Key;
+		});
+		return Snapshot;
+	};
+
+	TestTrue(TEXT("First StartManagedSimulation succeeds"), Fixture.Traffic->StartManagedSimulation(Error));
+	TestTrue(TEXT("Simulation state is running"), Fixture.Traffic->IsManagedSimulationRunning());
+	const TArray<TPair<int32, float>> FirstRun = CollectVehicles();
+	TestEqual(TEXT("Initial wave spawns 4 vehicles across 4 perimeter lanes"), FirstRun.Num(), 4);
+
+	Fixture.Traffic->StopManagedSimulation(true);
+	TestFalse(TEXT("Simulation state stopped"), Fixture.Traffic->IsManagedSimulationRunning());
+	TestEqual(TEXT("StopManagedSimulation clears all vehicles"), CollectVehicles().Num(), 0);
+
+	TestTrue(TEXT("Second StartManagedSimulation succeeds"), Fixture.Traffic->StartManagedSimulation(Error));
+	const TArray<TPair<int32, float>> SecondRun = CollectVehicles();
+	TestEqual(TEXT("Second run spawns exact same count"), SecondRun.Num(), FirstRun.Num());
+	if (SecondRun.Num() == FirstRun.Num())
+	{
+		for (int32 Idx = 0; Idx < FirstRun.Num(); ++Idx)
+		{
+			TestEqual(TEXT("Deterministic vehicle lane matches across restarts"), SecondRun[Idx].Key, FirstRun[Idx].Key);
+			TestEqual(TEXT("Deterministic vehicle cruise speed matches across restarts"), SecondRun[Idx].Value, FirstRun[Idx].Value);
+		}
+	}
+	Fixture.Traffic->StopManagedSimulation(true);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTrafficSimManagedSignalAllowsDraftPublishTest,
+	"TrafficSim.SignalPerceptionP0.ManagedSignalPlanAllowsRoadDraftPublish",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FTrafficSimManagedSignalAllowsDraftPublishTest::RunTest(const FString& Parameters)
+{
+	FManagedBootstrapTestFixture Fixture;
+	if (!Fixture.Initialize(*this))
+	{
+		return false;
+	}
+
+	FZoneGraphTagFilter EmptyFilter;
+	const int32 Activated = Fixture.Lights->EnsureAllIntersectionsSignalPlansActive(EmptyFilter);
+	TestTrue(TEXT("EnsureAllIntersectionsSignalPlansActive activates intersection zone"), Activated >= 1);
+	TestFalse(TEXT("Managed ActiveSignalPlans are rebindable and not treated as legacy blockers"),
+		Fixture.Lights->HasLegacyUnrebindableSignalBindings());
+
+	TestTrue(TEXT("Enter draft editing succeeds without AMassSpawner"),
+		Fixture.EditControl->RequestEnterDraftEditing());
+	Fixture.Simulation->GetOnProcessingPhaseFinished(EMassProcessingPhase::FrameEnd).Broadcast(0.016f);
+	TestEqual(TEXT("Edit control enters DraftEditing"), Fixture.EditControl->Phase, ERoadTrafficEditPhase::DraftEditing);
+
+	FString PublishError;
+	TestTrue(TEXT("CanPublishDraft allows publishing when only managed SignalPlan is active"),
+		Fixture.EditControl->CanPublishDraft(Fixture.Data, PublishError));
+
+	Fixture.Lights->CrossPhaseLaneInfor.Add(TEXT("LegacyPhase"), FPhaseLanes());
+	TestFalse(TEXT("CanPublishDraft still blocks legacy CrossPhaseLaneInfor bindings"),
+		Fixture.EditControl->CanPublishDraft(Fixture.Data, PublishError));
+	Fixture.Lights->CrossPhaseLaneInfor.Remove(TEXT("LegacyPhase"));
 	return true;
 }
 

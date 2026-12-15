@@ -132,8 +132,7 @@ bool URoadTrafficEditSubsystem::CanPublishDraft(const AZoneGraphData* Data, FStr
 		Error = TEXT("导航实体仍在使用活动车道，无法替换路网。");
 		return false;
 	}
-	if (SignalQuery.HasMatchingEntities(Entities) || (Lights && (!Lights->CrossPhaseLaneInfor.IsEmpty()
-		|| !Lights->IntersectionDatas.IsEmpty() || !Lights->CrossEntityHandleMap.IsEmpty())))
+	if (SignalQuery.HasMatchingEntities(Entities) || (Lights && Lights->HasLegacyUnrebindableSignalBindings()))
 	{
 		Error = TEXT("信号控制仍绑定旧车道，当前无法应用，请保留草稿。");
 		return false;
@@ -168,6 +167,39 @@ bool URoadTrafficEditSubsystem::RequestEnterDraftEditing()
 	TrafficSim->SuspendTrafficSpawning();
 	SetPhase(ERoadTrafficEditPhase::Preparing, FString());
 	return Phase == ERoadTrafficEditPhase::Preparing || Phase == ERoadTrafficEditPhase::DraftEditing;
+}
+
+bool URoadTrafficEditSubsystem::ExitDraftEditingForSimulation(FString& OutError)
+{
+	OutError.Reset();
+	if (!IsInGameThread())
+	{
+		OutError = TEXT("退出编辑态必须在游戏线程执行。");
+		return false;
+	}
+
+	UTrafficSimSubsystem* Subsystem = TrafficSim.Get();
+	if (Phase == ERoadTrafficEditPhase::Unmanaged)
+	{
+		if (Subsystem)
+		{
+			Subsystem->ResumeTrafficSpawning();
+		}
+		return true;
+	}
+	if (Phase == ERoadTrafficEditPhase::DraftEditing)
+	{
+		TargetData.Reset();
+		if (Subsystem)
+		{
+			Subsystem->ResumeTrafficSpawning();
+		}
+		SetPhase(ERoadTrafficEditPhase::Unmanaged, FString());
+		return true;
+	}
+
+	OutError = LastError.IsEmpty() ? TEXT("当前处于受阻或清理过渡期，无法切换到运行态。") : LastError;
+	return false;
 }
 
 bool URoadTrafficEditSubsystem::RemoveManagedTraffic(FString& OutError)
