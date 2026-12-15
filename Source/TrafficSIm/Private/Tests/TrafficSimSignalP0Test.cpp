@@ -1087,6 +1087,16 @@ bool FTrafficSimProceduralYellowLampTest::RunTest(const FString& Parameters)
 		Bindings[0].CurrentVisualState, EProceduralSignalVisualState::YellowFull);
 	TestEqual(TEXT("Yellow clearance syncs side 1 lamp to YellowFull"),
 		Bindings[1].CurrentVisualState, EProceduralSignalVisualState::YellowFull);
+
+	float R = 0.f, Y = 0.f, G = 0.f;
+	FCNRoadFacilityAssembler::EncodeSignalHeadLensMask(EProceduralSignalVisualState::RedStraightArrow, R, Y, G);
+	TestTrue(TEXT("Red encodes (1,0,0)"), R == 1.f && Y == 0.f && G == 0.f);
+	FCNRoadFacilityAssembler::EncodeSignalHeadLensMask(EProceduralSignalVisualState::YellowFull, R, Y, G);
+	TestTrue(TEXT("Yellow encodes (0,1,0)"), R == 0.f && Y == 1.f && G == 0.f);
+	FCNRoadFacilityAssembler::EncodeSignalHeadLensMask(EProceduralSignalVisualState::GreenLeftArrow, R, Y, G);
+	TestTrue(TEXT("Green encodes (0,0,1)"), R == 0.f && Y == 0.f && G == 1.f);
+	FCNRoadFacilityAssembler::EncodeSignalHeadLensMask(EProceduralSignalVisualState::Off, R, Y, G);
+	TestTrue(TEXT("Off encodes (0,0,0)"), R == 0.f && Y == 0.f && G == 0.f);
 	return true;
 }
 

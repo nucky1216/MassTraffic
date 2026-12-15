@@ -23,6 +23,12 @@ static TAutoConsoleVariable<int32> CVarMedianFenceEnable(
 	TEXT("中央白蓝隔离护栏联动开关 (1=启用, 0=禁用)"),
 	ECVF_Default);
 
+static TAutoConsoleVariable<int32> CVarDebugSignalIndicator(
+	TEXT("r.Traffic.RoadProcedural.DebugSignalIndicator"),
+	0,
+	TEXT("是否显示信号灯下方调试箭头牌（0=隐藏仅联动上方3D灯组，1=显示调试箭头牌）"),
+	ECVF_Default);
+
 namespace
 {
 	UInstancedStaticMeshComponent* EnsureFacilityISM(
@@ -210,12 +216,13 @@ void FCNRoadFacilityAssembler::EnsureComponents(
 	EnsureFacilityISM(Owner, RootComp, InOutSet.CameraStrobeISM, Fac.Camera_StrobeLight.Get(), -1, nullptr, 0, false, false, InOutAllGeneratedComponents);
 	EnsureFacilityISM(Owner, RootComp, InOutSet.CameraDomePTZISM, Fac.Camera_DomePTZ.Get(), -1, nullptr, 0, false, false, InOutAllGeneratedComponents);
 
-	// 信号灯与自发光灯盘图集指示器（NoCollision & 无阴影）
+	// 信号灯与自发光灯盘图集指示器（NoCollision & 无阴影；主灯组 4 个 CustomData 槽位：[0]=红,[1]=黄,[2]=绿,[3]=语义编码）
 	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalCantileverPoleISM, Fac.SignalCantileverPole_6m.Get(), -1, nullptr, 0, true, true, InOutAllGeneratedComponents);
 	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalAuxPoleISM, Fac.SignalAuxPole_3m5.Get(), -1, nullptr, 0, true, true, InOutAllGeneratedComponents);
-	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalVehHeadISM, Fac.SignalVehHead_Horiz3.Get(), -1, nullptr, 0, false, false, InOutAllGeneratedComponents);
-	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalPedHeadISM, Fac.SignalPedHead_Vert2.Get(), -1, nullptr, 0, false, false, InOutAllGeneratedComponents);
+	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalVehHeadISM, Fac.SignalVehHead_Horiz3.Get(), -1, nullptr, 4, false, false, InOutAllGeneratedComponents);
+	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalPedHeadISM, Fac.SignalPedHead_Vert2.Get(), -1, nullptr, 4, false, false, InOutAllGeneratedComponents);
 	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalLensIndicatorISM, Style->SurfaceMarkings.LaneNumberQuad.Get(), 0, Fac.SignalLensMaterial.Get(), 4, false, false, InOutAllGeneratedComponents);
+	UpdateDebugSignalIndicatorVisibility(InOutSet, false);
 
 	// 路侧标志牌: Material Slot 0 是正面 Atlas 面片
 	EnsureFacilityISM(Owner, RootComp, InOutSet.RoadsideSignPoleISM, Fac.RoadsideSignPole_2m8.Get(), -1, nullptr, 0, true, true, InOutAllGeneratedComponents);
@@ -517,6 +524,16 @@ void FCNRoadFacilityAssembler::RebuildFacilities(
 							? EProceduralSignalVisualState::RedLeftArrow
 							: EProceduralSignalVisualState::GreenStraightArrow;
 
+						float RedMask = 0.0f;
+						float YellowMask = 0.0f;
+						float GreenMask = 0.0f;
+						EncodeSignalHeadLensMask(InitialPreviewState, RedMask, YellowMask, GreenMask);
+						const float AtlasCell = static_cast<float>(MapSignalStateToAtlasIndex(InitialPreviewState));
+						InOutSet.SignalVehHeadISM->SetCustomData(
+							HeadIdx,
+							{ RedMask, YellowMask, GreenMask, AtlasCell },
+							false);
+
 						int32 LensIdx = INDEX_NONE;
 						if (InOutSet.SignalLensIndicatorISM)
 						{
@@ -524,7 +541,7 @@ void FCNRoadFacilityAssembler::RebuildFacilities(
 							LensIdx = InOutSet.SignalLensIndicatorISM->AddInstance(FTransform(LensRot, LensPos, LensScale), true);
 							InOutSet.SignalLensIndicatorISM->SetCustomData(
 								LensIdx,
-								{ static_cast<float>(MapSignalStateToAtlasIndex(InitialPreviewState)), 1.0f, 1.0f, 1.0f },
+								{ AtlasCell, 1.0f, 1.0f, 1.0f },
 								false);
 						}
 
@@ -561,7 +578,8 @@ void FCNRoadFacilityAssembler::RebuildFacilities(
 					if (InOutSet.SignalPedHeadISM)
 					{
 						const FQuat PedRot = FRotationMatrix::MakeFromXZ(-TravelRight, Up).ToQuat();
-						InOutSet.SignalPedHeadISM->AddInstance(FTransform(PedRot, AuxPos + FVector(0.0f, 0.0f, 305.0f), FVector::OneVector), true);
+						const int32 PedIdx = InOutSet.SignalPedHeadISM->AddInstance(FTransform(PedRot, AuxPos + FVector(0.0f, 0.0f, 305.0f), FVector::OneVector), true);
+						InOutSet.SignalPedHeadISM->SetCustomData(PedIdx, { 1.0f, 0.0f, 0.0f, 0.0f }, false);
 						++OutStats.SignalHeadCount;
 					}
 				}
@@ -621,6 +639,61 @@ void FCNRoadFacilityAssembler::RebuildFacilities(
 			}
 		}
 	}
+
+	UpdateDebugSignalIndicatorVisibility(InOutSet, false);
+}
+
+void FCNRoadFacilityAssembler::EncodeSignalHeadLensMask(
+	const EProceduralSignalVisualState State,
+	float& OutRed,
+	float& OutYellow,
+	float& OutGreen)
+{
+	OutRed = 0.0f;
+	OutYellow = 0.0f;
+	OutGreen = 0.0f;
+
+	switch (State)
+	{
+	case EProceduralSignalVisualState::RedFull:
+	case EProceduralSignalVisualState::RedStraightArrow:
+	case EProceduralSignalVisualState::RedLeftArrow:
+	case EProceduralSignalVisualState::PedRed:
+		OutRed = 1.0f;
+		break;
+
+	case EProceduralSignalVisualState::YellowFull:
+		OutYellow = 1.0f;
+		break;
+
+	case EProceduralSignalVisualState::GreenFull:
+	case EProceduralSignalVisualState::GreenStraightArrow:
+	case EProceduralSignalVisualState::GreenLeftArrow:
+	case EProceduralSignalVisualState::GreenRightArrow:
+	case EProceduralSignalVisualState::GreenUTurn:
+	case EProceduralSignalVisualState::PedGreen:
+		OutGreen = 1.0f;
+		break;
+
+	case EProceduralSignalVisualState::Off:
+	default:
+		break;
+	}
+}
+
+void FCNRoadFacilityAssembler::UpdateDebugSignalIndicatorVisibility(
+	FCNRoadFacilityISMSet& InOutSet,
+	const bool bForceShow)
+{
+	UInstancedStaticMeshComponent* LensISM = InOutSet.SignalLensIndicatorISM.Get();
+	if (!IsValid(LensISM))
+	{
+		return;
+	}
+
+	const bool bShow = bForceShow || (CVarDebugSignalIndicator.GetValueOnGameThread() != 0);
+	LensISM->SetVisibility(bShow, false);
+	LensISM->SetHiddenInGame(!bShow, false);
 }
 
 void FCNRoadFacilityAssembler::ApplySignalHeadVisualState(
@@ -630,11 +703,26 @@ void FCNRoadFacilityAssembler::ApplySignalHeadVisualState(
 	const bool bMarkRenderStateDirty)
 {
 	InOutBinding.CurrentVisualState = NewState;
+	const float AtlasCell = static_cast<float>(MapSignalStateToAtlasIndex(NewState));
+
+	UInstancedStaticMeshComponent* HeadISM = InOutSet.SignalVehHeadISM.Get();
+	if (IsValid(HeadISM) && InOutBinding.HeadInstanceIndex != INDEX_NONE
+		&& InOutBinding.HeadInstanceIndex < HeadISM->GetInstanceCount())
+	{
+		float RedMask = 0.0f;
+		float YellowMask = 0.0f;
+		float GreenMask = 0.0f;
+		EncodeSignalHeadLensMask(NewState, RedMask, YellowMask, GreenMask);
+		HeadISM->SetCustomData(
+			InOutBinding.HeadInstanceIndex,
+			{ RedMask, YellowMask, GreenMask, AtlasCell },
+			bMarkRenderStateDirty);
+	}
+
 	UInstancedStaticMeshComponent* LensISM = InOutSet.SignalLensIndicatorISM.Get();
 	if (IsValid(LensISM) && InOutBinding.LensIndicatorInstanceIndex != INDEX_NONE
 		&& InOutBinding.LensIndicatorInstanceIndex < LensISM->GetInstanceCount())
 	{
-		const float AtlasCell = static_cast<float>(MapSignalStateToAtlasIndex(NewState));
 		LensISM->SetCustomData(InOutBinding.LensIndicatorInstanceIndex, { AtlasCell, 1.0f, 1.0f, 1.0f }, bMarkRenderStateDirty);
 	}
 }
@@ -645,6 +733,7 @@ int32 FCNRoadFacilityAssembler::SyncTrafficLightVisualStates(
 	TArray<FProceduralSignalHeadBinding>& InOutBindings)
 {
 	int32 UpdatedCount = 0;
+	UInstancedStaticMeshComponent* HeadISM = InOutSet.SignalVehHeadISM.Get();
 	UInstancedStaticMeshComponent* LensISM = InOutSet.SignalLensIndicatorISM.Get();
 
 	for (int32 i = 0; i < InOutBindings.Num(); ++i)
@@ -785,9 +874,16 @@ int32 FCNRoadFacilityAssembler::SyncTrafficLightVisualStates(
 		}
 	}
 
-	if (IsValid(LensISM) && UpdatedCount > 0)
+	if (UpdatedCount > 0)
 	{
-		LensISM->MarkRenderStateDirty();
+		if (IsValid(HeadISM))
+		{
+			HeadISM->MarkRenderStateDirty();
+		}
+		if (IsValid(LensISM))
+		{
+			LensISM->MarkRenderStateDirty();
+		}
 	}
 	return UpdatedCount;
 }

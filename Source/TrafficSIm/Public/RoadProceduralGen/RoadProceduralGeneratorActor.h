@@ -45,6 +45,9 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RoadProcedural|Editor", meta = (DisplayName = "编辑器实时预览"))
 	bool bPreviewInEditor = true;
 
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RoadProcedural|Debug", meta = (DisplayName = "显示信号灯下方调试箭头牌"))
+	bool bShowDebugSignalIndicator = false;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "RoadProcedural|District", meta = (DisplayName = "启用L4沿路建筑与街景生成"))
 	bool bEnableRoadsideDistrict = true;
 
@@ -99,6 +102,9 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadProcedural", meta = (DisplayName = "同步信号灯自发光状态"))
 	int32 SyncTrafficLightVisualStates();
+
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadProcedural|Debug", meta = (DisplayName = "切换信号灯下方调试箭头牌可见性"))
+	void SetDebugSignalIndicatorVisible(bool bVisible);
 
 	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadProcedural", meta = (DisplayName = "全局开关等待热力图"))
 	void SetGlobalWaitHeatmapEnabled(bool bEnabled);

@@ -32,6 +32,7 @@ URoadProceduralAssetsBuilderCommandlet::URoadProceduralAssetsBuilderCommandlet()
 #include "Materials/MaterialExpressionTime.h"
 #include "Materials/MaterialExpressionWorldPosition.h"
 #include "Materials/MaterialInstanceConstant.h"
+#include "Misc/CommandLine.h"
 #include "Misc/PackageName.h"
 #include "Misc/Paths.h"
 #include "RoadProceduralGen/RoadMarkingCPDDriver.h"
@@ -814,12 +815,22 @@ namespace
 		const TCHAR* AssetObjectPath,
 		const FLinearColor& LensColor,
 		const float EmissiveMult,
+		const int32 CustomDataChannelIndex,
+		const float DefaultActiveValue,
 		FString& OutError)
 	{
 		UMaterial* Mat = LoadObject<UMaterial>(nullptr, AssetObjectPath);
 		if (!Mat)
 		{
-			return true;
+			OutError = FString::Printf(TEXT("未找到信号灯灯盘材质: %s"), AssetObjectPath);
+			return false;
+		}
+
+		UClass* PerInstScalarClass = StaticLoadClass(UMaterialExpression::StaticClass(), nullptr, TEXT("/Script/Engine.MaterialExpressionPerInstanceCustomData"));
+		if (!PerInstScalarClass)
+		{
+			OutError = TEXT("无法加载 UMaterialExpressionPerInstanceCustomData");
+			return false;
 		}
 
 		ResetExistingMaterialGraph(Mat);
@@ -828,6 +839,23 @@ namespace
 		Mat->bUsedWithStaticLighting = true;
 
 		auto* TexCoord = AddMatExpr<UMaterialExpressionTextureCoordinate>(Mat, -520, -40);
+		UMaterialExpression* ActiveMaskExpr = NewObject<UMaterialExpression>(Mat, PerInstScalarClass);
+		ActiveMaskExpr->MaterialExpressionEditorX = -520;
+		ActiveMaskExpr->MaterialExpressionEditorY = 120;
+		if (FProperty* Prop = PerInstScalarClass->FindPropertyByName(TEXT("DataIndex")))
+		{
+			CastFieldChecked<FNumericProperty>(Prop)->SetIntPropertyValue(
+				Prop->ContainerPtrToValuePtr<void>(ActiveMaskExpr),
+				static_cast<uint64>(CustomDataChannelIndex));
+		}
+		if (FProperty* Prop = PerInstScalarClass->FindPropertyByName(TEXT("ConstDefaultValue")))
+		{
+			CastFieldChecked<FFloatProperty>(Prop)->SetFloatingPointPropertyValue(
+				Prop->ContainerPtrToValuePtr<void>(ActiveMaskExpr),
+				static_cast<double>(DefaultActiveValue));
+		}
+		Mat->GetExpressionCollection().AddExpression(ActiveMaskExpr);
+
 		auto* Custom = AddMatExpr<UMaterialExpressionCustom>(Mat, -220, -40);
 		Custom->Description = TEXT("CNTrafficSignalLEDLens");
 		Custom->OutputType = CMOT_Float3;
@@ -843,14 +871,21 @@ namespace
 		UVIn.InputName = TEXT("UV");
 		UVIn.Input.Connect(0, TexCoord);
 
+		FCustomInput& ActiveIn = Custom->Inputs.AddDefaulted_GetRef();
+		ActiveIn.InputName = TEXT("ActiveMask");
+		ActiveIn.Input.Connect(0, ActiveMaskExpr);
+
 		Custom->Code = FString::Printf(
 			TEXT("float3 c = float3(%.4f, %.4f, %.4f);\n"
+			"float active = saturate(ActiveMask);\n"
 			"float2 g = frac(UV * 16.0) - 0.5;\n"
 			"float dotMask = smoothstep(0.46, 0.18, length(g));\n"
 			"float ledBoost = lerp(0.55, 1.35, dotMask);\n"
-			"OutRoughness = 0.14;\n"
-			"OutEmissive = c * (%.2f * ledBoost);\n"
-			"return c * 0.16;"),
+			"float3 offBase = c * 0.03 + float3(0.015, 0.015, 0.018);\n"
+			"float3 onBase = c * 0.22;\n"
+			"OutRoughness = lerp(0.28, 0.12, active);\n"
+			"OutEmissive = c * (%.2f * ledBoost * active);\n"
+			"return lerp(offBase, onBase, active);"),
 			LensColor.R, LensColor.G, LensColor.B,
 			EmissiveMult);
 
@@ -860,6 +895,15 @@ namespace
 		EditorData->EmissiveColor.Connect(2, Custom);
 
 		return CompileAndSaveMaterial(Mat, OutError);
+	}
+
+	bool UpgradeAllTrafficSignalLensMaterials(FString& OutError)
+	{
+		return UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Lens_Red.M_TL_Lens_Red"), FLinearColor(1.0f, 0.12f, 0.08f), 5.0f, 0, 1.0f, OutError)
+			&& UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Lens_Yellow.M_TL_Lens_Yellow"), FLinearColor(1.0f, 0.68f, 0.04f), 4.2f, 1, 0.0f, OutError)
+			&& UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Lens_Green.M_TL_Lens_Green"), FLinearColor(0.08f, 0.94f, 0.38f), 5.0f, 2, 0.0f, OutError)
+			&& UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Ped_Red.M_TL_Ped_Red"), FLinearColor(1.0f, 0.12f, 0.08f), 3.5f, 0, 1.0f, OutError)
+			&& UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Ped_Green.M_TL_Ped_Green"), FLinearColor(0.08f, 0.94f, 0.38f), 3.5f, 2, 0.0f, OutError);
 	}
 
 	void RepairMeterScaleStaticMeshesInDirs(TConstArrayView<const TCHAR*> MeshDirs, TArray<FString>& OutErrors)
@@ -1288,6 +1332,16 @@ int32 URoadProceduralAssetsBuilderCommandlet::Main(const FString& Params)
 	UE_LOG(LogRoadProceduralGen, Log, TEXT("=== Phase 0: 开始生成程序化道路材质与默认样式 DataAsset ==="));
 
 	FString BuildErr;
+	if (Params.Contains(TEXT("OnlySignalLensMaterials")) || FParse::Param(FCommandLine::Get(), TEXT("OnlySignalLensMaterials")))
+	{
+		if (!UpgradeAllTrafficSignalLensMaterials(BuildErr))
+		{
+			UE_LOG(LogRoadProceduralGen, Error, TEXT("信号灯灯盘材质升级失败: %s"), *BuildErr);
+			return 1;
+		}
+		UE_LOG(LogRoadProceduralGen, Log, TEXT("=== OnlySignalLensMaterials 完成：5 个信号灯灯盘材质已保存 ==="));
+		return 0;
+	}
 	if (FParse::Param(*Params, TEXT("OnlySignalGrid")))
 	{
 		TArray<FString> MatErrors;
@@ -1425,12 +1479,8 @@ int32 URoadProceduralAssetsBuilderCommandlet::Main(const FString& Params)
 		200.0f,
 		BuildErr);
 
-	// 信号灯红/黄/绿与行人灯盘真自发光材质升级（含 bUsedWithInstancedStaticMeshes=true）
-	UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Lens_Red.M_TL_Lens_Red"), FLinearColor(1.0f, 0.12f, 0.08f), 4.5f, BuildErr);
-	UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Lens_Yellow.M_TL_Lens_Yellow"), FLinearColor(1.0f, 0.68f, 0.04f), 3.6f, BuildErr);
-	UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Lens_Green.M_TL_Lens_Green"), FLinearColor(0.08f, 0.94f, 0.38f), 4.5f, BuildErr);
-	UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Ped_Red.M_TL_Ped_Red"), FLinearColor(1.0f, 0.12f, 0.08f), 3.5f, BuildErr);
-	UpgradeTrafficSignalLensMaterial(TEXT("/Game/Blender2UE/TrafficLightKit/Meshes/M_TL_Ped_Green.M_TL_Ped_Green"), FLinearColor(0.08f, 0.94f, 0.38f), 3.5f, BuildErr);
+	// 信号灯红/黄/绿与行人灯盘真自发光材质升级（含 PerInstanceCustomData 与 bUsedWithInstancedStaticMeshes=true）
+	UpgradeAllTrafficSignalLensMaterials(BuildErr);
 
 	const TCHAR* AllKitMeshDirs[] = {
 		TEXT("/Game/Blender2UE/RoadKit/Meshes"),

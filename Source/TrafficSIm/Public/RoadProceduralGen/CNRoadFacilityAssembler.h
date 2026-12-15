@@ -60,14 +60,26 @@ public:
 		FCNRoadFacilityStats& OutStats,
 		TArray<FProceduralSignalHeadBinding>& OutSignalBindings);
 
-	/** 手动更新单个程序化信号灯的灯盘自发光状态。 */
+	/** 将信号灯语义状态编码为 3D 灯盘三通道点亮掩码（Channel0=红, Channel1=黄, Channel2=绿）。 */
+	static void EncodeSignalHeadLensMask(
+		EProceduralSignalVisualState State,
+		float& OutRed,
+		float& OutYellow,
+		float& OutGreen);
+
+	/** 控制下方调试箭头指示牌（SignalLensIndicatorISM）可见性。 */
+	static void UpdateDebugSignalIndicatorVisibility(
+		FCNRoadFacilityISMSet& InOutSet,
+		bool bForceShow = false);
+
+	/** 手动更新单个程序化信号灯的灯盘自发光状态（主驱上方 3D 信号灯组，同步维护下方调试牌）。 */
 	static void ApplySignalHeadVisualState(
 		FCNRoadFacilityISMSet& InOutSet,
 		FProceduralSignalHeadBinding& InOutBinding,
 		EProceduralSignalVisualState NewState,
 		bool bMarkRenderStateDirty = true);
 
-	/** 从 UTrafficLightSubsystem 读取各路口 OpenLanes 并批量刷新信号灯自发光面片。 */
+	/** 从 UTrafficLightSubsystem 读取各路口 OpenLanes 并批量刷新上方 3D 信号灯组与可选调试牌。 */
 	static int32 SyncTrafficLightVisualStates(
 		const UTrafficLightSubsystem* LightSubsystem,
 		FCNRoadFacilityISMSet& InOutSet,

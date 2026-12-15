@@ -407,6 +407,12 @@ bool ARoadProceduralGeneratorActor::RebuildFromSnapshots(TConstArrayView<FZoneSh
 		LastFacilityStats,
 		SignalBindings);
 
+	FCNRoadFacilityAssembler::UpdateDebugSignalIndicatorVisibility(FacilityISMSet, bShowDebugSignalIndicator);
+	if (GetWorld() && GetWorld()->IsGameWorld())
+	{
+		SyncTrafficLightVisualStates();
+	}
+
 	// L4 两层确定性 Seed 沿路建筑与街景拼装
 	RebuildRoadsideDistrict();
 
@@ -571,6 +577,12 @@ bool ARoadProceduralGeneratorActor::SyncMarkingsAndFacilitiesFromSnapshots(TCons
 		LastFacilityStats,
 		SignalBindings);
 
+	FCNRoadFacilityAssembler::UpdateDebugSignalIndicatorVisibility(FacilityISMSet, bShowDebugSignalIndicator);
+	if (GetWorld() && GetWorld()->IsGameWorld())
+	{
+		SyncTrafficLightVisualStates();
+	}
+
 	return true;
 }
 
@@ -700,9 +712,16 @@ void ARoadProceduralGeneratorActor::SetVisualMode(const ERoadProceduralVisualMod
 
 int32 ARoadProceduralGeneratorActor::SyncTrafficLightVisualStates()
 {
+	FCNRoadFacilityAssembler::UpdateDebugSignalIndicatorVisibility(FacilityISMSet, bShowDebugSignalIndicator);
 	const UWorld* World = GetWorld();
 	const UTrafficLightSubsystem* LightSub = World ? World->GetSubsystem<UTrafficLightSubsystem>() : nullptr;
 	return FCNRoadFacilityAssembler::SyncTrafficLightVisualStates(LightSub, FacilityISMSet, SignalBindings);
+}
+
+void ARoadProceduralGeneratorActor::SetDebugSignalIndicatorVisible(const bool bVisible)
+{
+	bShowDebugSignalIndicator = bVisible;
+	FCNRoadFacilityAssembler::UpdateDebugSignalIndicatorVisibility(FacilityISMSet, bShowDebugSignalIndicator);
 }
 
 void ARoadProceduralGeneratorActor::HandleIntersectionSignalStateChanged(int32 /*ZoneIndex*/)

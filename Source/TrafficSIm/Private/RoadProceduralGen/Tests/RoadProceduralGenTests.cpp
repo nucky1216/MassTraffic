@@ -3,6 +3,8 @@
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/SplineMeshComponent.h"
 #include "Engine/World.h"
+#include "Materials/Material.h"
+#include "Materials/MaterialExpression.h"
 #include "Materials/MaterialInstanceConstant.h"
 #include "Materials/MaterialInterface.h"
 #include "ProceduralMeshComponent.h"
@@ -736,11 +738,27 @@ bool FRoadProceduralSignalStateAndHeatmapSyncTest::RunTest(const FString& Parame
 	ZGData->GetStorageMutable() = MoveTemp(BuiltStorage);
 
 	TestTrue(TEXT("程序化道路重建成功"), GenActor->RebuildProceduralRoads());
-	TestTrue(TEXT("应产出带 LensIndicator 的信号灯语义绑定记录"),
+	UInstancedStaticMeshComponent* HeadISM = GenActor->GetCNFacilityISMSet().SignalVehHeadISM.Get();
+	UInstancedStaticMeshComponent* LensISM = GenActor->GetCNFacilityISMSet().SignalLensIndicatorISM.Get();
+	TestTrue(TEXT("应产出带 SignalVehHeadISM 与 LensIndicator 的信号灯语义绑定记录"),
 		GenActor->GetSignalHeadBindings().Num() >= 2
-		&& IsValid(GenActor->GetCNFacilityISMSet().SignalLensIndicatorISM.Get()));
+		&& IsValid(HeadISM)
+		&& IsValid(LensISM));
+	if (HeadISM)
+	{
+		TestEqual(TEXT("上方 SignalVehHeadISM 应分配 4 个 CustomData 通道"), HeadISM->NumCustomDataFloats, 4);
+	}
+	if (LensISM)
+	{
+		TestFalse(TEXT("下方调试箭头牌默认应隐藏 (Visibility=false)"), LensISM->IsVisible());
+		TestTrue(TEXT("下方调试箭头牌默认应在运行中隐藏 (bHiddenInGame=true)"), LensISM->bHiddenInGame);
+		GenActor->SetDebugSignalIndicatorVisible(true);
+		TestTrue(TEXT("开启调试开关后下方箭头牌应可见"), LensISM->IsVisible() && !LensISM->bHiddenInGame);
+		GenActor->SetDebugSignalIndicatorVisible(false);
+		TestTrue(TEXT("关闭调试开关后下方箭头牌应恢复隐藏"), !LensISM->IsVisible() && LensISM->bHiddenInGame);
+	}
 
-	// 1. 信号灯子系统与自发光灯盘同步验证
+	// 1. 信号灯子系统与上方 3D 灯组/调试面片同步验证
 	UTrafficSimSubsystem* SimSub = TestWorld->GetSubsystem<UTrafficSimSubsystem>();
 	UTrafficLightSubsystem* LightSub = TestWorld->GetSubsystem<UTrafficLightSubsystem>();
 	if (TestNotNull(TEXT("TrafficSimSubsystem 有效"), SimSub) && TestNotNull(TEXT("TrafficLightSubsystem 有效"), LightSub))
@@ -756,12 +774,18 @@ bool FRoadProceduralSignalStateAndHeatmapSyncTest::RunTest(const FString& Parame
 
 		bool bFoundGreenStraight = false;
 		bool bFoundRedLeft = false;
-		UInstancedStaticMeshComponent* LensISM = GenActor->GetCNFacilityISMSet().SignalLensIndicatorISM.Get();
 		for (const FProceduralSignalHeadBinding& Bind : GenActor->GetSignalHeadBindings())
 		{
 			if (Bind.IntersectionZoneIndex == 0 && Bind.EntryId == 0 && Bind.SignalTurnType == ETurnType::Straight)
 			{
 				bFoundGreenStraight = (Bind.CurrentVisualState == EProceduralSignalVisualState::GreenStraightArrow);
+				const int32 HeadOffset = Bind.HeadInstanceIndex * 4;
+				if (HeadISM && HeadISM->PerInstanceSMCustomData.IsValidIndex(HeadOffset + 2))
+				{
+					TestEqual(TEXT("直行绿灯上方 3D 灯组 Red=0"), FMath::RoundToInt(HeadISM->PerInstanceSMCustomData[HeadOffset + 0]), 0);
+					TestEqual(TEXT("直行绿灯上方 3D 灯组 Yellow=0"), FMath::RoundToInt(HeadISM->PerInstanceSMCustomData[HeadOffset + 1]), 0);
+					TestEqual(TEXT("直行绿灯上方 3D 灯组 Green=1"), FMath::RoundToInt(HeadISM->PerInstanceSMCustomData[HeadOffset + 2]), 1);
+				}
 				const int32 DataOffset = Bind.LensIndicatorInstanceIndex * 4;
 				if (LensISM && LensISM->PerInstanceSMCustomData.IsValidIndex(DataOffset))
 				{
@@ -772,6 +796,13 @@ bool FRoadProceduralSignalStateAndHeatmapSyncTest::RunTest(const FString& Parame
 			if (Bind.IntersectionZoneIndex == 0 && Bind.EntryId == 0 && Bind.SignalTurnType == ETurnType::LeftTurn)
 			{
 				bFoundRedLeft = (Bind.CurrentVisualState == EProceduralSignalVisualState::RedLeftArrow);
+				const int32 HeadOffset = Bind.HeadInstanceIndex * 4;
+				if (HeadISM && HeadISM->PerInstanceSMCustomData.IsValidIndex(HeadOffset + 2))
+				{
+					TestEqual(TEXT("左转红灯上方 3D 灯组 Red=1"), FMath::RoundToInt(HeadISM->PerInstanceSMCustomData[HeadOffset + 0]), 1);
+					TestEqual(TEXT("左转红灯上方 3D 灯组 Yellow=0"), FMath::RoundToInt(HeadISM->PerInstanceSMCustomData[HeadOffset + 1]), 0);
+					TestEqual(TEXT("左转红灯上方 3D 灯组 Green=0"), FMath::RoundToInt(HeadISM->PerInstanceSMCustomData[HeadOffset + 2]), 0);
+				}
 				const int32 DataOffset = Bind.LensIndicatorInstanceIndex * 4;
 				if (LensISM && LensISM->PerInstanceSMCustomData.IsValidIndex(DataOffset))
 				{
@@ -792,6 +823,13 @@ bool FRoadProceduralSignalStateAndHeatmapSyncTest::RunTest(const FString& Parame
 			if (Bind.IntersectionZoneIndex == 0 && Bind.EntryId == 0 && Bind.SignalTurnType == ETurnType::LeftTurn)
 			{
 				bSwitchedToGreenLeft = (Bind.CurrentVisualState == EProceduralSignalVisualState::GreenLeftArrow);
+				const int32 HeadOffset = Bind.HeadInstanceIndex * 4;
+				if (HeadISM && HeadISM->PerInstanceSMCustomData.IsValidIndex(HeadOffset + 2))
+				{
+					TestEqual(TEXT("切换后左转绿灯上方 3D 灯组 Red=0"), FMath::RoundToInt(HeadISM->PerInstanceSMCustomData[HeadOffset + 0]), 0);
+					TestEqual(TEXT("切换后左转绿灯上方 3D 灯组 Yellow=0"), FMath::RoundToInt(HeadISM->PerInstanceSMCustomData[HeadOffset + 1]), 0);
+					TestEqual(TEXT("切换后左转绿灯上方 3D 灯组 Green=1"), FMath::RoundToInt(HeadISM->PerInstanceSMCustomData[HeadOffset + 2]), 1);
+				}
 			}
 		}
 		TestTrue(TEXT("切换相位后 Entry 0 左转信号灯应同步为 GreenLeftArrow"), bSwitchedToGreenLeft);
@@ -874,6 +912,7 @@ bool FRoadProceduralEditorPreviewAndAssetIntegrityTest::RunTest(const FString& P
 	TestNotNull(TEXT("应存在写实水泥路段材质 MI_Road_Concrete_Param"), ConcreteRoadMIC);
 	TestNotNull(TEXT("应存在写实水泥路口材质 MI_Road_Intersection_Concrete"), ConcreteInterMIC);
 
+	UClass* PerInstScalarClass = StaticLoadClass(UMaterialExpression::StaticClass(), nullptr, TEXT("/Script/Engine.MaterialExpressionPerInstanceCustomData"));
 	const TCHAR* RequiredIsmMats[] = {
 		TEXT("/Game/Blender2UE/RoadKit/Meshes/M_Road_Curb_Concrete.M_Road_Curb_Concrete"),
 		TEXT("/Game/Blender2UE/RoadKit/Meshes/M_Road_Sidewalk_Concrete.M_Road_Sidewalk_Concrete"),
@@ -888,6 +927,19 @@ bool FRoadProceduralEditorPreviewAndAssetIntegrityTest::RunTest(const FString& P
 		{
 			TestTrue(FString::Printf(TEXT("%s 必须启用 bUsedWithInstancedStaticMeshes"), MatPath), Mat->bUsedWithInstancedStaticMeshes);
 			TestTrue(FString::Printf(TEXT("%s 必须启用 bUsedWithSplineMeshes"), MatPath), Mat->bUsedWithSplineMeshes);
+			if (FString(MatPath).Contains(TEXT("M_TL_Lens_")) && PerInstScalarClass)
+			{
+				bool bHasPerInstCustomData = false;
+				for (const TObjectPtr<UMaterialExpression>& Expr : Mat->GetExpressionCollection().Expressions)
+				{
+					if (Expr && Expr->IsA(PerInstScalarClass))
+					{
+						bHasPerInstCustomData = true;
+						break;
+					}
+				}
+				TestTrue(FString::Printf(TEXT("%s 必须包含 MaterialExpressionPerInstanceCustomData 节点以支持三联灯动态点亮"), MatPath), bHasPerInstCustomData);
+			}
 		}
 	}
 
