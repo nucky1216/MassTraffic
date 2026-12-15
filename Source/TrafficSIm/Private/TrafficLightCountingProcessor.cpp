@@ -23,7 +23,7 @@ UTrafficLightCountingProcessor::UTrafficLightCountingProcessor():EntityQuery(*th
 	ExecutionOrder.ExecuteInGroup = FName(TEXT("TrafficSim"));
 	ExecutionOrder.ExecuteBefore.Add(FName(TEXT("SpeedControlProcessor")));
 
-	bAutoRegisterWithProcessingPhases = true;
+	bAutoRegisterWithProcessingPhases = false;
 	bRequiresGameThreadExecution = true;
 }
 
@@ -68,6 +68,7 @@ void UTrafficLightCountingProcessor::Execute(FMassEntityManager& EntityManager, 
 		TrafficLightSubsystem->AdvanceSignalSimTime(DeltaTime);
 		TrafficLightSubsystem->MarkProcessorTickedThisFrame();
 		TrafficLightSubsystem->FlushPendingSignalPlanUpdates(&EntityManager);
+		TrafficLightSubsystem->EvaluateSubsystemDrivenZonesAtCurrentTime();
 	}
 
 	const double SimTime = TrafficLightSubsystem->GetSignalSimTimeSeconds();

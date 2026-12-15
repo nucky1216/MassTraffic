@@ -74,6 +74,8 @@ struct TRAFFICSIM_API FMassVehicleMovementFragment : public FMassFragment
 	float CollisionTimer = 0.0f;
 	bool bYieldingAtConflict = false;
 	float ConflictYieldWaitTime = 0.0f;
+	bool bPendingDestroy = false;
+	bool bDeleteCommandQueued = false;
 	FMassEntityHandle VehicleHandle;
 	float LeftDistance = 0.f;
     FZoneGraphTag LaneSpeedTag;

@@ -21,6 +21,8 @@ class ACesiumGeoreference;
 // Forward declare congestion enum (defined in LaneCongestionAdjustProcessor.h)
 enum class ELaneCongestionMetric : uint8;
 class URoadTrafficEditSubsystem;
+class UMassSimulationSubsystem;
+class UTrafficSimulationStepProcessor;
 
 #include "TrafficSimSubsystem.generated.h"
 
@@ -40,6 +42,10 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnManagedSimulationStateChanged,
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnTrafficCollisionOccurred,
 	const FTrafficCollisionEvent&, CollisionEvent);
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnTrafficSimSpeedChanged,
+	float, EffectiveTimeScale,
+	bool, bIsPaused);
 
 DECLARE_DYNAMIC_DELEGATE_OneParam(FEntityActorReady, AActor*, VeActor);
 
@@ -260,6 +266,38 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "TrafficSim|ZoneGraphQuery")
 	void GetZonesByViewBounds(TArray<FVector> BoundPoints, FZoneGraphTag AnyTag, float Height, TArray<int32>& OutZoneIndices);
 
+	UPROPERTY(BlueprintAssignable, Category = "TrafficSim|Time", meta = (DisplayName = "仿真倍速变化回调"))
+	FOnTrafficSimSpeedChanged OnSimulationSpeedChanged;
+
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|Time", meta = (DisplayName = "设置仿真倍速"))
+	void SetSimulationTimeScale(float NewScale);
+
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|Time", meta = (DisplayName = "获取仿真倍速"))
+	float GetSimulationTimeScale() const { return SimulationTimeScale; }
+
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|Time", meta = (DisplayName = "设置仿真暂停状态"))
+	void SetSimulationPaused(bool bPause);
+
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|Time", meta = (DisplayName = "仿真是否已暂停"))
+	bool IsSimulationPaused() const { return bSimulationPaused; }
+
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|Time", meta = (DisplayName = "切换仿真暂停状态"))
+	void ToggleSimulationPaused();
+
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|Time", meta = (DisplayName = "循环切换仿真倍速"))
+	float CycleSimulationTimeScale();
+
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|Time", meta = (DisplayName = "获取有效仿真倍速"))
+	float GetEffectiveSimulationTimeScale() const { return bSimulationPaused ? 0.0f : SimulationTimeScale; }
+
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|Time", meta = (DisplayName = "重置仿真倍速控制"))
+	void ResetSimulationTimeControl();
+
+	int32 ConsumeFixedSimulationSteps(float RealDeltaSeconds, float FixedStepDt, int32 MaxStepsPerFrame);
+	void StepFixedSimulationFrame(float RealDeltaSeconds);
+	int32 ChooseNextLaneDeterministic(int32 CurLaneIndex, TArray<int32>& NextLanes);
+	float GetLaneSpeedByTagDeterministic(FZoneGraphTagMask LaneTagMask, float& OutMaxSpeed, float& OutMinSpeed, FZoneGraphTag& ZoneLaneTag);
+
 	const UWorld* World = nullptr;
 	const UZoneGraphSubsystem* ZoneGraphSubsystem = nullptr;
 	const FZoneGraphStorage* ZoneGraphStorage = nullptr;
@@ -282,9 +320,8 @@ public:
 private:
 	friend class URoadTrafficEditSubsystem;
 	void SuspendTrafficSpawning();
+	void HandleMassPrePhysicsStart(float DeltaSeconds);
 	void ClearRemovedTrafficState(const TArray<FName>& RemovedVehicleIds);
-	int32 ChooseNextLaneDeterministic(int32 CurLaneIndex, TArray<int32>& NextLanes);
-	float GetLaneSpeedByTagDeterministic(FZoneGraphTagMask LaneTagMask, float& OutMaxSpeed, float& OutMinSpeed, FZoneGraphTag& ZoneLaneTag);
 	int32 PickVehicleTypeIndexDeterministic();
 	float GetCachedVehicleLengthForType(int32 TypeIndex) const;
 	bool TryBuildManagedSpawnSpecForSource(const FTrafficSpawnSource& Source, float ClearanceCm, float InitialSpeedRatio, float YieldProb, FManagedVehicleSpawnSpec& OutSpec);
@@ -293,11 +330,20 @@ private:
 	TAtomic<uint64> TrafficSpawnGeneration{0};
 	bool bManualSim = false;
 	bool bManagedSimulationRunning = false;
+	float SimulationTimeScale = 1.0f;
+	bool bSimulationPaused = false;
+	double FixedStepAccumulator = 0.0;
 	uint64 NextManagedVehicleSerial = 1;
 	FRandomStream ManagedRandomStream;
 	TArray<float> CachedVehicleLengths;
 	TArray<float> CachedVehicleWidths;
 	TSet<uint64> ReportedCollisionEntityPairs;
+
+	FDelegateHandle PrePhysicsPhaseStartHandle;
+	TWeakObjectPtr<UMassSimulationSubsystem> MassSimulationSubsystem;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UTrafficSimulationStepProcessor> StepProcessor = nullptr;
 
 	UPROPERTY(Transient)
 	TObjectPtr<UTrafficSimulationConfig> ActiveSimulationConfig = nullptr;

@@ -31,6 +31,26 @@
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "RoadTrafficEditSubsystem.h"
 #include "VehicleMovementProcessor.h"
+#include "MassSimulationSubsystem.h"
+#include "TrafficSimulationStepProcessor.h"
+
+static TAutoConsoleVariable<int32> CVarTrafficUseFixedStepSubstepping(
+	TEXT("TrafficSim.Time.UseFixedStepSubstepping"),
+	1,
+	TEXT("是否使用固定步长子步驱动倍速仿真 (1=确定性固定步长子步, 0=单步直接乘倍速回退)"),
+	ECVF_Default);
+
+static TAutoConsoleVariable<float> CVarTrafficFixedStepHz(
+	TEXT("TrafficSim.Time.FixedStepHz"),
+	60.0f,
+	TEXT("交通仿真固定逻辑步频 (Hz)，默认 60Hz (StepDt=1/60s)"),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarTrafficMaxSubstepsPerFrame(
+	TEXT("TrafficSim.Time.MaxSubstepsPerFrame"),
+	16,
+	TEXT("单帧允许执行的最大仿真子步数，防止低帧率卡顿引起螺旋积压"),
+	ECVF_Default);
 
 static TAutoConsoleVariable<int32> CVarTrafficManagedSpawningEnable(
 	TEXT("TrafficSim.ManagedSpawn.Enable"),
@@ -129,6 +149,13 @@ void UTrafficSimSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	Super::Initialize(Collection);
 	UE_LOG(LogTrafficSim, Log,TEXT("Subsystem Initializing.."));
 
+	if (UMassSimulationSubsystem* MassSim = Collection.InitializeDependency<UMassSimulationSubsystem>())
+	{
+		MassSimulationSubsystem = MassSim;
+		PrePhysicsPhaseStartHandle = MassSim->GetOnProcessingPhaseStarted(EMassProcessingPhase::PrePhysics)
+			.AddUObject(this, &UTrafficSimSubsystem::HandleMassPrePhysicsStart);
+	}
+
 	//FWorldDelegates::OnPostWorldInitialization.AddUObject(this, &UTrafficSimSubsystem::InitOnPostLoadMap);
 	FWorldDelegates::OnWorldInitializedActors.AddUObject(this, &UTrafficSimSubsystem::InitOnPostLoadMap);
 
@@ -140,6 +167,13 @@ void UTrafficSimSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 void UTrafficSimSubsystem::Deinitialize()
 {
+	if (UMassSimulationSubsystem* MassSim = MassSimulationSubsystem.Get())
+	{
+		MassSim->GetOnProcessingPhaseStarted(EMassProcessingPhase::PrePhysics).Remove(PrePhysicsPhaseStartHandle);
+	}
+	PrePhysicsPhaseStartHandle.Reset();
+	MassSimulationSubsystem.Reset();
+	StepProcessor = nullptr;
 	bManagedSimulationRunning = false;
 	ManagedSpawnSources.Empty();
 	OwnedVehicleConfigTypes.Empty();
@@ -463,6 +497,7 @@ void UTrafficSimSubsystem::FillVehsOnLane(TArray<int32> LaneIndice, TArray<float
 					MovementFrag.SignalWaitTime = 0.0f;
 					MovementFrag.bWaitingForSignal = false;
 					MovementFrag.ConflictYieldWaitTime = 0.0f;
+					MovementFrag.bPendingDestroy = false;
 					MovementFrag.PrevLane = INDEX_NONE;
 					MovementFrag.PrevLaneLength = 0.0f;
 					MovementFrag.bHasVisualTransform = false;
@@ -1910,6 +1945,7 @@ void UTrafficSimSubsystem::SuspendTrafficSpawning()
 {
 	check(IsInGameThread());
 	TrafficSpawnGeneration.Store((TrafficSpawnGeneration.Load() + 2u) | 1u);
+	ResetSimulationTimeControl();
 	if (bManagedSimulationRunning)
 	{
 		bManagedSimulationRunning = false;
@@ -2708,6 +2744,7 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 						MoveFrag->CollisionTimer = 0.0f;
 						MoveFrag->bYieldingAtConflict = false;
 						MoveFrag->ConflictYieldWaitTime = 0.0f;
+						MoveFrag->bPendingDestroy = false;
 						MoveFrag->PrevLane = INDEX_NONE;
 						MoveFrag->PrevLaneLength = 0.0f;
 						MoveFrag->bHasVisualTransform = false;
@@ -2890,6 +2927,7 @@ bool UTrafficSimSubsystem::StartManagedSimulation(FString& OutError)
 	}
 
 	ResumeTrafficSpawning();
+	ResetSimulationTimeControl();
 	ClearRecordedCollisions();
 	ManagedRandomStream.Initialize(ActiveSimulationConfig->RandomSeed);
 	NextManagedVehicleSerial = 1;
@@ -2929,6 +2967,7 @@ void UTrafficSimSubsystem::StopManagedSimulation(const bool bClearVehicles)
 
 	const bool bWasRunning = bManagedSimulationRunning;
 	bManagedSimulationRunning = false;
+	ResetSimulationTimeControl();
 
 	if (bClearVehicles && World)
 	{
@@ -3106,6 +3145,183 @@ bool UTrafficSimSubsystem::IsIntersectionCollisionDetectionEnabled() const
 float UTrafficSimSubsystem::GetAccidentClearDurationSeconds() const
 {
 	return IsValid(ActiveSimulationConfig) ? FMath::Max(0.0f, ActiveSimulationConfig->AccidentClearDurationSeconds) : 0.0f;
+}
+
+void UTrafficSimSubsystem::SetSimulationTimeScale(const float NewScale)
+{
+	const float ClampedScale = FMath::Clamp(NewScale, 0.25f, 16.0f);
+	if (!FMath::IsNearlyEqual(SimulationTimeScale, ClampedScale, KINDA_SMALL_NUMBER))
+	{
+		SimulationTimeScale = ClampedScale;
+		OnSimulationSpeedChanged.Broadcast(GetEffectiveSimulationTimeScale(), bSimulationPaused);
+	}
+}
+
+void UTrafficSimSubsystem::SetSimulationPaused(const bool bPause)
+{
+	if (bSimulationPaused != bPause)
+	{
+		bSimulationPaused = bPause;
+		OnSimulationSpeedChanged.Broadcast(GetEffectiveSimulationTimeScale(), bSimulationPaused);
+	}
+}
+
+void UTrafficSimSubsystem::ToggleSimulationPaused()
+{
+	SetSimulationPaused(!bSimulationPaused);
+}
+
+float UTrafficSimSubsystem::CycleSimulationTimeScale()
+{
+	float NextScale = 1.0f;
+	if (SimulationTimeScale < 1.5f)
+	{
+		NextScale = 2.0f;
+	}
+	else if (SimulationTimeScale < 3.0f)
+	{
+		NextScale = 4.0f;
+	}
+	else if (SimulationTimeScale < 6.0f)
+	{
+		NextScale = 8.0f;
+	}
+	else
+	{
+		NextScale = 1.0f;
+	}
+
+	bSimulationPaused = false;
+	SimulationTimeScale = NextScale;
+	OnSimulationSpeedChanged.Broadcast(GetEffectiveSimulationTimeScale(), bSimulationPaused);
+	return SimulationTimeScale;
+}
+
+void UTrafficSimSubsystem::ResetSimulationTimeControl()
+{
+	const bool bHadCustomState = bSimulationPaused
+		|| !FMath::IsNearlyEqual(SimulationTimeScale, 1.0f, KINDA_SMALL_NUMBER)
+		|| FixedStepAccumulator > 0.0;
+	bSimulationPaused = false;
+	SimulationTimeScale = 1.0f;
+	FixedStepAccumulator = 0.0;
+	if (bHadCustomState)
+	{
+		OnSimulationSpeedChanged.Broadcast(1.0f, false);
+	}
+}
+
+int32 UTrafficSimSubsystem::ConsumeFixedSimulationSteps(
+	const float RealDeltaSeconds,
+	const float FixedStepDt,
+	const int32 MaxStepsPerFrame)
+{
+	if (bSimulationPaused
+		|| RealDeltaSeconds <= 0.0f
+		|| FixedStepDt <= KINDA_SMALL_NUMBER
+		|| MaxStepsPerFrame <= 0)
+	{
+		return 0;
+	}
+
+	const double ClampedRealDt = static_cast<double>(FMath::Min(RealDeltaSeconds, 0.1f));
+	const double StepDtD = static_cast<double>(FixedStepDt);
+	FixedStepAccumulator += ClampedRealDt * static_cast<double>(SimulationTimeScale);
+
+	int32 NumSteps = static_cast<int32>(FMath::FloorToDouble(FixedStepAccumulator / StepDtD));
+	if (NumSteps > MaxStepsPerFrame)
+	{
+		NumSteps = MaxStepsPerFrame;
+		FixedStepAccumulator -= static_cast<double>(NumSteps) * StepDtD;
+		FixedStepAccumulator = FMath::Clamp(FixedStepAccumulator, 0.0, StepDtD * 0.999);
+	}
+	else if (NumSteps > 0)
+	{
+		FixedStepAccumulator -= static_cast<double>(NumSteps) * StepDtD;
+	}
+	return NumSteps;
+}
+
+void UTrafficSimSubsystem::HandleMassPrePhysicsStart(const float DeltaSeconds)
+{
+	if (!IsInGameThread())
+	{
+		return;
+	}
+	UWorld* OwnerWorld = GetWorld();
+	if (!OwnerWorld || !OwnerWorld->IsGameWorld() || OwnerWorld->IsPaused())
+	{
+		return;
+	}
+	StepFixedSimulationFrame(DeltaSeconds);
+}
+
+void UTrafficSimSubsystem::StepFixedSimulationFrame(const float RealDeltaSeconds)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(UTrafficSimSubsystem_StepFixedSimulationFrame);
+
+	UWorld* OwnerWorld = GetWorld();
+	if (!OwnerWorld)
+	{
+		return;
+	}
+
+	if (UTrafficLightSubsystem* Lights = OwnerWorld->GetSubsystem<UTrafficLightSubsystem>())
+	{
+		Lights->MarkProcessorTickedThisFrame();
+	}
+
+	const float EffectiveScale = GetEffectiveSimulationTimeScale();
+	if (bSimulationPaused || EffectiveScale <= 0.0f || !ZoneGraphStorage)
+	{
+		return;
+	}
+
+	UMassEntitySubsystem* EntitySubsystem = OwnerWorld->GetSubsystem<UMassEntitySubsystem>();
+	if (!EntitySubsystem)
+	{
+		return;
+	}
+	FMassEntityManager& EntityManager = EntitySubsystem->GetMutableEntityManager();
+	if (EntityManager.IsProcessing())
+	{
+		return;
+	}
+
+	if (!IsValid(StepProcessor))
+	{
+		StepProcessor = NewObject<UTrafficSimulationStepProcessor>(OwnerWorld);
+		if (StepProcessor)
+		{
+			StepProcessor->Initialize(*OwnerWorld);
+		}
+	}
+	if (!IsValid(StepProcessor))
+	{
+		return;
+	}
+
+	if (CVarTrafficUseFixedStepSubstepping.GetValueOnGameThread() != 0)
+	{
+		const float FixedHz = FMath::Clamp(CVarTrafficFixedStepHz.GetValueOnGameThread(), 15.0f, 120.0f);
+		const float FixedDt = 1.0f / FixedHz;
+		const int32 MaxSubsteps = FMath::Max(1, CVarTrafficMaxSubstepsPerFrame.GetValueOnGameThread());
+		const int32 NumSteps = ConsumeFixedSimulationSteps(RealDeltaSeconds, FixedDt, MaxSubsteps);
+		for (int32 StepIdx = 0; StepIdx < NumSteps; ++StepIdx)
+		{
+			FMassProcessingContext StepCtx(EntityManager, FixedDt);
+			UE::Mass::Executor::Run(*StepProcessor, StepCtx);
+		}
+	}
+	else
+	{
+		const float ScaledDt = FMath::Min(RealDeltaSeconds * EffectiveScale, 0.05f);
+		if (ScaledDt > 0.0f)
+		{
+			FMassProcessingContext StepCtx(EntityManager, ScaledDt);
+			UE::Mass::Executor::Run(*StepProcessor, StepCtx);
+		}
+	}
 }
 
 

@@ -6,6 +6,7 @@
 #include "MassEntityManager.h"
 #include "MassExecutionContext.h"
 #include "TrafficLightFragment.h"
+#include "TrafficSimSubsystem.h"
 #include "ZoneGraphQuery.h"
 
 UTrafficLightInitProcessor::UTrafficLightInitProcessor():EntityQuery(*this)

@@ -75,7 +75,7 @@ USpeedControlProcessor::USpeedControlProcessor() : EntityQuery(*this)
 	ExecutionOrder.ExecuteAfter.Add(FName(TEXT("TrafficLightCountingProcessor")));
 	ExecutionOrder.ExecuteAfter.Add(FName(TEXT("CollectLaneVehiclesProcessor")));
 	ExecutionOrder.ExecuteBefore.Add(FName(TEXT("VehicleMovementProcessor")));
-	bAutoRegisterWithProcessingPhases = true;
+	bAutoRegisterWithProcessingPhases = false;
 	// P0: 与 CollectLaneVehiclesProcessor 共享只读安全，消除对 LaneToEntitiesMap (TMap) 的工作线程竞态；P1 升级扁平只读占用桶后回归并行 Worker
 	bRequiresGameThreadExecution = true;
 }
@@ -339,7 +339,10 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 				const int32 Num = ExecContext.GetNumEntities();
 				for (int32 i = 0; i < Num; ++i)
 				{
-					LiveVehiclesByHandle.Add(ExecContext.GetEntity(i), &List[i]);
+					if (!List[i].bPendingDestroy)
+					{
+						LiveVehiclesByHandle.Add(ExecContext.GetEntity(i), &List[i]);
+					}
 				}
 			});
 
@@ -432,6 +435,10 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 			for (int32 i = 0; i < NumEntities; ++i)
 			{
 				FMassVehicleMovementFragment& VM = VehicleMovementList[i];
+				if (VM.bPendingDestroy)
+				{
+					continue;
+				}
 				if (VM.bHasCollided)
 				{
 					VM.Speed = 0.0f;
@@ -457,6 +464,7 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 					}
 					if (AccidentClearDuration > 0.0f && VM.CollisionTimer >= AccidentClearDuration)
 					{
+						VM.bPendingDestroy = true;
 						EntityManager.Defer().AddTag<FVehicleDeleteTag>(ExecContext.GetEntity(i));
 					}
 					continue;

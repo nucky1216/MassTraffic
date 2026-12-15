@@ -8,7 +8,7 @@ UManagedTrafficSpawnProcessor::UManagedTrafficSpawnProcessor()
 	ExecutionOrder.ExecuteInGroup = FName(TEXT("TrafficSim"));
 	ExecutionOrder.ExecuteAfter.Add(FName(TEXT("CollectLaneVehiclesProcessor")));
 	ExecutionOrder.ExecuteBefore.Add(FName(TEXT("SpeedControlProcessor")));
-	bAutoRegisterWithProcessingPhases = true;
+	bAutoRegisterWithProcessingPhases = false;
 	bRequiresGameThreadExecution = true;
 	ExecutionFlags = static_cast<int32>(EProcessorExecutionFlags::All);
 }

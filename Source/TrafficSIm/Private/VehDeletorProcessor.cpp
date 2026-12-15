@@ -7,7 +7,7 @@ UVehDeletorProcessor::UVehDeletorProcessor():EntityQuery(*this)
 {
 	ExecutionOrder.ExecuteInGroup = FName(TEXT("TrafficSim"));
 	ExecutionOrder.ExecuteAfter.Add("VehicleMovementProcessor");
-	bAutoRegisterWithProcessingPhases = true;
+	bAutoRegisterWithProcessingPhases = false;
 }
 
 void UVehDeletorProcessor::Initialize(UObject& Owner)
@@ -39,6 +39,11 @@ void UVehDeletorProcessor::Execute(FMassEntityManager& EntityManager, FMassExecu
 			const int32 EntityCount = Context.GetNumEntities();
 			for (int32 i = 0; i < EntityCount; ++i)
 			{
+				if (VehFrags[i].bDeleteCommandQueued)
+				{
+					continue;
+				}
+				VehFrags[i].bDeleteCommandQueued = true;
 				EntitiesToDelete.Add(Context.GetEntity(i));
 
 				if (!VehFrags[i].VehID.IsNone())
@@ -53,7 +58,7 @@ void UVehDeletorProcessor::Execute(FMassEntityManager& EntityManager, FMassExecu
 		// ͨ���ӳ���������ɾ��
 		EntityManager.Defer().DestroyEntities(EntitiesToDelete);
 	}
-	if(VehIDsToDelete.Num()>0)
+	if(VehIDsToDelete.Num()>0 && TrafficSimSubsystem)
 	{
 		TrafficSimSubsystem->BroadcastEntityDestoryEvent(VehIDsToDelete);
 	}

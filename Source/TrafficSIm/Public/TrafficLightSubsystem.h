@@ -190,6 +190,7 @@ public:
 	double GetSignalSimTimeSeconds() const { return SignalSimTimeSeconds; }
 
 	void NotifyIntersectionSignalStateChanged(int32 ZoneIndex);
+	void EvaluateSubsystemDrivenZonesAtCurrentTime();
 
 	FOnIntersectionSignalStateChanged OnIntersectionSignalStateChanged;
 	FOnIntersectionSignalPlanApplied OnIntersectionSignalPlanApplied;

@@ -71,7 +71,16 @@ protected:
 	void HandleStartClicked();
 
 	UFUNCTION()
+	void HandlePauseClicked();
+
+	UFUNCTION()
+	void HandleSpeedScaleClicked();
+
+	UFUNCTION()
 	void HandleManagedSimulationStateChanged(bool bIsRunning);
+
+	UFUNCTION()
+	void HandleSimulationSpeedChanged(float EffectiveTimeScale, bool bIsPaused);
 
 	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
 	TObjectPtr<UCanvasPanel> ContentCanvas = nullptr;
@@ -107,6 +116,12 @@ protected:
 	TObjectPtr<UButton> StartButton = nullptr;
 
 	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
+	TObjectPtr<UButton> PauseButton = nullptr;
+
+	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
+	TObjectPtr<UButton> SpeedScaleButton = nullptr;
+
+	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
 	TObjectPtr<UButton> RoadModeButton = nullptr;
 
 	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
@@ -120,6 +135,7 @@ protected:
 
 private:
 	void BuildFallbackTree();
+	void EnsureRuntimeSpeedButtons();
 	void RefreshStatus();
 
 	TWeakObjectPtr<AZoneGraphDrawActor> DrawActor;

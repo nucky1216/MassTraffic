@@ -268,18 +268,30 @@ void UTrafficLightSubsystem::Tick(const float DeltaTime)
 
 	TRACE_CPUPROFILER_EVENT_SCOPE(UTrafficLightSubsystem_Tick);
 
-	if (LastProcessorTickFrame != GFrameCounter)
+	if (LastProcessorTickFrame == GFrameCounter)
 	{
-		AdvanceSignalSimTime(DeltaTime);
+		return;
 	}
 
+	AdvanceSignalSimTime(DeltaTime);
+	EvaluateSubsystemDrivenZonesAtCurrentTime();
+}
+
+void UTrafficLightSubsystem::EvaluateSubsystemDrivenZonesAtCurrentTime()
+{
+	if (SubsystemDrivenZones.IsEmpty() || !IsInGameThread())
+	{
+		return;
+	}
+
+	UWorld* World = GetWorld();
 	const FZoneGraphStorage* Storage = ResolveActiveZoneGraphStorage();
 	if (!Storage)
 	{
 		return;
 	}
 
-	UMassEntitySubsystem* MassEntities = World->GetSubsystem<UMassEntitySubsystem>();
+	UMassEntitySubsystem* MassEntities = World ? World->GetSubsystem<UMassEntitySubsystem>() : nullptr;
 	const FMassEntityManager* EntityManager = MassEntities ? &MassEntities->GetEntityManager() : nullptr;
 
 	for (const int32 ZoneIndex : SubsystemDrivenZones)

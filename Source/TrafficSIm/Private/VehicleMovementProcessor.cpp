@@ -32,7 +32,7 @@ UVehicleMovementProcessor::UVehicleMovementProcessor():EntityQuery(*this)
 {
 	ExecutionOrder.ExecuteInGroup = FName(TEXT("TrafficSim"));
 	ExecutionOrder.ExecuteAfter.Add("VehicleParamsInitProcessor");
-	bAutoRegisterWithProcessingPhases = true;
+	bAutoRegisterWithProcessingPhases = false;
 }
 
 void UVehicleMovementProcessor::Initialize(UObject& Owner)
@@ -48,11 +48,8 @@ void UVehicleMovementProcessor::Initialize(UObject& Owner)
 void UVehicleMovementProcessor::ConfigureQueries()
 {
 	EntityQuery.AddRequirement<FMassVehicleMovementFragment>(EMassFragmentAccess::ReadWrite);
-	EntityQuery.AddRequirement<FTransformFragment>(EMassFragmentAccess::ReadWrite);;
-	EntityQuery.AddRequirement<FMassRepresentationFragment>(EMassFragmentAccess::ReadWrite);
-	EntityQuery.AddRequirement<FMassRepresentationLODFragment >(EMassFragmentAccess::ReadOnly);
+	EntityQuery.AddRequirement<FTransformFragment>(EMassFragmentAccess::ReadWrite);
 	// ��ѡ���� Chunk ���ˣ�������֡����¿��ӻ�ʱ��д�����������Բ��룩
-	EntityQuery.AddChunkRequirement<FMassVisualizationChunkFragment>(EMassFragmentAccess::ReadOnly);
 }
 
 void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMassExecutionContext& Context)
@@ -70,14 +67,6 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 	const float RotInterpSpeed = CVarTrafficSimRotInterpSpeed.GetValueOnGameThread();
 	TArray<FMassEntityHandle> DestroyedEntities;
 
-	UMassRepresentationSubsystem* RepSubsystem = UWorld::GetSubsystem<UMassRepresentationSubsystem>(GetWorld());
-	if (!RepSubsystem)
-	{
-		UE_LOG(LogTemp, Warning, TEXT("No RepresentationSubsystem found"));
-		return;
-	}
-	auto SMInfos = RepSubsystem->GetMutableInstancedStaticMeshInfos();
-
 	const FZoneGraphStorage& Storage = *TrafficSimSubsystem->ZoneGraphStorage;
 
 	EntityQuery.ForEachEntityChunk(EntityManager, Context, [&](FMassExecutionContext& Context)
@@ -85,13 +74,10 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 			const int32 NumEntities = Context.GetNumEntities();
 			TArrayView<FMassVehicleMovementFragment> VehicleMovementFragments = Context.GetMutableFragmentView<FMassVehicleMovementFragment>();
 			const TArrayView<FTransformFragment> TransformFragments = Context.GetMutableFragmentView<FTransformFragment>();
-			const TArrayView<FMassRepresentationFragment> RepresentationList = Context.GetMutableFragmentView<FMassRepresentationFragment>();
-			const TArrayView<FMassRepresentationLODFragment> RepresentationLODList = Context.GetMutableFragmentView<FMassRepresentationLODFragment>();
 			for (int32 EntityIndex = 0; EntityIndex < NumEntities; ++EntityIndex)
 			{
 				FMassVehicleMovementFragment& VehicleMovementFragment = VehicleMovementFragments[EntityIndex];
 				FTransformFragment& TransformFragment = TransformFragments[EntityIndex];
-				FMassRepresentationFragment& Representation = RepresentationList[EntityIndex];
 
 				FZoneGraphLaneLocation& CurLaneLocation = VehicleMovementFragment.LaneLocation;
 
@@ -102,41 +88,14 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 				float CurLaneDistance = 0.0f;
 
 				// д�� Per-Instance Custom Data������ʵ�� SerialNumber �ȣ�
-				if (0)
-				{
-					FMassEntityHandle Entity = Context.GetEntity(EntityIndex);
-					const int32 EntitySN = Entity.SerialNumber;
-
-					const int32 StaticMeshInstanceIndex = Representation.StaticMeshDescIndex;
-					if (StaticMeshInstanceIndex == INDEX_NONE)
-					{
-						continue;
-					}
-
-					FMassInstancedStaticMeshInfo& MeshInfo = SMInfos[StaticMeshInstanceIndex];
-					const float LODSignificance = RepresentationLODList[EntityIndex].LODSignificance;
-					struct FVehicleISMCustomData
-					{
-						float SerialNumber;
-						float EntityId;
-						float Speed;
-					};
-					static_assert((sizeof(FVehicleISMCustomData) % sizeof(float)) == 0, "custom data must be float-packed");
-					const FVehicleISMCustomData Custom{
-						static_cast<float>(EntitySN),
-						VehicleMovementFragment.TargetSpeed,
-						VehicleMovementFragment.Speed
-					};
-					MeshInfo.AddBatchedCustomData(Custom, LODSignificance);
-				}
-
-				if (VehicleMovementFragment.bHasCollided)
+				if (VehicleMovementFragment.bPendingDestroy || VehicleMovementFragment.bHasCollided)
 				{
 					continue;
 				}
 
 				if (VehicleMovementFragment.FreezeTime >= VehicleMovementFragment.MaxFreezeTime)
 				{
+					VehicleMovementFragment.bPendingDestroy = true;
 					DestroyedEntities.Add(Context.GetEntity(EntityIndex));
 					continue;
 				}
@@ -155,6 +114,7 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 				{
 					if (VehicleMovementFragment.NextLane < 0 || !Storage.Lanes.IsValidIndex(VehicleMovementFragment.NextLane))
 					{
+						VehicleMovementFragment.bPendingDestroy = true;
 						DestroyedEntities.Add(Context.GetEntity(EntityIndex));
 						TrafficSimSubsystem->UnRegisterVehiPlateID(VehicleMovementFragment.VehID);
 						bDestroyed = true;
@@ -168,11 +128,22 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 					QueryLaneIndex = VehicleMovementFragment.NextLane;
 
 					const FZoneLaneData& NewLane = Storage.Lanes[QueryLaneIndex];
-					TrafficSimSubsystem->GetLaneSpeedByTag(NewLane.Tags, VehicleMovementFragment.MaxSpeed, VehicleMovementFragment.MinSpeed, VehicleMovementFragment.LaneSpeedTag);
-					VehicleMovementFragment.CruiseSpeed = FMath::RandRange(VehicleMovementFragment.MinSpeed, VehicleMovementFragment.MaxSpeed);
-
 					TArray<int32> NextLanes;
-					VehicleMovementFragment.NextLane = TrafficSimSubsystem->ChooseNextLane(QueryLaneIndex, NextLanes);
+					if (TrafficSimSubsystem->IsManagedSimulationConfigured())
+					{
+						VehicleMovementFragment.CruiseSpeed = TrafficSimSubsystem->GetLaneSpeedByTagDeterministic(
+							NewLane.Tags,
+							VehicleMovementFragment.MaxSpeed,
+							VehicleMovementFragment.MinSpeed,
+							VehicleMovementFragment.LaneSpeedTag);
+						VehicleMovementFragment.NextLane = TrafficSimSubsystem->ChooseNextLaneDeterministic(QueryLaneIndex, NextLanes);
+					}
+					else
+					{
+						TrafficSimSubsystem->GetLaneSpeedByTag(NewLane.Tags, VehicleMovementFragment.MaxSpeed, VehicleMovementFragment.MinSpeed, VehicleMovementFragment.LaneSpeedTag);
+						VehicleMovementFragment.CruiseSpeed = FMath::RandRange(VehicleMovementFragment.MinSpeed, VehicleMovementFragment.MaxSpeed);
+						VehicleMovementFragment.NextLane = TrafficSimSubsystem->ChooseNextLane(QueryLaneIndex, NextLanes);
+					}
 
 					CurLaneDistance = 0.0f;
 					UE::ZoneGraph::Query::GetLaneLength(Storage, static_cast<uint32>(QueryLaneIndex), CurLaneDistance);

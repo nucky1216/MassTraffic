@@ -111,6 +111,7 @@ void UVehicleParamsInitProcessor::Execute(FMassEntityManager& EntityManager, FMa
 				VehicleMovement.SignalWaitTime = 0.0f;
 				VehicleMovement.bWaitingForSignal = false;
 				VehicleMovement.ConflictYieldWaitTime = 0.0f;
+				VehicleMovement.bPendingDestroy = false;
 				VehicleMovement.PrevLane = INDEX_NONE;
 				VehicleMovement.PrevLaneLength = 0.0f;
 				VehicleMovement.bHasVisualTransform = false;

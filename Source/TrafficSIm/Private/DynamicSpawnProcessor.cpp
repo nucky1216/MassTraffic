@@ -264,6 +264,7 @@ void UDynamicSpawnProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 					MoveFrag.SignalWaitTime = 0.0f;
 					MoveFrag.bWaitingForSignal = false;
 					MoveFrag.ConflictYieldWaitTime = 0.0f;
+					MoveFrag.bPendingDestroy = false;
 					MoveFrag.PrevLane = INDEX_NONE;
 					MoveFrag.PrevLaneLength = 0.0f;
 					MoveFrag.bHasVisualTransform = false;

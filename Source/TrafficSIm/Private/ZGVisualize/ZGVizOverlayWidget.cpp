@@ -100,8 +100,10 @@ void UZGVizOverlayWidget::NativeConstruct()
 		if (UTrafficSimSubsystem* TrafficSim = World->GetSubsystem<UTrafficSimSubsystem>())
 		{
 			TrafficSim->OnManagedSimulationStateChanged.AddUniqueDynamic(this, &UZGVizOverlayWidget::HandleManagedSimulationStateChanged);
+			TrafficSim->OnSimulationSpeedChanged.AddUniqueDynamic(this, &UZGVizOverlayWidget::HandleSimulationSpeedChanged);
 		}
 	}
+	EnsureRuntimeSpeedButtons();
 	if (ScanButton != nullptr) ScanButton->OnClicked.AddUniqueDynamic(this, &UZGVizOverlayWidget::HandleScanClicked);
 	if (PublishButton != nullptr) PublishButton->OnClicked.AddUniqueDynamic(this, &UZGVizOverlayWidget::HandlePublishClicked);
 	if (ValidateButton != nullptr) ValidateButton->OnClicked.AddUniqueDynamic(this, &UZGVizOverlayWidget::HandleValidateClicked);
@@ -109,6 +111,8 @@ void UZGVizOverlayWidget::NativeConstruct()
 	if (DiscardButton != nullptr) DiscardButton->OnClicked.AddUniqueDynamic(this, &UZGVizOverlayWidget::HandleDiscardClicked);
 	if (CloseButton != nullptr) CloseButton->OnClicked.AddUniqueDynamic(this, &UZGVizOverlayWidget::HandleCloseClicked);
 	if (StartButton != nullptr) StartButton->OnClicked.AddUniqueDynamic(this, &UZGVizOverlayWidget::HandleStartClicked);
+	if (PauseButton != nullptr) PauseButton->OnClicked.AddUniqueDynamic(this, &UZGVizOverlayWidget::HandlePauseClicked);
+	if (SpeedScaleButton != nullptr) SpeedScaleButton->OnClicked.AddUniqueDynamic(this, &UZGVizOverlayWidget::HandleSpeedScaleClicked);
 	if (RoadModeButton != nullptr) RoadModeButton->OnClicked.AddUniqueDynamic(this, &UZGVizOverlayWidget::HandleRoadModeClicked);
 	if (SignalModeButton != nullptr) SignalModeButton->OnClicked.AddUniqueDynamic(this, &UZGVizOverlayWidget::HandleSignalModeClicked);
 	RefreshStatus();
@@ -125,6 +129,7 @@ void UZGVizOverlayWidget::NativeDestruct()
 		if (UTrafficSimSubsystem* TrafficSim = World->GetSubsystem<UTrafficSimSubsystem>())
 		{
 			TrafficSim->OnManagedSimulationStateChanged.RemoveDynamic(this, &UZGVizOverlayWidget::HandleManagedSimulationStateChanged);
+			TrafficSim->OnSimulationSpeedChanged.RemoveDynamic(this, &UZGVizOverlayWidget::HandleSimulationSpeedChanged);
 		}
 	}
 	if (AZoneGraphDrawActor* Actor = DrawActor.Get())
@@ -389,6 +394,33 @@ void UZGVizOverlayWidget::HandleManagedSimulationStateChanged(bool /*bIsRunning*
 	RefreshStatus();
 }
 
+void UZGVizOverlayWidget::HandlePauseClicked()
+{
+	if (UWorld* World = GetWorld())
+	{
+		if (UTrafficSimSubsystem* TrafficSim = World->GetSubsystem<UTrafficSimSubsystem>())
+		{
+			TrafficSim->ToggleSimulationPaused();
+		}
+	}
+}
+
+void UZGVizOverlayWidget::HandleSpeedScaleClicked()
+{
+	if (UWorld* World = GetWorld())
+	{
+		if (UTrafficSimSubsystem* TrafficSim = World->GetSubsystem<UTrafficSimSubsystem>())
+		{
+			TrafficSim->CycleSimulationTimeScale();
+		}
+	}
+}
+
+void UZGVizOverlayWidget::HandleSimulationSpeedChanged(float /*EffectiveTimeScale*/, bool /*bIsPaused*/)
+{
+	RefreshStatus();
+}
+
 void UZGVizOverlayWidget::RefreshStatus()
 {
 	AZoneGraphDrawActor* Actor = DrawActor.Get();
@@ -489,9 +521,27 @@ void UZGVizOverlayWidget::RefreshStatus()
 		}
 	}
 	const bool bIsSimRunning = (Actor != nullptr && Actor->IsManagedSimulationRunning());
+	const UTrafficSimSubsystem* TrafficSim = World != nullptr ? World->GetSubsystem<UTrafficSimSubsystem>() : nullptr;
+	const bool bSimPaused = (TrafficSim != nullptr && TrafficSim->IsSimulationPaused());
+	const float ConfiguredScale = (TrafficSim != nullptr) ? TrafficSim->GetSimulationTimeScale() : 1.0f;
+
 	if (bIsSimRunning && TrafficControl != nullptr && TrafficControl->Phase == ERoadTrafficEditPhase::Unmanaged)
 	{
-		TrafficStatus = FText::FromString(bSupportsCollapsedToolbar ? TEXT("仿真运行中") : TEXT("托管确定性车流仿真正在运行。"));
+		if (bSimPaused)
+		{
+			TrafficStatus = FText::FromString(bSupportsCollapsedToolbar ? TEXT("仿真已暂停") : TEXT("车流仿真已暂停，可拖动镜头观察路口。"));
+		}
+		else if (ConfiguredScale > 1.05f)
+		{
+			const int32 RoundedScale = FMath::RoundToInt(ConfiguredScale);
+			TrafficStatus = FText::FromString(bSupportsCollapsedToolbar
+				? FString::Printf(TEXT("仿真运行中 %dx"), RoundedScale)
+				: FString::Printf(TEXT("托管确定性车流仿真正在运行（%dx 加速）。"), RoundedScale));
+		}
+		else
+		{
+			TrafficStatus = FText::FromString(bSupportsCollapsedToolbar ? TEXT("仿真运行中") : TEXT("托管确定性车流仿真正在运行。"));
+		}
 	}
 	if (StatusText != nullptr) StatusText->SetText(Status);
 	if (TrafficStatusText != nullptr) TrafficStatusText->SetText(TrafficStatus);
@@ -529,6 +579,36 @@ void UZGVizOverlayWidget::RefreshStatus()
 		}
 	}
 
+	const ESlateVisibility RuntimeSpeedVis = (bIsSimRunning && !bExpanded) ? ESlateVisibility::Visible : ESlateVisibility::Collapsed;
+	if (PauseButton != nullptr)
+	{
+		PauseButton->SetVisibility(RuntimeSpeedVis);
+		PauseButton->SetIsEnabled(bIsSimRunning);
+		if (UTextBlock* PauseLabel = FindDescendantTextBlock(PauseButton))
+		{
+			PauseLabel->SetText(FText::FromString(bSimPaused ? TEXT("继续") : TEXT("暂停")));
+		}
+		PauseButton->SetBackgroundColor(bSimPaused
+			? FLinearColor(0.90f, 0.56f, 0.12f, 1.0f)
+			: FLinearColor(0.20f, 0.27f, 0.35f, 1.0f));
+	}
+	if (SpeedScaleButton != nullptr)
+	{
+		SpeedScaleButton->SetVisibility(RuntimeSpeedVis);
+		SpeedScaleButton->SetIsEnabled(bIsSimRunning);
+		if (UTextBlock* SpeedLabel = FindDescendantTextBlock(SpeedScaleButton))
+		{
+			const int32 RoundedScale = FMath::RoundToInt(ConfiguredScale);
+			const FString ScaleStr = FMath::IsNearlyEqual(ConfiguredScale, static_cast<float>(RoundedScale), 0.05f)
+				? FString::Printf(TEXT("%dx"), RoundedScale)
+				: FString::Printf(TEXT("%.1fx"), ConfiguredScale);
+			SpeedLabel->SetText(FText::FromString(ScaleStr));
+		}
+		SpeedScaleButton->SetBackgroundColor((!bSimPaused && ConfiguredScale > 1.05f)
+			? FLinearColor(0.08f, 0.58f, 0.68f, 1.0f)
+			: FLinearColor(0.20f, 0.27f, 0.35f, 1.0f));
+	}
+
 	const bool bSignalMode = (Actor != nullptr && Actor->ActiveEditMode == ERoadEditorToolMode::SignalPhase);
 	if (RoadModeButton != nullptr)
 	{
@@ -563,6 +643,89 @@ void UZGVizOverlayWidget::RefreshStatus()
 	}
 
 	OnRoadEditorStatusChanged(Status, FeedbackMessage);
+}
+
+void UZGVizOverlayWidget::EnsureRuntimeSpeedButtons()
+{
+	if ((PauseButton != nullptr && SpeedScaleButton != nullptr) || StartButton == nullptr || WidgetTree == nullptr)
+	{
+		return;
+	}
+
+	// 沿着 StartButton 向上寻找最近的 UHorizontalBox 容器，避免插入进仅允许单子节点的包装控件
+	UHorizontalBox* TargetRow = nullptr;
+	UWidget* RowChild = StartButton;
+	while (RowChild != nullptr)
+	{
+		UPanelWidget* ParentPanel = RowChild->GetParent();
+		if (UHorizontalBox* HBox = Cast<UHorizontalBox>(ParentPanel))
+		{
+			TargetRow = HBox;
+			break;
+		}
+		RowChild = ParentPanel;
+	}
+
+	if (TargetRow == nullptr || RowChild == nullptr)
+	{
+		return;
+	}
+
+	const int32 StartIdx = TargetRow->GetChildIndex(RowChild);
+	const UTextBlock* RefText = FindDescendantTextBlock(StartButton);
+
+	auto MakeSpeedControlButton = [this, RefText](const FName ButtonName, const FString& InitialLabel) -> UButton*
+	{
+		UButton* Button = WidgetTree->ConstructWidget<UButton>(UButton::StaticClass(), ButtonName);
+		UTextBlock* Text = WidgetTree->ConstructWidget<UTextBlock>(UTextBlock::StaticClass());
+		if (Button != nullptr && Text != nullptr)
+		{
+			Button->SetStyle(StartButton->GetStyle());
+			Text->SetText(FText::FromString(InitialLabel));
+			if (RefText != nullptr)
+			{
+				Text->SetFont(RefText->GetFont());
+				Text->SetColorAndOpacity(RefText->GetColorAndOpacity());
+			}
+			else
+			{
+				FSlateFontInfo Font = Text->GetFont();
+				Font.Size = 14;
+				Text->SetFont(Font);
+				Text->SetColorAndOpacity(FSlateColor(FLinearColor::White));
+			}
+			Text->SetJustification(ETextJustify::Center);
+			Button->AddChild(Text);
+		}
+		return Button;
+	};
+
+	int32 InsertIndex = (StartIdx != INDEX_NONE) ? (StartIdx + 1) : TargetRow->GetChildrenCount();
+	auto InsertSpeedButton = [TargetRow, &InsertIndex](UButton* Button)
+	{
+		if (Button == nullptr)
+		{
+			return;
+		}
+		if (UHorizontalBoxSlot* NewSlot = Cast<UHorizontalBoxSlot>(TargetRow->InsertChildAt(InsertIndex, Button)))
+		{
+			NewSlot->SetSize(FSlateChildSize(ESlateSizeRule::Automatic));
+			NewSlot->SetPadding(FMargin(4.0f, 0.0f, 0.0f, 0.0f));
+			NewSlot->SetVerticalAlignment(VAlign_Fill);
+		}
+		++InsertIndex;
+	};
+
+	if (PauseButton == nullptr)
+	{
+		PauseButton = MakeSpeedControlButton(TEXT("PauseButton"), TEXT("暂停"));
+		InsertSpeedButton(PauseButton);
+	}
+	if (SpeedScaleButton == nullptr)
+	{
+		SpeedScaleButton = MakeSpeedControlButton(TEXT("SpeedScaleButton"), TEXT("1x"));
+		InsertSpeedButton(SpeedScaleButton);
+	}
 }
 
 void UZGVizOverlayWidget::BuildFallbackTree()
@@ -624,6 +787,8 @@ void UZGVizOverlayWidget::BuildFallbackTree()
 	PublishButton = MakeButton(TEXT("PublishButton"), TEXT("应用车道连接"));
 	if (PublishButton) PublishButton->SetBackgroundColor(FLinearColor(0.06f, 0.45f, 0.40f));
 	StartButton = MakeButton(TEXT("StartButton"), TEXT("开始运行（待接入）"));
+	PauseButton = MakeButton(TEXT("PauseButton"), TEXT("暂停"));
+	SpeedScaleButton = MakeButton(TEXT("SpeedScaleButton"), TEXT("1x"));
 	AddButton(Actions, ScanButton);
 	AddButton(Actions, ValidateButton);
 	AddButton(ModeActions, RoadModeButton);
@@ -633,6 +798,8 @@ void UZGVizOverlayWidget::BuildFallbackTree()
 	AddButton(ExitActions, CloseButton);
 	AddButton(FutureActions, PublishButton);
 	AddButton(FutureActions, StartButton);
+	AddButton(FutureActions, PauseButton);
+	AddButton(FutureActions, SpeedScaleButton);
 
 	Title->SetText(FText::FromString(TEXT("路网编辑 · 草稿模式")));
 	Hint->SetText(FText::FromString(TEXT("先预览转向，再停止车流并应用。关闭面板可保留草稿。")));
