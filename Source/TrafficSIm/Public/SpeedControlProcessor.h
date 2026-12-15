@@ -26,6 +26,8 @@ struct TRAFFICSIM_API FSpeedControlEvalInput
 	bool bConflictBlockedByAccident = false;
 	float CurrentSignalWaitTime = 0.0f;
 	float CurrentFreezeTime = 0.0f;
+	float CurrentConflictYieldWaitTime = 0.0f;
+	float MaxYieldWaitBeforeFreezeSec = 8.0f;
 };
 
 struct TRAFFICSIM_API FSpeedControlEvalOutput
@@ -34,6 +36,7 @@ struct TRAFFICSIM_API FSpeedControlEvalOutput
 	float NewTargetSpeedKmh = 0.0f;
 	float NewSignalWaitTime = 0.0f;
 	float NewFreezeTime = 0.0f;
+	float NewConflictYieldWaitTime = 0.0f;
 	bool bWaitingForSignal = false;
 	bool bStopLineConstrained = false;
 	bool bYieldingAtConflict = false;

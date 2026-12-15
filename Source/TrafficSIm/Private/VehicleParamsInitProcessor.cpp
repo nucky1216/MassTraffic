@@ -110,6 +110,7 @@ void UVehicleParamsInitProcessor::Execute(FMassEntityManager& EntityManager, FMa
 				VehicleMovement.LeftDistance = FMath::Max(0.0f, InitLaneLength - LaneLocation.DistanceAlongLane);
 				VehicleMovement.SignalWaitTime = 0.0f;
 				VehicleMovement.bWaitingForSignal = false;
+				VehicleMovement.ConflictYieldWaitTime = 0.0f;
 				VehicleMovement.PrevLane = INDEX_NONE;
 				VehicleMovement.PrevLaneLength = 0.0f;
 				VehicleMovement.bHasVisualTransform = false;

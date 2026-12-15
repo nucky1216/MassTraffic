@@ -4,6 +4,18 @@
 #include "IntersectionConflictTypes.generated.h"
 
 /**
+ * 路口内路径几何冲突严重度分级
+ */
+UENUM(BlueprintType)
+enum class EIntersectionConflictSeverity : uint8
+{
+	/** 许行让行（同出口合流、同边编织、对向直左/掉头、右转交汇）：安全单向礼让通过 */
+	PermissiveYield UMETA(DisplayName = "许行让行"),
+	/** 严重信号冲突（正交/斜交直行、跨向左转等冲突相位）：默认不礼让以暴露真实碰撞，仅对清场尾车保护 */
+	SevereSignalConflict UMETA(DisplayName = "严重信号冲突")
+};
+
+/**
  * 路口内两股转向路径的静态几何冲突/合流点描述（在 Stage 0 路网构建/重建时离线预计算）
  */
 USTRUCT(BlueprintType)
@@ -42,6 +54,14 @@ struct TRAFFICSIM_API FIntersectionConflictPair
 	/** 路径B静态优先级（直行=3 > 右转=2 > 左转=1 > 掉头=0） */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TrafficSim|Conflict", meta = (DisplayName = "路径B优先级"))
 	int32 PriorityB = 0;
+
+	/** 冲突严重度分级（离线预计算） */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TrafficSim|Conflict", meta = (DisplayName = "冲突严重度分级"))
+	EIntersectionConflictSeverity Severity = EIntersectionConflictSeverity::PermissiveYield;
+
+	/** 是否来自对向进口边 */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TrafficSim|Conflict", meta = (DisplayName = "是否对向进口边"))
+	bool bOppositeEntries = false;
 };
 
 /**
@@ -96,6 +116,13 @@ struct TRAFFICSIM_API FIntersectionConflictEvalInput
 	float SelfYieldProbability = 0.8f;
 	bool bOtherCollided = false;
 	int32 RandomSeed = 1337;
+	EIntersectionConflictSeverity Severity = EIntersectionConflictSeverity::PermissiveYield;
+	bool bSelfInsideIntersection = true;
+	bool bOtherInsideIntersection = true;
+	float SelfYieldWaitTimeSec = 0.0f;
+	float OtherYieldWaitTimeSec = 0.0f;
+	float SevereConflictYieldProbability = 0.0f;
+	float DeadlockBreakWaitSec = 2.5f;
 };
 
 /**

@@ -462,6 +462,7 @@ void UTrafficSimSubsystem::FillVehsOnLane(TArray<int32> LaneIndice, TArray<float
 					MovementFrag.FreezeTime = 0.0f;
 					MovementFrag.SignalWaitTime = 0.0f;
 					MovementFrag.bWaitingForSignal = false;
+					MovementFrag.ConflictYieldWaitTime = 0.0f;
 					MovementFrag.PrevLane = INDEX_NONE;
 					MovementFrag.PrevLaneLength = 0.0f;
 					MovementFrag.bHasVisualTransform = false;
@@ -2706,6 +2707,7 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 						MoveFrag->bHasCollided = false;
 						MoveFrag->CollisionTimer = 0.0f;
 						MoveFrag->bYieldingAtConflict = false;
+						MoveFrag->ConflictYieldWaitTime = 0.0f;
 						MoveFrag->PrevLane = INDEX_NONE;
 						MoveFrag->PrevLaneLength = 0.0f;
 						MoveFrag->bHasVisualTransform = false;

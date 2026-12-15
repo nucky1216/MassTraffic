@@ -38,6 +38,24 @@ namespace
 		TEXT("是否启用路口交叉冲突确定性礼让避让 (1=启用, 0=关闭)"),
 		ECVF_Default);
 
+	static TAutoConsoleVariable<float> CVarTrafficConflictSevereYieldProb(
+		TEXT("TrafficSim.Conflict.SevereYieldProbability"),
+		0.0f,
+		TEXT("严重信号冲突（非对向直行/左转交叉）的默认礼让概率 [0.0, 1.0]，默认0.0以自然暴露碰撞事故"),
+		ECVF_Default);
+
+	static TAutoConsoleVariable<float> CVarTrafficConflictDeadlockBreakWaitSec(
+		TEXT("TrafficSim.Conflict.DeadlockBreakWaitSec"),
+		2.5f,
+		TEXT("面对核心区外静止车辆的最大冲突礼让等待秒数，超时后低优先级方自动破环放行"),
+		ECVF_Default);
+
+	static TAutoConsoleVariable<float> CVarTrafficConflictMaxYieldWaitBeforeFreezeSec(
+		TEXT("TrafficSim.Conflict.MaxYieldWaitBeforeFreezeSec"),
+		8.0f,
+		TEXT("单次冲突礼让停滞最大宽限秒数，超过或遇事故阻断后不再归入正常等灯而转入累加 FreezeTime"),
+		ECVF_Default);
+
 	static TAutoConsoleVariable<int32> CVarTrafficCollisionEnableOBB(
 		TEXT("TrafficSim.Collision.EnableIntersectionOBB"),
 		1,
@@ -247,11 +265,24 @@ FSpeedControlEvalOutput USpeedControlProcessor::EvaluateVehicleSpeedControl(cons
 	Out.NewTargetSpeedKmh = NewVCm / KmhToCmPerSec;
 	Out.NewSpeedKmh = NewVCm / KmhToCmPerSec;
 
-	// 4. 合法等灯/礼让计时与死锁滞留计时完全分离
+	// 4. 合法等灯/礼让计时与死锁滞留计时完全分离（冲突礼让超时或遇事故阻断后转入 FreezeTime）
 	const bool bStopped = (NewVCm <= 10.0f);
+	if (bStopped && Out.bYieldingAtConflict)
+	{
+		Out.NewConflictYieldWaitTime = Input.CurrentConflictYieldWaitTime + Input.DeltaTime;
+	}
+	else
+	{
+		Out.NewConflictYieldWaitTime = 0.0f;
+	}
+
+	const bool bYieldWithinPermissiveWindow = Out.bYieldingAtConflict
+		&& !Input.bConflictBlockedByAccident
+		&& (Input.MaxYieldWaitBeforeFreezeSec <= 0.0f || Out.NewConflictYieldWaitTime <= Input.MaxYieldWaitBeforeFreezeSec);
+
 	const bool bSignalWait = bStopped && (
 		Out.bStopLineConstrained
-		|| Out.bYieldingAtConflict
+		|| bYieldWithinPermissiveWindow
 		|| (Input.bHasRealFront && !Out.bStopLineConstrained && Input.bRealFrontWaitingForSignal && Input.RealFrontGapCm <= s0Cm + 300.0f));
 
 	if (bSignalWait)
@@ -287,6 +318,9 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 	const bool bUseSnapshot = (CVarTrafficSpeedUseSnapshotSignal.GetValueOnGameThread() != 0);
 	const bool bEnableYield = TrafficSimSubsystem->IsIntersectionConflictYieldEnabled()
 		&& (CVarTrafficConflictEnableYield.GetValueOnGameThread() != 0);
+	const float SevereYieldProb = FMath::Clamp(CVarTrafficConflictSevereYieldProb.GetValueOnGameThread(), 0.0f, 1.0f);
+	const float DeadlockBreakWaitSec = FMath::Max(0.0f, CVarTrafficConflictDeadlockBreakWaitSec.GetValueOnGameThread());
+	const float MaxYieldWaitBeforeFreezeSec = FMath::Max(0.0f, CVarTrafficConflictMaxYieldWaitBeforeFreezeSec.GetValueOnGameThread());
 	const bool bEnableCollision = TrafficSimSubsystem->IsIntersectionCollisionDetectionEnabled()
 		&& (CVarTrafficCollisionEnableOBB.GetValueOnGameThread() != 0);
 	const float AccidentClearDuration = TrafficSimSubsystem->GetAccidentClearDurationSeconds();
@@ -389,7 +423,7 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 
 	// 2. 逐车速度控制与冲突礼让求解
 	EntityQuery.ForEachEntityChunk(EntityManager, Context,
-		[this, DeltaTime, bUseSnapshot, bEnableYield, AccidentClearDuration, ActiveRandomSeed, bDrawCollisionMarker, OwnerWorld, &LiveVehiclesByHandle, &EntityManager](FMassExecutionContext& ExecContext)
+		[this, DeltaTime, bUseSnapshot, bEnableYield, SevereYieldProb, DeadlockBreakWaitSec, MaxYieldWaitBeforeFreezeSec, AccidentClearDuration, ActiveRandomSeed, bDrawCollisionMarker, OwnerWorld, &LiveVehiclesByHandle, &EntityManager](FMassExecutionContext& ExecContext)
 		{
 			const int32 NumEntities = ExecContext.GetNumEntities();
 			TArrayView<FMassVehicleMovementFragment> VehicleMovementList =
@@ -403,6 +437,7 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 					VM.Speed = 0.0f;
 					VM.TargetSpeed = 0.0f;
 					VM.FreezeTime = 0.0f;
+					VM.ConflictYieldWaitTime = 0.0f;
 					VM.CollisionTimer += DeltaTime;
 					if (bDrawCollisionMarker && OwnerWorld && OwnerWorld->IsGameWorld())
 					{
@@ -553,6 +588,13 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 								CInput.SelfYieldProbability = VM.ConflictYieldProbability;
 								CInput.bOtherCollided = OtherFrag.bHasCollided;
 								CInput.RandomSeed = ActiveRandomSeed;
+								CInput.Severity = Pair.Severity;
+								CInput.bSelfInsideIntersection = bIsCurrentLane;
+								CInput.bOtherInsideIntersection = true;
+								CInput.SelfYieldWaitTimeSec = VM.ConflictYieldWaitTime;
+								CInput.OtherYieldWaitTimeSec = OtherFrag.ConflictYieldWaitTime;
+								CInput.SevereConflictYieldProbability = SevereYieldProb;
+								CInput.DeadlockBreakWaitSec = DeadlockBreakWaitSec;
 
 								const FIntersectionConflictEvalResult COut = FIntersectionConflictSolver::EvaluateSingleConflictYield(CInput);
 								if (COut.bShouldYield && COut.VirtualStopGapCm < MinConflictYieldGapCm)
@@ -591,12 +633,15 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 				EvalInput.bConflictBlockedByAccident = bBlockedByAccident;
 				EvalInput.CurrentSignalWaitTime = VM.SignalWaitTime;
 				EvalInput.CurrentFreezeTime = VM.FreezeTime;
+				EvalInput.CurrentConflictYieldWaitTime = VM.ConflictYieldWaitTime;
+				EvalInput.MaxYieldWaitBeforeFreezeSec = MaxYieldWaitBeforeFreezeSec;
 
 				const FSpeedControlEvalOutput EvalOut = EvaluateVehicleSpeedControl(EvalInput);
 				VM.TargetSpeed = EvalOut.NewTargetSpeedKmh;
 				VM.Speed = EvalOut.NewSpeedKmh;
 				VM.SignalWaitTime = EvalOut.NewSignalWaitTime;
 				VM.FreezeTime = EvalOut.NewFreezeTime;
+				VM.ConflictYieldWaitTime = EvalOut.NewConflictYieldWaitTime;
 				VM.bWaitingForSignal = EvalOut.bWaitingForSignal;
 				VM.bYieldingAtConflict = EvalOut.bYieldingAtConflict;
 			}

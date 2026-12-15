@@ -45,6 +45,9 @@ namespace
 
 		const FVector StartA = Storage.LanePoints[DataA.PointsBegin];
 		const FVector StartB = Storage.LanePoints[DataB.PointsBegin];
+		const FVector EndA = Storage.LanePoints[DataA.PointsEnd - 1];
+		const FVector EndB = Storage.LanePoints[DataB.PointsEnd - 1];
+		const bool bSameEndEntry = (DataA.EndEntryId == DataB.EndEntryId);
 
 		for (int32 ia = DataA.PointsBegin; ia < DataA.PointsEnd - 1; ++ia)
 		{
@@ -67,6 +70,13 @@ namespace
 				const FVector Candidate(Hit2D.X, Hit2D.Y, AvgZ);
 				if (FVector::DistSquared2D(Candidate, StartA) <= FMath::Square(10.0)
 					|| FVector::DistSquared2D(Candidate, StartB) <= FMath::Square(10.0))
+				{
+					continue;
+				}
+				// 同出口合流端点重合交于出口终点时，让 DoLanesMergeSameExit 接管并标记 bIsMergeConflict=true
+				if (bSameEndEntry
+					&& FVector::DistSquared2D(Candidate, EndA) <= FMath::Square(15.0)
+					&& FVector::DistSquared2D(Candidate, EndB) <= FMath::Square(15.0))
 				{
 					continue;
 				}
@@ -147,6 +157,75 @@ namespace
 		OutDistOnB = LenB;
 		OutPoint = (EndA + EndB) * 0.5;
 		return true;
+	}
+
+	FVector2D GetLaneStartForward2D(const FZoneGraphStorage& Storage, const int32 LaneIndex)
+	{
+		if (!Storage.Lanes.IsValidIndex(LaneIndex))
+		{
+			return FVector2D::ZeroVector;
+		}
+		const FZoneLaneData& Lane = Storage.Lanes[LaneIndex];
+		if ((Lane.PointsEnd - Lane.PointsBegin) < 2)
+		{
+			return FVector2D::ZeroVector;
+		}
+		if (Storage.LaneTangentVectors.IsValidIndex(Lane.PointsBegin))
+		{
+			const FVector& Tan = Storage.LaneTangentVectors[Lane.PointsBegin];
+			const FVector2D Tan2D(Tan.X, Tan.Y);
+			if (!Tan2D.IsNearlyZero())
+			{
+				return Tan2D.GetSafeNormal();
+			}
+		}
+		if (Storage.LanePoints.IsValidIndex(Lane.PointsBegin) && Storage.LanePoints.IsValidIndex(Lane.PointsBegin + 1))
+		{
+			const FVector Delta = Storage.LanePoints[Lane.PointsBegin + 1] - Storage.LanePoints[Lane.PointsBegin];
+			const FVector2D Delta2D(Delta.X, Delta.Y);
+			if (!Delta2D.IsNearlyZero())
+			{
+				return Delta2D.GetSafeNormal();
+			}
+		}
+		return FVector2D::ZeroVector;
+	}
+
+	EIntersectionConflictSeverity ClassifyConflictSeverity(
+		const FZoneGraphStorage& Storage,
+		const int32 LaneA,
+		const int32 LaneB,
+		const int32 PriorityA,
+		const int32 PriorityB,
+		const bool bIsMerge,
+		bool& bOutOppositeEntries)
+	{
+		bOutOppositeEntries = false;
+		const FZoneLaneData& DataA = Storage.Lanes[LaneA];
+		const FZoneLaneData& DataB = Storage.Lanes[LaneB];
+
+		if (DataA.StartEntryId != DataB.StartEntryId)
+		{
+			const FVector2D FwdA = GetLaneStartForward2D(Storage, LaneA);
+			const FVector2D FwdB = GetLaneStartForward2D(Storage, LaneB);
+			if (!FwdA.IsNearlyZero() && !FwdB.IsNearlyZero() && FVector2D::DotProduct(FwdA, FwdB) <= -0.70)
+			{
+				bOutOppositeEntries = true;
+			}
+		}
+
+		if (bIsMerge || DataA.StartEntryId == DataB.StartEntryId || bOutOppositeEntries)
+		{
+			return EIntersectionConflictSeverity::PermissiveYield;
+		}
+
+		// 非对向不同进口边：右转参与的交汇按许行让行处理，其余（正交直行、跨向左转等）视为严重信号冲突
+		if (PriorityA == 2 || PriorityB == 2)
+		{
+			return EIntersectionConflictSeverity::PermissiveYield;
+		}
+
+		return EIntersectionConflictSeverity::SevereSignalConflict;
 	}
 }
 
@@ -290,6 +369,16 @@ int32 FIntersectionConflictSolver::BuildConflictTable(
 				Pair.bIsMergeConflict = bIsMerge;
 				Pair.PriorityA = ResolveLaneConflictPriority(Storage, LaneA);
 				Pair.PriorityB = ResolveLaneConflictPriority(Storage, LaneB);
+				bool bOppositeEntries = false;
+				Pair.Severity = ClassifyConflictSeverity(
+					Storage,
+					LaneA,
+					LaneB,
+					Pair.PriorityA,
+					Pair.PriorityB,
+					bIsMerge,
+					bOppositeEntries);
+				Pair.bOppositeEntries = bOppositeEntries;
 
 				OutLaneToConflictIndices.FindOrAdd(LaneA).Add(ConflictIdx);
 				OutLaneToConflictIndices.FindOrAdd(LaneB).Add(ConflictIdx);
@@ -373,7 +462,7 @@ FIntersectionConflictEvalResult FIntersectionConflictSolver::EvaluateSingleConfl
 {
 	FIntersectionConflictEvalResult Result;
 
-	// 1. 若对向车已发生碰撞并停留在交点占用区，后车必须停住防止二次穿模撞击
+	// 1. 若对向车已发生碰撞并停留在交点占用区，未越过交点的来车必须停住防止二次穿模撞击
 	const float AccidentOccupyForward = Input.OtherHalfLengthCm + 260.0f;
 	const float AccidentOccupyPast = -(Input.OtherHalfLengthCm + 180.0f);
 	if (Input.bOtherCollided
@@ -388,7 +477,7 @@ FIntersectionConflictEvalResult FIntersectionConflictSolver::EvaluateSingleConfl
 		return Result;
 	}
 
-	// 已驶过交点中心的车辆不再对后方来车让行
+	// 2. 有效区间过滤：已驶过交点或距离交点过远不再让行
 	if (Input.SelfDistToConflictCm < -20.0f || Input.SelfDistToConflictCm > 2600.0f)
 	{
 		return Result;
@@ -398,20 +487,55 @@ FIntersectionConflictEvalResult FIntersectionConflictSolver::EvaluateSingleConfl
 		return Result;
 	}
 
-	const bool bOtherOccupyingConflict = (Input.OtherDistToConflictCm <= Input.OtherHalfLengthCm + 220.0f)
-		&& (Input.SelfDistToConflictCm > Input.SelfHalfLengthCm + 40.0f);
-	const bool bSelfOccupyingConflict = (Input.SelfDistToConflictCm <= Input.SelfHalfLengthCm + 150.0f)
-		&& (Input.OtherDistToConflictCm > Input.OtherHalfLengthCm + 150.0f);
+	// 3. 严格互斥的核心占用区判定（彻底消除对称互锁重叠区间）
+	const bool bOtherInCore = (Input.OtherDistToConflictCm <= Input.OtherHalfLengthCm + 40.0f)
+		&& (Input.OtherDistToConflictCm >= -(Input.OtherHalfLengthCm + 100.0f));
+	const bool bSelfInCore = (Input.SelfDistToConflictCm <= Input.SelfHalfLengthCm + 40.0f)
+		&& (Input.SelfDistToConflictCm >= -(Input.SelfHalfLengthCm + 100.0f));
 
-	if (bSelfOccupyingConflict)
+	if (bSelfInCore && !bOtherInCore)
 	{
 		return Result;
 	}
 
-	bool bSelfIsYieldSide = bOtherOccupyingConflict;
-	if (!bOtherOccupyingConflict)
+	// 4. 静止僵持 / 多车环锁破除判定
+	constexpr float StoppedSpeedCm = 30.0f;
+	const bool bOtherStopped = (Input.OtherSpeedCmPerSec <= StoppedSpeedCm);
+
+	auto IsSelfLowerPrecedenceThanOther = [&Input]() -> bool
 	{
-		// 双方都在接近交点：按到达时间窗 TTC + 静态优先级 + 确定性序号进行对称破缺
+		if (Input.SelfPriority != Input.OtherPriority)
+		{
+			return Input.SelfPriority < Input.OtherPriority;
+		}
+		if (Input.SelfLaneIndex != Input.OtherLaneIndex)
+		{
+			return Input.SelfLaneIndex > Input.OtherLaneIndex;
+		}
+		return Input.SelfSerial > Input.OtherSerial;
+	};
+
+	if (!bOtherInCore && bOtherStopped)
+	{
+		if (!IsSelfLowerPrecedenceThanOther()
+			|| (Input.DeadlockBreakWaitSec > 0.0f && Input.SelfYieldWaitTimeSec >= Input.DeadlockBreakWaitSec))
+		{
+			return Result;
+		}
+	}
+
+	// 5. 严格单向决定礼让方
+	bool bSelfIsYieldSide = false;
+	if (bOtherInCore && !bSelfInCore)
+	{
+		bSelfIsYieldSide = true;
+	}
+	else if (bSelfInCore && bOtherInCore)
+	{
+		bSelfIsYieldSide = IsSelfLowerPrecedenceThanOther();
+	}
+	else
+	{
 		const float EffSelfV = FMath::Max(300.0f, Input.SelfSpeedCmPerSec);
 		const float EffOtherV = FMath::Max(300.0f, Input.OtherSpeedCmPerSec);
 		const float SelfArrivalSec = FMath::Max(0.0f, Input.SelfDistToConflictCm - Input.SelfHalfLengthCm) / EffSelfV;
@@ -430,17 +554,9 @@ FIntersectionConflictEvalResult FIntersectionConflictSolver::EvaluateSingleConfl
 		{
 			bSelfIsYieldSide = false;
 		}
-		else if (Input.SelfPriority != Input.OtherPriority)
-		{
-			bSelfIsYieldSide = (Input.SelfPriority < Input.OtherPriority);
-		}
-		else if (Input.SelfLaneIndex != Input.OtherLaneIndex)
-		{
-			bSelfIsYieldSide = (Input.SelfLaneIndex > Input.OtherLaneIndex);
-		}
 		else
 		{
-			bSelfIsYieldSide = (Input.SelfSerial > Input.OtherSerial);
+			bSelfIsYieldSide = IsSelfLowerPrecedenceThanOther();
 		}
 	}
 
@@ -449,11 +565,23 @@ FIntersectionConflictEvalResult FIntersectionConflictSolver::EvaluateSingleConfl
 		return Result;
 	}
 
-	if (!ShouldVehicleYieldDeterministic(Input.RandomSeed, Input.SelfSerial, Input.OtherSerial, Input.ConflictId, Input.SelfYieldProbability))
+	// 6. 冲突严重度决定有效礼让概率（严重信号冲突仅对换相位清场残余移动车保护，其余放行暴露真实碰撞）
+	float EffectiveYieldProb = Input.SelfYieldProbability;
+	if (Input.Severity == EIntersectionConflictSeverity::SevereSignalConflict)
+	{
+		const bool bYieldToClearingVehicle = bOtherInCore && !Input.bSelfInsideIntersection && !bOtherStopped;
+		if (!bYieldToClearingVehicle)
+		{
+			EffectiveYieldProb = Input.SevereConflictYieldProbability;
+		}
+	}
+
+	if (!ShouldVehicleYieldDeterministic(Input.RandomSeed, Input.SelfSerial, Input.OtherSerial, Input.ConflictId, EffectiveYieldProb))
 	{
 		return Result;
 	}
 
+	// 7. 输出安全停车净距
 	Result.bShouldYield = true;
 	Result.YieldConflictId = Input.ConflictId;
 	Result.VirtualStopGapCm = FMath::Max(1.0f, Input.SelfDistToConflictCm - Input.SelfHalfLengthCm - Input.OtherHalfWidthCm - 150.0f);
