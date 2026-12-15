@@ -8,6 +8,7 @@
 #include "Components/ComboBoxString.h"
 #include "Components/HorizontalBox.h"
 #include "Components/HorizontalBoxSlot.h"
+#include "Components/ScrollBox.h"
 #include "Components/SizeBox.h"
 #include "Components/TextBlock.h"
 #include "Components/VerticalBox.h"
@@ -15,22 +16,56 @@
 #include "ZGVisualize/ZGVizLaneRowWidget.h"
 #include "ZoneGraphSettings.h"
 
+void UZGVizEdgeListWidget::SetPreviewStatus(const FText& Status)
+{
+	PreviewStatus = Status;
+	RefreshTitle();
+}
+
+void UZGVizEdgeListWidget::RefreshTitle()
+{
+	if (TitleText != nullptr)
+	{
+		const FText Title = FText::FromString(FString::Printf(TEXT("路口 %d　入口 %d　·　%d 条车道"),
+			CurrentZoneIndex, CurrentEdgeIndex, CurrentSlotCount));
+		TitleText->SetText(PreviewStatus.IsEmpty() ? Title : FText::Format(FText::FromString(TEXT("{0}\n{1}")), Title, PreviewStatus));
+	}
+}
+
 void UZGVizEdgeListWidget::SetEdge(const int32 InZoneIndex, const FZGVisualizeEdgeEntry& InEdge)
 {
-	// 记下来：行控件只知道自己对应哪个 Slot，转发事件时要补上 Zone / Edge。
+	UClass* WidgetClass = LaneRowWidgetClass.Get();
+	if (WidgetClass == nullptr)
+	{
+		WidgetClass = UZGVizLaneRowWidget::StaticClass();
+	}
+	bool bReuseRows = CurrentZoneIndex == InZoneIndex && CurrentEdgeIndex == InEdge.EdgeIndex
+		&& CurrentProfileID == InEdge.CurrentProfileID && LaneRows.Num() == InEdge.Slots.Num();
+	for (int32 Index = 0; bReuseRows && Index < LaneRows.Num(); ++Index)
+	{
+		const UZGVizLaneRowWidget* LaneRow = LaneRows[Index];
+		bReuseRows = LaneRow != nullptr && LaneRow->GetClass() == WidgetClass
+			&& LaneRow->GetParent() == ContentBox && LaneRow->GetSlotIndex() == InEdge.Slots[Index].SlotIndex;
+	}
+
 	CurrentZoneIndex = InZoneIndex;
 	CurrentEdgeIndex = InEdge.EdgeIndex;
+	CurrentProfileID = InEdge.CurrentProfileID;
+	CurrentSlotCount = InEdge.Slots.Num();
 
-	// 先把旧行撤掉。面板内容是按边整块换的，一条边也就几条车道，
-	// 池化省不下什么，反倒要维护一堆 Collapsed 的隐藏行。
-	for (UZGVizLaneRowWidget* LaneRow : LaneRows)
+	if (!bReuseRows)
 	{
-		if (LaneRow != nullptr)
+		for (UZGVizLaneRowWidget* LaneRow : LaneRows)
 		{
-			LaneRow->RemoveFromParent();
+			if (LaneRow != nullptr)
+			{
+				LaneRow->OnTurnTypeChanged.RemoveAll(this);
+				LaneRow->OnTurnMaskChanged.RemoveAll(this);
+				LaneRow->RemoveFromParent();
+			}
 		}
+		LaneRows.Reset();
 	}
-	LaneRows.Reset();
 
 	if (ContentBox == nullptr)
 	{
@@ -38,45 +73,58 @@ void UZGVizEdgeListWidget::SetEdge(const int32 InZoneIndex, const FZGVisualizeEd
 		return;
 	}
 
-	if (TitleText != nullptr)
-	{
-		TitleText->SetText(FText::FromString(FString::Printf(
-			TEXT("Zone %d - Edge %d - %d 个入口车道"), InZoneIndex, InEdge.EdgeIndex, InEdge.Slots.Num())));
-	}
+	RefreshTitle();
 
 	// 填 profile 下拉框：选项来自 UZoneGraphSettings，并选中当前这一份。
 	if (ProfileCombo != nullptr)
 	{
-		ProfileIDs.Reset();
-		ProfileCombo->ClearOptions();
+		TGuardValue<bool> SuppressChanged(bSuppressProfileChanged, true);
+		TArray<FGuid> OptionIDs;
+		TArray<FString> Labels;
 
 		if (const UZoneGraphSettings* Settings = GetDefault<UZoneGraphSettings>())
 		{
-			int32 SelectedIndex = INDEX_NONE;
 			for (const FZoneLaneProfile& Profile : Settings->GetLaneProfiles())
 			{
-				if (Profile.ID == InEdge.CurrentProfileID)
-				{
-					SelectedIndex = ProfileIDs.Num();
-				}
-				ProfileIDs.Add(Profile.ID);
-				ProfileCombo->AddOption(Profile.Name.ToString());
+				OptionIDs.Add(Profile.ID);
+				Labels.Add(FString::Printf(TEXT("%s (%.2f m)"), *Profile.Name.ToString(), Profile.GetLanesTotalWidth() / 100.0f));
 			}
-
-			if (ProfileIDs.IsValidIndex(SelectedIndex))
+		}
+		bool bOptionsMatch = ProfileIDs == OptionIDs && ProfileCombo->GetOptionCount() == Labels.Num();
+		for (int32 Index = 0; bOptionsMatch && Index < Labels.Num(); ++Index)
+		{
+			bOptionsMatch = ProfileCombo->GetOptionAtIndex(Index) == Labels[Index];
+		}
+		if (!bOptionsMatch)
+		{
+			ProfileCombo->ClearOptions();
+			ProfileIDs = MoveTemp(OptionIDs);
+			for (const FString& Label : Labels)
 			{
-				// 程序设置选中项也会触发 OnSelectionChanged，挡掉，否则一打开面板就被当成用户在换 profile。
-				TGuardValue<bool> SuppressChanged(bSuppressProfileChanged, true);
+				ProfileCombo->AddOption(Label);
+			}
+		}
+		const int32 SelectedIndex = ProfileIDs.IndexOfByKey(InEdge.CurrentProfileID);
+		if (ProfileCombo->GetSelectedIndex() != SelectedIndex)
+		{
+			if (SelectedIndex == INDEX_NONE)
+			{
+				ProfileCombo->ClearSelection();
+			}
+			else
+			{
 				ProfileCombo->SetSelectedIndex(SelectedIndex);
 			}
 		}
 	}
 
-	// 没指定行控件类时退回 C++ 基类。分两步写是因为 TSubclassOf 与 UClass* 在条件表达式里类型有歧义。
-	UClass* WidgetClass = LaneRowWidgetClass.Get();
-	if (WidgetClass == nullptr)
+	if (bReuseRows)
 	{
-		WidgetClass = UZGVizLaneRowWidget::StaticClass();
+		for (int32 Index = 0; Index < LaneRows.Num(); ++Index)
+		{
+			LaneRows[Index]->Configure(InEdge.Slots[Index]);
+		}
+		return;
 	}
 
 	// 按**物理入口车道**建行，而不是按连接路径：一条物理车道会分叉成多条 FZoneLaneData
@@ -93,14 +141,14 @@ void UZGVizEdgeListWidget::SetEdge(const int32 InZoneIndex, const FZGVisualizeEd
 		}
 
 		LaneRow->OnTurnTypeChanged.AddUObject(this, &UZGVizEdgeListWidget::HandleSlotTurnTypeChanged);
+		LaneRow->OnTurnMaskChanged.AddUObject(this, &UZGVizEdgeListWidget::HandleSlotTurnMaskChanged);
 
 		if (UVerticalBoxSlot* LaneSlot = ContentBox->AddChildToVerticalBox(LaneRow))
 		{
-			LaneSlot->SetPadding(FMargin(0.0f, 0.0f, 0.0f, 2.0f));
+			LaneSlot->SetPadding(FMargin(0.0f, 0.0f, 0.0f, 6.0f));
 			LaneSlot->SetHorizontalAlignment(HAlign_Fill);
 		}
 
-		// 兜底的下拉框是加进树时才建出来的，选项要等到这之后才填得上。
 		LaneRow->Configure(SlotEntry);
 
 		LaneRows.Add(LaneRow);
@@ -111,6 +159,11 @@ void UZGVizEdgeListWidget::HandleSlotTurnTypeChanged(const int32 SlotIndex, cons
 {
 	// 行控件只知道自己对应哪个 Slot，Zone / Edge 是面板在 SetEdge() 时记下的。
 	OnSlotTurnTypeChanged.Broadcast(CurrentZoneIndex, CurrentEdgeIndex, SlotIndex, NewType);
+}
+
+void UZGVizEdgeListWidget::HandleSlotTurnMaskChanged(const int32 SlotIndex, const int32 TurnMask)
+{
+	OnSlotTurnMaskChanged.Broadcast(CurrentZoneIndex, CurrentEdgeIndex, SlotIndex, TurnMask);
 }
 
 TSharedRef<SWidget> UZGVizEdgeListWidget::RebuildWidget()
@@ -128,6 +181,11 @@ TSharedRef<SWidget> UZGVizEdgeListWidget::RebuildWidget()
 void UZGVizEdgeListWidget::NativeConstruct()
 {
 	Super::NativeConstruct();
+	if (TitleText != nullptr)
+	{
+		TitleText->SetAutoWrapText(true);
+	}
+	RefreshTitle();
 
 	// 按钮可能来自 WBP，也可能是兜底树里建的，统一在这里接上点击。
 	if (CloseButton != nullptr)
@@ -178,6 +236,8 @@ void UZGVizEdgeListWidget::BuildFallbackTree()
 	CloseButton = WidgetTree->ConstructWidget<UButton>(UButton::StaticClass(), TEXT("CloseButton"));
 	UTextBlock* CloseLabel = WidgetTree->ConstructWidget<UTextBlock>(UTextBlock::StaticClass(), TEXT("CloseLabel"));
 	ContentBox = WidgetTree->ConstructWidget<UVerticalBox>(UVerticalBox::StaticClass(), TEXT("ContentBox"));
+	USizeBox* LaneScrollSize = WidgetTree->ConstructWidget<USizeBox>(USizeBox::StaticClass(), TEXT("LaneScrollSize"));
+	UScrollBox* LaneScroll = WidgetTree->ConstructWidget<UScrollBox>(UScrollBox::StaticClass(), TEXT("LaneScroll"));
 	UHorizontalBox* ProfileRow = WidgetTree->ConstructWidget<UHorizontalBox>(UHorizontalBox::StaticClass(), TEXT("ProfileRow"));
 	UTextBlock* ProfileLabel = WidgetTree->ConstructWidget<UTextBlock>(UTextBlock::StaticClass(), TEXT("ProfileLabel"));
 	ProfileCombo = WidgetTree->ConstructWidget<UComboBoxString>(UComboBoxString::StaticClass(), TEXT("ProfileCombo"));
@@ -205,12 +265,14 @@ void UZGVizEdgeListWidget::BuildFallbackTree()
 
 	// SizeBox 只装一个孩子：背景板。背景板里才是竖排的内容（标题行 + 各行）。
 	PanelSize->AddChild(Backdrop);
-	Backdrop->SetBrushColor(FLinearColor(0.0f, 0.0f, 0.0f, 0.6f));
+	Backdrop->SetBrushColor(FLinearColor(0.015f, 0.035f, 0.045f, 0.96f));
 
 	// 标题行：标题占满剩余宽度，关闭按钮按自身尺寸靠右。
 	if (TitleText != nullptr)
 	{
-		TitleText->SetText(FText::FromString(TEXT("Lanes")));
+		TitleText->SetText(FText::FromString(TEXT("入口车道")));
+		TitleText->SetColorAndOpacity(FSlateColor(FLinearColor(0.38f, 0.91f, 0.8f)));
+		TitleText->SetAutoWrapText(true);
 
 		if (UHorizontalBoxSlot* TitleSlot = HeaderRow->AddChildToHorizontalBox(TitleText))
 		{
@@ -242,7 +304,7 @@ void UZGVizEdgeListWidget::BuildFallbackTree()
 	// profile 行：标签 + 下拉框。放在车道行上方 —— 换 profile 会重建整份车道列表。
 	if (ProfileRow != nullptr && ProfileLabel != nullptr && ProfileCombo != nullptr)
 	{
-		ProfileLabel->SetText(FText::FromString(TEXT("Profile")));
+		ProfileLabel->SetText(FText::FromString(TEXT("车道预设")));
 		if (UHorizontalBoxSlot* LabelSlot = ProfileRow->AddChildToHorizontalBox(ProfileLabel))
 		{
 			LabelSlot->SetSize(FSlateChildSize(ESlateSizeRule::Automatic));
@@ -261,7 +323,17 @@ void UZGVizEdgeListWidget::BuildFallbackTree()
 		}
 	}
 
-	PanelColumn->AddChildToVerticalBox(ContentBox);
+	if (LaneScrollSize != nullptr && LaneScroll != nullptr)
+	{
+		LaneScrollSize->SetMaxDesiredHeight(420.0f);
+		LaneScroll->AddChild(ContentBox);
+		LaneScrollSize->AddChild(LaneScroll);
+		PanelColumn->AddChildToVerticalBox(LaneScrollSize);
+	}
+	else
+	{
+		PanelColumn->AddChildToVerticalBox(ContentBox);
+	}
 
 	if (UBorderSlot* ColumnSlot = Cast<UBorderSlot>(Backdrop->AddChild(PanelColumn)))
 	{

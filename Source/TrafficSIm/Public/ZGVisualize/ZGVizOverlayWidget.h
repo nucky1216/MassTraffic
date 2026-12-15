@@ -4,28 +4,120 @@
 
 #include "CoreMinimal.h"
 #include "Blueprint/UserWidget.h"
+#include "RoadTrafficEditSubsystem.h"
+#include "ZGVisualize/ZGVisualizeTypes.h"
 #include "ZGVizOverlayWidget.generated.h"
 
 class UCanvasPanel;
+class UButton;
+class UTextBlock;
+class AZoneGraphDrawActor;
 
-/**
- * 静态信息展示层：一块全屏画布，自身不吃点击，空白处的输入让给游戏。
- *
- * 路口标记不走这里 —— 它们是 UWidgetComponent，由 AZoneGraphDrawActor 直接锚在路口上，
- * 位置由 Slate 的世界部件层每帧投影，不经过本控件。
- *
- * 这里留给图例、标题、二级面板这类不随相机每帧变化的内容。
- * 目前还没有东西要展示，绘制 Actor 不会创建它。
- */
 UCLASS()
 class TRAFFICSIM_API UZGVizOverlayWidget : public UUserWidget
 {
 	GENERATED_BODY()
 
+public:
+	void SetDrawActor(AZoneGraphDrawActor* InDrawActor);
+	void SetFeedback(const FText& InFeedback);
+	bool SupportsCollapsedToolbar() const { return bSupportsCollapsedToolbar; }
+
+	UFUNCTION(BlueprintImplementableEvent, Category = "TrafficSim|RoadEdit")
+	void OnRoadEditorStatusChanged(const FText& Status, const FText& FeedbackTextValue);
+
 protected:
 	virtual TSharedRef<SWidget> RebuildWidget() override;
+	virtual void NativeConstruct() override;
+	virtual void NativeDestruct() override;
 
-	/** WBP 子类里放一个叫 ContentCanvas 的画布即可；没有的话由 C++ 建一块全屏的。 */
+	UFUNCTION()
+	void HandleDraftChanged();
+
+	UFUNCTION()
+	void HandleSelectionChanged(int32 ZoneIndex, int32 EdgeIndex);
+
+	UFUNCTION()
+	void HandleEditModeChanged(ERoadEditorToolMode NewMode);
+
+	UFUNCTION()
+	void HandleRoadModeClicked();
+
+	UFUNCTION()
+	void HandleSignalModeClicked();
+
+	UFUNCTION()
+	void HandleScanClicked();
+
+	UFUNCTION()
+	void HandleValidateClicked();
+
+	UFUNCTION()
+	void HandlePublishClicked();
+
+	UFUNCTION()
+	void HandlePrepareTrafficClicked();
+
+	UFUNCTION()
+	void HandleTrafficPhaseChanged(ERoadTrafficEditPhase Phase, const FString& Error);
+
+	UFUNCTION()
+	void HandleDiscardClicked();
+
+	UFUNCTION()
+	void HandleCloseClicked();
+
 	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
 	TObjectPtr<UCanvasPanel> ContentCanvas = nullptr;
+
+	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
+	TObjectPtr<UTextBlock> StatusText = nullptr;
+
+	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
+	TObjectPtr<UTextBlock> FeedbackText = nullptr;
+
+	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
+	TObjectPtr<UTextBlock> TrafficStatusText = nullptr;
+
+	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
+	TObjectPtr<UButton> ScanButton = nullptr;
+
+	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
+	TObjectPtr<UButton> ValidateButton = nullptr;
+
+	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
+	TObjectPtr<UButton> PrepareTrafficButton = nullptr;
+
+	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
+	TObjectPtr<UButton> DiscardButton = nullptr;
+
+	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
+	TObjectPtr<UButton> CloseButton = nullptr;
+
+	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
+	TObjectPtr<UButton> PublishButton = nullptr;
+
+	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
+	TObjectPtr<UButton> StartButton = nullptr;
+
+	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
+	TObjectPtr<UButton> RoadModeButton = nullptr;
+
+	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
+	TObjectPtr<UButton> SignalModeButton = nullptr;
+
+	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
+	TObjectPtr<UWidget> StatusChipsRow = nullptr;
+
+	UPROPERTY(BlueprintReadOnly, Category = "ZGVisualize", meta = (BindWidgetOptional))
+	TObjectPtr<UWidget> FeedbackBanner = nullptr;
+
+private:
+	void BuildFallbackTree();
+	void RefreshStatus();
+
+	TWeakObjectPtr<AZoneGraphDrawActor> DrawActor;
+	FText FeedbackMessage;
+	bool bSupportsCollapsedToolbar = false;
+	bool bEditToolsExpanded = false;
 };

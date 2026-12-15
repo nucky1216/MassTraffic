@@ -2,6 +2,8 @@
 
 
 #include "TrafficLightCountingProcessor.h"
+#include "HAL/IConsoleManager.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "TrafficLightFragment.h"
 #include "MassExecutionContext.h"
 #include "TrafficSimSubsystem.h"
@@ -10,11 +12,18 @@
 #include "MassRepresentationFragments.h"
 #include "MassRepresentationSubsystem.h"
 
+static TAutoConsoleVariable<int32> CVarTrafficSignalUseDeterministicPlan(
+	TEXT("TrafficSim.Signal.UseDeterministicPlan"),
+	1,
+	TEXT("是否启用基于预设合法相位库的确定性周期控制 (1=启用, 0=回退旧轮询)"),
+	ECVF_Default);
+
 UTrafficLightCountingProcessor::UTrafficLightCountingProcessor():EntityQuery(*this)
 {
 	ExecutionOrder.ExecuteInGroup = FName(TEXT("TrafficSim"));
 
 	bAutoRegisterWithProcessingPhases = true;
+	bRequiresGameThreadExecution = true;
 }
 
 void UTrafficLightCountingProcessor::ConfigureQueries()
@@ -44,32 +53,88 @@ void UTrafficLightCountingProcessor::Initialize(UObject& Owner)
 
 void UTrafficLightCountingProcessor::Execute(FMassEntityManager& EntityManager, FMassExecutionContext& Context)
 {
-	float DeltaTime = Context.GetDeltaTimeSeconds();
-	
-	EntityQuery.ForEachEntityChunk(EntityManager, Context, [this, DeltaTime](FMassExecutionContext& Context)
+	TRACE_CPUPROFILER_EVENT_SCOPE(UTrafficLightCountingProcessor_Execute);
+
+	if (!TrafficLightSubsystem || !TrafficSimSubsystem)
+	{
+		return;
+	}
+
+	const float DeltaTime = Context.GetDeltaTimeSeconds();
+	const bool bUseDeterministic = (CVarTrafficSignalUseDeterministicPlan.GetValueOnGameThread() != 0);
+	if (bUseDeterministic)
+	{
+		TrafficLightSubsystem->AdvanceSignalSimTime(DeltaTime);
+		TrafficLightSubsystem->MarkProcessorTickedThisFrame();
+		TrafficLightSubsystem->FlushPendingSignalPlanUpdates(&EntityManager);
+	}
+
+	const double SimTime = TrafficLightSubsystem->GetSignalSimTimeSeconds();
+	TArray<int32> ChangedZones;
+
+	EntityQuery.ForEachEntityChunk(EntityManager, Context, [this, DeltaTime, bUseDeterministic, SimTime, &ChangedZones](FMassExecutionContext& Context)
 	{
 		const TArrayView<FTrafficLightFragment>& TrafficLightFragments = Context.GetMutableFragmentView<FTrafficLightFragment>();
-		//const TArrayView<FMassActorFragment>& ActorFragments = Context.GetMutableFragmentView<FMassActorFragment>();
-		//const TArrayView<FMassRepresentationFragment> RepresentationList = Context.GetMutableFragmentView<FMassRepresentationFragment>();
-		//const TArrayView<FMassRepresentationLODFragment> RepresentationLODList = Context.GetMutableFragmentView<FMassRepresentationLODFragment>();
-	//	TArrayView<FTransformFragment> TransformFragments = Context.GetMutableFragmentView<FTransformFragment>();
 		for (int32 i = 0; i < Context.GetNumEntities(); i++)
 		{
 			FTrafficLightFragment& TrafficLightFragment = TrafficLightFragments[i];
-			//FMassActorFragment& ActorFragment = ActorFragments[i];
-			
+			if (bUseDeterministic && TrafficLightFragment.bUseSignalPlan && !TrafficLightFragment.PhaseControll)
+			{
+				const uint64 TargetRev = TrafficLightSubsystem->ActiveSignalPlanRevisions.FindRef(TrafficLightFragment.ZoneIndex);
+				if (TargetRev != 0 && TargetRev != TrafficLightFragment.AppliedPlanRevision)
+				{
+					if (const FIntersectionSignalPlan* LatestPlan = TrafficLightSubsystem->ActiveSignalPlans.Find(TrafficLightFragment.ZoneIndex))
+					{
+						TrafficLightFragment.ActiveSignalPlan = *LatestPlan;
+						TrafficLightFragment.AppliedPlanRevision = TargetRev;
+						if (TrafficSimSubsystem->ZoneGraphStorage)
+						{
+							TrafficLightSubsystem->ResolvePhaseOpenLanes(
+								*TrafficSimSubsystem->ZoneGraphStorage,
+								TrafficLightFragment.ActiveSignalPlan,
+								TrafficLightFragment.ResolvedPhases);
+						}
+					}
+				}
+				else if (TrafficLightFragment.ResolvedPhases.IsEmpty() && TrafficSimSubsystem->ZoneGraphStorage)
+				{
+					TrafficLightSubsystem->ResolvePhaseOpenLanes(
+						*TrafficSimSubsystem->ZoneGraphStorage,
+						TrafficLightFragment.ActiveSignalPlan,
+						TrafficLightFragment.ResolvedPhases);
+				}
+
+				FIntersectionSignalRuntimeState RuntimeState;
+				TArray<int32> OpenLanes;
+				if (UTrafficLightSubsystem::EvaluateSignalPlanAtTime(
+					TrafficLightFragment.ActiveSignalPlan,
+					TrafficLightFragment.ResolvedPhases,
+					SimTime,
+					RuntimeState,
+					OpenLanes))
+				{
+					const bool bChanged = (TrafficLightFragment.ActivePlanPhaseIndex != RuntimeState.ActivePhaseIndex)
+						|| (TrafficLightFragment.bActivePlanInClearance != RuntimeState.bInClearance);
+					TrafficLightFragment.ActivePlanPhaseIndex = RuntimeState.ActivePhaseIndex;
+					TrafficLightFragment.bActivePlanInClearance = RuntimeState.bInClearance;
+					TrafficLightFragment.TimeInDuration = RuntimeState.RemainingSeconds;
+					TrafficLightFragment.CurrentPhase = RuntimeState.ActivePhaseId;
+					if (bChanged)
+					{
+						TrafficLightSubsystem->SetPhaseLanesOpened(TrafficLightFragment.ZoneIndex, OpenLanes);
+						ChangedZones.AddUnique(TrafficLightFragment.ZoneIndex);
+					}
+				}
+				continue;
+			}
+
 			double& TimeInDuration = TrafficLightFragment.TimeInDuration;
 			TimeInDuration -= DeltaTime;
-
-			//RepresentationLODList[i].
-			//UE_LOG(LogTrafficLight, Log, TEXT("LODSignifcance:%f ZoneIndex:%d"), RepresentationLODList[i].LODSignificance, TrafficLightFragment.ZoneIndex);
 
 			//Default to Auto Set Pass Lanes 
 			if(!TrafficLightFragment.PhaseControll)
 			{
-				int32& SideIndex = TrafficLightFragment.CurrentSide;			
-				/*UE_LOG(LogTemp, Log, TEXT("UTrafficLightCountingProcessor::Execute: LeftTime=%f in ZoneIndex:%d"),
-					TimeInDuration, TrafficLightFragment.ZoneIndex);*/
+				int32& SideIndex = TrafficLightFragment.CurrentSide;
 				if (TimeInDuration <= 0.f)
 				{
 					ETrafficSignalType& CurrentSignal = TrafficLightFragment.CurrentLightState;
@@ -95,18 +160,14 @@ void UTrafficLightCountingProcessor::Execute(FMassEntityManager& EntityManager, 
 					}
 					else
 					{
-
 						SideIndex = (SideIndex + 1) % (*IntersectionData).Sides.Num();
 						CurrentSignal = SignalSequence[0];
 					}
 					TimeInDuration = TrafficLightFragment.LightDurations[CurrentSignal];
 
 					TrafficLightSubsystem->SetCrossBySignalState(TrafficLightFragment.ZoneIndex, CurrentSignal, SideIndex);
-					//TrafficLightSubsystem->DebugDrawState(TrafficLightFragment.ZoneIndex, TimeInDuration);
-
-
+					ChangedZones.AddUnique(TrafficLightFragment.ZoneIndex);
 				}
-
 			}
 			//Set Pass Lanes By PhaseList
 			else
@@ -116,6 +177,7 @@ void UTrafficLightCountingProcessor::Execute(FMassEntityManager& EntityManager, 
 					TrafficLightFragment.bRemainToYellow = false;
 					TArray<int32> EmptyOpenLanes;
 					TrafficLightSubsystem->SetPhaseLanesOpened(TrafficLightFragment.ZoneIndex, EmptyOpenLanes);
+					ChangedZones.AddUnique(TrafficLightFragment.ZoneIndex);
 				}
 				if(TimeInDuration <= 0.f)
 				{
@@ -124,15 +186,12 @@ void UTrafficLightCountingProcessor::Execute(FMassEntityManager& EntityManager, 
 						TrafficLightFragment.PhaseControll = false;
 						continue;
 					}
-					//ActorFragment.Get();
-					//set the next phase
 					TTuple<FName, double, double> CurPhase= TrafficLightFragment.PhaseList[0];
 					TrafficLightFragment.CurrentPhase = CurPhase.Get<0>();
 					TrafficLightFragment.PhaseList.RemoveAt(0);
 
 					TimeInDuration = CurPhase.Get<2>()-CurPhase.Get<1>();
 					FName PhaseName = CurPhase.Get<0>();
-					//Set Open Lanes
 					if(!TrafficLightFragment.CrossPhaseLanes.Contains(PhaseName))
 					{
 						UE_LOG(LogTemp, Error, TEXT("UTrafficLightCountingProcessor::Execute: CrossPhaseLanes not contains PhaseName:%s"), *PhaseName.ToString());
@@ -140,14 +199,15 @@ void UTrafficLightCountingProcessor::Execute(FMassEntityManager& EntityManager, 
 					}
 
 					TrafficLightSubsystem->SetPhaseLanesOpened(TrafficLightFragment.ZoneIndex, TrafficLightFragment.CrossPhaseLanes[PhaseName]);
+					ChangedZones.AddUnique(TrafficLightFragment.ZoneIndex);
 					TrafficLightFragment.bRemainToYellow = true;
-					//Debug
-					//TrafficLightSubsystem->DebugCrossPhase(TrafficLightFragment.CrossPhaseLanes[PhaseName]);
 				}
-				
-
 			}
-			
 		}
-		});
+	});
+
+	for (const int32 ZoneIndex : ChangedZones)
+	{
+		TrafficLightSubsystem->NotifyIntersectionSignalStateChanged(ZoneIndex);
+	}
 }

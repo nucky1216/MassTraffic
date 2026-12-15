@@ -14,8 +14,10 @@
 #include "Engine/DataTable.h"
 #include "TrafficTypes.h"
 #include "TimerManager.h"
+#include "Templates/Atomic.h"
 // Forward declare congestion enum (defined in LaneCongestionAdjustProcessor.h)
 enum class ELaneCongestionMetric : uint8;
+class URoadTrafficEditSubsystem;
 
 #include "TrafficSimSubsystem.generated.h"
 
@@ -145,6 +147,8 @@ public:
 
 	void InitializeTrafficTypes(TConstArrayView<FMassSpawnedEntityType> InTrafficTypes, FZoneGraphTag IntersectionTagIn);
 	void GetVehicleConfigs(TArray<float>& VehicleLenth, TArray<float>& PrefixSum);
+	uint64 GetTrafficSpawnGeneration() const;
+	bool IsTrafficSpawnRequestCurrent(uint64 Generation) const;
 	void BroadcastEntitySpawnedEvent(const TArray<FName>& VehIDs,
 		const TArray<int32>& VehTypes,
 		const TArray<FVector>& VehPositions);
@@ -191,6 +195,11 @@ public:
 	TMap<FZoneGraphTag, FTagLaneSpeed> TagLaneSpeed;
 	TMap<FZoneGraphTag, FTagLaneGap> TagLaneGap;
 private:
+	friend class URoadTrafficEditSubsystem;
+	void SuspendTrafficSpawning();
+	void ClearRemovedTrafficState(const TArray<FName>& RemovedVehicleIds);
+
+	TAtomic<uint64> TrafficSpawnGeneration{0};
 	bool bManualSim = false;
 	TMap<FName, FMassEntityHandle> VehIDToEntityMap;
 

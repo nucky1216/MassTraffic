@@ -1,22 +1,32 @@
 #include "ZGVisualize/ZGVizLaneRowWidget.h"
 #include "Blueprint/WidgetTree.h"
+#include "Components/Button.h"
+#include "Components/CheckBox.h"
 #include "Components/ComboBoxString.h"
 #include "Components/HorizontalBox.h"
 #include "Components/HorizontalBoxSlot.h"
 #include "Components/TextBlock.h"
+#include "Components/VerticalBox.h"
+#include "Components/VerticalBoxSlot.h"
+#include "Components/WrapBox.h"
 
 namespace
 {
-	/** 枚举值 -> 下拉框里显示的文字。走反射，枚举加值这里自动跟上。 */
-	FString TurnTypeToDisplayName(const FZoneLaneSlotType Value)
+	FString TurnMaskToDisplayName(const int32 TurnMask)
 	{
-		const UEnum* EnumPtr = StaticEnum<FZoneLaneSlotType>();
-		if (EnumPtr == nullptr)
+		const FZoneLaneSlotType Preset = FSlotInfor::GetPresetTypeForMask(TurnMask);
+		if (Preset != FZoneLaneSlotType::UseTurnMask)
 		{
-			return FString::Printf(TEXT("%d"), (int32)Value);
+			const UEnum* EnumPtr = StaticEnum<FZoneLaneSlotType>();
+			return EnumPtr != nullptr ? EnumPtr->GetDisplayNameTextByValue(static_cast<int64>(Preset)).ToString() : SlotTypeToString(Preset);
 		}
 
-		return EnumPtr->GetDisplayNameTextByValue((int64)Value).ToString();
+		TArray<FString> Names;
+		if ((TurnMask & static_cast<int32>(EZoneLaneTurnFlags::Straight)) != 0) Names.Add(TEXT("Straight"));
+		if ((TurnMask & static_cast<int32>(EZoneLaneTurnFlags::LeftTurn)) != 0) Names.Add(TEXT("Left"));
+		if ((TurnMask & static_cast<int32>(EZoneLaneTurnFlags::RightTurn)) != 0) Names.Add(TEXT("Right"));
+		if ((TurnMask & static_cast<int32>(EZoneLaneTurnFlags::TurnAround)) != 0) Names.Add(TEXT("Round"));
+		return Names.IsEmpty() ? TEXT("None") : FString::Join(Names, TEXT(" + "));
 	}
 }
 
@@ -25,55 +35,79 @@ void UZGVizLaneRowWidget::Configure(const FZGVisualizeSlotEntry& InSlot)
 	SlotIndex = InSlot.SlotIndex;
 	DisplayIndex = InSlot.DisplayIndex;
 	LaneCount = InSlot.LaneCount;
+	bCandidateLaneCount = InSlot.bCandidateLaneCount;
 	bConfigured = InSlot.bConfigured;
-	TurnType = InSlot.SlotType;
-
-	if (LaneLabel != nullptr)
-	{
-		// 标签写「车道 N」而不是 storage 里的 lane 下标：用户看到的是物理入口车道。
-		// 括号里是它分叉出的路径数；未配置约束时标出来，因为那时下拉框显示的是占位值。
-		// 用 DisplayIndex 而不是 SlotIndex+1：后者是从右往左数的数据下标，
-		// 而面板按驾驶习惯从左往右编号。
-		LaneLabel->SetText(FText::FromString(bConfigured
-			? FString::Printf(TEXT("车道 %d（%d 条路径）"), DisplayIndex, LaneCount)
-			: FString::Printf(TEXT("车道 %d（未配置约束）"), DisplayIndex)));
-	}
-
-	if (TurnTypeCombo != nullptr)
-	{
-		// 程序动下拉框期间都别当成用户操作：FillComboOptions() 里的 ClearOptions()
-		// 和下面的 SetSelectedOption() 都会触发 OnSelectionChanged。
-		TGuardValue<bool> SuppressCallback(bSuppressSelectionChanged, true);
-
-		FillComboOptions();
-		TurnTypeCombo->SetSelectedOption(TurnTypeToDisplayName(TurnType));
-	}
+	AllowedTurns = InSlot.AllowedTurns;
+	ConnectedTurns = InSlot.ConnectedTurns;
+	bUseCustomDestination = InSlot.bUseCustomDestination;
+	RefreshSelection();
 }
 
 TSharedRef<SWidget> UZGVizLaneRowWidget::RebuildWidget()
 {
-	// 没有 WBP 子类时搭一棵最小树：左边标签，右边下拉框。
 	if (WidgetTree != nullptr && WidgetTree->RootWidget == nullptr)
 	{
-		UHorizontalBox* RootBox = WidgetTree->ConstructWidget<UHorizontalBox>(UHorizontalBox::StaticClass(), TEXT("RootBox"));
+		UVerticalBox* RootBox = WidgetTree->ConstructWidget<UVerticalBox>(UVerticalBox::StaticClass(), TEXT("RootBox"));
+		UWrapBox* TurnsBox = WidgetTree->ConstructWidget<UWrapBox>(UWrapBox::StaticClass(), TEXT("TurnsBox"));
+		UHorizontalBox* ModeBox = WidgetTree->ConstructWidget<UHorizontalBox>(UHorizontalBox::StaticClass(), TEXT("ModeBox"));
 		LaneLabel = WidgetTree->ConstructWidget<UTextBlock>(UTextBlock::StaticClass(), TEXT("LaneLabel"));
-		TurnTypeCombo = WidgetTree->ConstructWidget<UComboBoxString>(UComboBoxString::StaticClass(), TEXT("TurnTypeCombo"));
+		StraightCheckBox = WidgetTree->ConstructWidget<UCheckBox>(UCheckBox::StaticClass(), TEXT("StraightCheckBox"));
+		LeftTurnCheckBox = WidgetTree->ConstructWidget<UCheckBox>(UCheckBox::StaticClass(), TEXT("LeftTurnCheckBox"));
+		RightTurnCheckBox = WidgetTree->ConstructWidget<UCheckBox>(UCheckBox::StaticClass(), TEXT("RightTurnCheckBox"));
+		TurnAroundCheckBox = WidgetTree->ConstructWidget<UCheckBox>(UCheckBox::StaticClass(), TEXT("TurnAroundCheckBox"));
+		CustomCheckBox = WidgetTree->ConstructWidget<UCheckBox>(UCheckBox::StaticClass(), TEXT("CustomCheckBox"));
+		ClearTurnsButton = WidgetTree->ConstructWidget<UButton>(UButton::StaticClass(), TEXT("ClearTurnsButton"));
 
-		if (RootBox != nullptr && LaneLabel != nullptr && TurnTypeCombo != nullptr)
+		if (RootBox != nullptr && TurnsBox != nullptr && ModeBox != nullptr && LaneLabel != nullptr
+			&& StraightCheckBox != nullptr && LeftTurnCheckBox != nullptr && RightTurnCheckBox != nullptr
+			&& TurnAroundCheckBox != nullptr && CustomCheckBox != nullptr && ClearTurnsButton != nullptr)
 		{
-			// 标签占满剩下的宽度，下拉框按自身尺寸靠右。
-			if (UHorizontalBoxSlot* LabelSlot = RootBox->AddChildToHorizontalBox(LaneLabel))
+			const auto AddLabel = [this](UContentWidget* Parent, const FName Name, const TCHAR* Text)
 			{
-				LabelSlot->SetSize(FSlateChildSize(ESlateSizeRule::Fill));
-				LabelSlot->SetVerticalAlignment(VAlign_Center);
-			}
+				UTextBlock* Label = WidgetTree->ConstructWidget<UTextBlock>(UTextBlock::StaticClass(), Name);
+				if (Label != nullptr)
+				{
+					FSlateFontInfo Font = Label->GetFont();
+					Font.Size = 14;
+					Label->SetFont(Font);
+					Label->SetText(FText::FromString(Text));
+					Parent->SetContent(Label);
+				}
+			};
+			AddLabel(StraightCheckBox, TEXT("StraightLabel"), TEXT("直行"));
+			AddLabel(LeftTurnCheckBox, TEXT("LeftTurnLabel"), TEXT("左转"));
+			AddLabel(RightTurnCheckBox, TEXT("RightTurnLabel"), TEXT("右转"));
+			AddLabel(TurnAroundCheckBox, TEXT("TurnAroundLabel"), TEXT("掉头"));
+			AddLabel(CustomCheckBox, TEXT("CustomLabel"), TEXT("自定义"));
+			AddLabel(ClearTurnsButton, TEXT("ClearTurnsLabel"), TEXT("禁止全部"));
+			CustomCheckBox->SetToolTipText(FText::FromString(TEXT("使用原有目的入口和槽位；当前面板不能编辑目的地。")));
+			ClearTurnsButton->SetToolTipText(FText::FromString(TEXT("将该车道设置为禁止所有转向；这不同于未配置约束。")));
 
-			if (UHorizontalBoxSlot* ComboSlot = RootBox->AddChildToHorizontalBox(TurnTypeCombo))
+			FSlateFontInfo LabelFont = LaneLabel->GetFont();
+			LabelFont.Size = 14;
+			LaneLabel->SetFont(LabelFont);
+			LaneLabel->SetAutoWrapText(true);
+			TurnsBox->SetInnerSlotPadding(FVector2D(4.0f, 2.0f));
+			TurnsBox->AddChildToWrapBox(StraightCheckBox);
+			TurnsBox->AddChildToWrapBox(LeftTurnCheckBox);
+			TurnsBox->AddChildToWrapBox(RightTurnCheckBox);
+			TurnsBox->AddChildToWrapBox(TurnAroundCheckBox);
+
+			if (UHorizontalBoxSlot* CustomSlot = ModeBox->AddChildToHorizontalBox(CustomCheckBox))
 			{
-				ComboSlot->SetSize(FSlateChildSize(ESlateSizeRule::Automatic));
-				ComboSlot->SetVerticalAlignment(VAlign_Center);
+				CustomSlot->SetSize(FSlateChildSize(ESlateSizeRule::Fill));
+				CustomSlot->SetVerticalAlignment(VAlign_Center);
 			}
-
+			if (UHorizontalBoxSlot* ClearSlot = ModeBox->AddChildToHorizontalBox(ClearTurnsButton))
+			{
+				ClearSlot->SetVerticalAlignment(VAlign_Center);
+			}
+			RootBox->AddChildToVerticalBox(LaneLabel);
+			RootBox->AddChildToVerticalBox(TurnsBox);
+			if (UVerticalBoxSlot* ModeSlot = RootBox->AddChildToVerticalBox(ModeBox))
+			{
+				ModeSlot->SetPadding(FMargin(0.0f, 2.0f, 0.0f, 4.0f));
+			}
 			WidgetTree->RootWidget = RootBox;
 		}
 	}
@@ -85,26 +119,165 @@ void UZGVizLaneRowWidget::NativeConstruct()
 {
 	Super::NativeConstruct();
 
+	if (StraightCheckBox != nullptr) StraightCheckBox->OnCheckStateChanged.AddUniqueDynamic(this, &UZGVizLaneRowWidget::HandleStraightChanged);
+	if (LeftTurnCheckBox != nullptr) LeftTurnCheckBox->OnCheckStateChanged.AddUniqueDynamic(this, &UZGVizLaneRowWidget::HandleLeftTurnChanged);
+	if (RightTurnCheckBox != nullptr) RightTurnCheckBox->OnCheckStateChanged.AddUniqueDynamic(this, &UZGVizLaneRowWidget::HandleRightTurnChanged);
+	if (TurnAroundCheckBox != nullptr) TurnAroundCheckBox->OnCheckStateChanged.AddUniqueDynamic(this, &UZGVizLaneRowWidget::HandleTurnAroundChanged);
+	if (CustomCheckBox != nullptr) CustomCheckBox->OnCheckStateChanged.AddUniqueDynamic(this, &UZGVizLaneRowWidget::HandleCustomChanged);
+	if (ClearTurnsButton != nullptr) ClearTurnsButton->OnClicked.AddUniqueDynamic(this, &UZGVizLaneRowWidget::HandleClearTurnsClicked);
+
+	const bool bHasMaskControls = StraightCheckBox != nullptr && LeftTurnCheckBox != nullptr
+		&& RightTurnCheckBox != nullptr && TurnAroundCheckBox != nullptr
+		&& CustomCheckBox != nullptr && ClearTurnsButton != nullptr;
 	if (TurnTypeCombo != nullptr)
 	{
 		TurnTypeCombo->OnSelectionChanged.AddUniqueDynamic(this, &UZGVizLaneRowWidget::HandleComboSelectionChanged);
-
-		// 程序动下拉框期间都别当成用户操作。
-		TGuardValue<bool> SuppressCallback(bSuppressSelectionChanged, true);
-
-		// 没绑 WBP 时下拉框是上面建的，NativeConstruct 早于 Configure()，
-		// 所以选项要在这里补一遍；绑了 WBP 的话这里也是第一次能填的时机。
-		FillComboOptions();
-
-		if (TurnTypeCombo->GetSelectedOption().IsEmpty())
+		if (bHasMaskControls)
 		{
-			TurnTypeCombo->SetSelectedOption(TurnTypeToDisplayName(TurnType));
+			TurnTypeCombo->SetVisibility(ESlateVisibility::Collapsed);
 		}
 	}
-	else
+	else if (!bHasMaskControls)
 	{
-		UE_LOG(LogTemp, Warning, TEXT("UZGVizLaneRowWidget: no combo box bound. Name it exactly 'TurnTypeCombo' in the widget blueprint, otherwise the turn type cannot be changed."));
+		UE_LOG(LogTemp, Warning, TEXT("UZGVizLaneRowWidget: incomplete turn mask controls; bind all direction checkboxes, CustomCheckBox and ClearTurnsButton."));
 	}
+	RefreshSelection();
+}
+
+void UZGVizLaneRowWidget::RefreshSelection()
+{
+	TGuardValue<bool> SuppressCallback(bSuppressSelectionChanged, true);
+	if (LaneLabel != nullptr)
+	{
+		const FString State = !bConfigured ? TEXT("自动连接（未配置约束）；")
+			: bUseCustomDestination ? TEXT("自定义目标；")
+			: AllowedTurns == 0 ? TEXT("禁止全部转向；") : TEXT("");
+		const FString Paths = LaneCount == INDEX_NONE ? TEXT("路径待重算")
+			: FString::Printf(bCandidateLaneCount ? TEXT("候选 %d 条路径") : TEXT("现网 %d 条路径"), LaneCount);
+		const FString FullInfo = FString::Printf(TEXT("车道 %d / 槽位 %d（%s%s）"), DisplayIndex, SlotIndex, *State, *Paths);
+		const FText ConnectedToolTip = LaneCount == INDEX_NONE ? FText::GetEmpty()
+			: FText::Format(FText::FromString(TEXT("实际连接方向：{0}")),
+				FText::FromString(ConnectedTurns == 0 ? TEXT("无") : TurnMaskToDisplayName(ConnectedTurns)));
+
+		UWidget* BadgeWidget = WidgetTree != nullptr ? WidgetTree->FindWidget(TEXT("LaneIndexBadge")) : nullptr;
+		if (BadgeWidget != nullptr)
+		{
+			LaneLabel->SetText(FText::AsNumber(DisplayIndex));
+			const FText CombinedToolTip = ConnectedToolTip.IsEmpty()
+				? FText::FromString(FullInfo)
+				: FText::Format(FText::FromString(TEXT("{0}\n{1}")), FText::FromString(FullInfo), ConnectedToolTip);
+			LaneLabel->SetToolTipText(CombinedToolTip);
+			BadgeWidget->SetToolTipText(CombinedToolTip);
+		}
+		else
+		{
+			LaneLabel->SetText(FText::FromString(FullInfo));
+			LaneLabel->SetToolTipText(ConnectedToolTip);
+		}
+	}
+
+	const int32 DisplayMask = GetTurnMaskForControls();
+	if (StraightCheckBox != nullptr) StraightCheckBox->SetIsChecked((DisplayMask & static_cast<int32>(EZoneLaneTurnFlags::Straight)) != 0);
+	if (LeftTurnCheckBox != nullptr) LeftTurnCheckBox->SetIsChecked((DisplayMask & static_cast<int32>(EZoneLaneTurnFlags::LeftTurn)) != 0);
+	if (RightTurnCheckBox != nullptr) RightTurnCheckBox->SetIsChecked((DisplayMask & static_cast<int32>(EZoneLaneTurnFlags::RightTurn)) != 0);
+	if (TurnAroundCheckBox != nullptr) TurnAroundCheckBox->SetIsChecked((DisplayMask & static_cast<int32>(EZoneLaneTurnFlags::TurnAround)) != 0);
+	if (CustomCheckBox != nullptr) CustomCheckBox->SetIsChecked(bConfigured && bUseCustomDestination);
+
+	if (TurnTypeCombo != nullptr)
+	{
+		FillComboOptions();
+		if (bConfigured || DisplayMask != 0)
+		{
+			TurnTypeCombo->SetSelectedIndex(OptionValues.IndexOfByKey(bConfigured && bUseCustomDestination ? INDEX_NONE : DisplayMask));
+		}
+		else
+		{
+			TurnTypeCombo->ClearSelection();
+		}
+	}
+}
+
+int32 UZGVizLaneRowWidget::GetTurnMaskForControls() const
+{
+	return (bConfigured ? (bUseCustomDestination ? 0 : AllowedTurns) : ConnectedTurns) & FSlotInfor::AllTurnMask;
+}
+
+void UZGVizLaneRowWidget::HandleStraightChanged(const bool bChecked)
+{
+	HandleTurnFlagChanged(EZoneLaneTurnFlags::Straight, bChecked);
+}
+
+void UZGVizLaneRowWidget::HandleLeftTurnChanged(const bool bChecked)
+{
+	HandleTurnFlagChanged(EZoneLaneTurnFlags::LeftTurn, bChecked);
+}
+
+void UZGVizLaneRowWidget::HandleRightTurnChanged(const bool bChecked)
+{
+	HandleTurnFlagChanged(EZoneLaneTurnFlags::RightTurn, bChecked);
+}
+
+void UZGVizLaneRowWidget::HandleTurnAroundChanged(const bool bChecked)
+{
+	HandleTurnFlagChanged(EZoneLaneTurnFlags::TurnAround, bChecked);
+}
+
+void UZGVizLaneRowWidget::HandleTurnFlagChanged(const EZoneLaneTurnFlags Flag, const bool bChecked)
+{
+	if (bSuppressSelectionChanged)
+	{
+		return;
+	}
+	const int32 FlagMask = static_cast<int32>(Flag);
+	const int32 CurrentMask = GetTurnMaskForControls();
+	SetTurnMaskFromUser(bChecked ? CurrentMask | FlagMask : CurrentMask & ~FlagMask);
+}
+
+void UZGVizLaneRowWidget::HandleCustomChanged(const bool bChecked)
+{
+	if (bSuppressSelectionChanged)
+	{
+		return;
+	}
+	if (!bChecked)
+	{
+		if (bConfigured && bUseCustomDestination)
+		{
+			SetTurnMaskFromUser(0);
+		}
+		return;
+	}
+	if (bConfigured && bUseCustomDestination)
+	{
+		return;
+	}
+	bConfigured = true;
+	bUseCustomDestination = true;
+	RefreshSelection();
+	OnTurnTypeChanged.Broadcast(SlotIndex, FZoneLaneSlotType::Custom);
+}
+
+void UZGVizLaneRowWidget::HandleClearTurnsClicked()
+{
+	if (!bSuppressSelectionChanged)
+	{
+		SetTurnMaskFromUser(0);
+	}
+}
+
+void UZGVizLaneRowWidget::SetTurnMaskFromUser(const int32 TurnMask)
+{
+	if (!FSlotInfor::IsValidTurnMask(TurnMask)
+		|| (bConfigured && !bUseCustomDestination && AllowedTurns == TurnMask))
+	{
+		RefreshSelection();
+		return;
+	}
+	bConfigured = true;
+	bUseCustomDestination = false;
+	AllowedTurns = TurnMask;
+	RefreshSelection();
+	OnTurnMaskChanged.Broadcast(SlotIndex, TurnMask);
 }
 
 void UZGVizLaneRowWidget::FillComboOptions()
@@ -114,42 +287,22 @@ void UZGVizLaneRowWidget::FillComboOptions()
 		return;
 	}
 
-	const UEnum* EnumPtr = StaticEnum<FZoneLaneSlotType>();
-	if (EnumPtr == nullptr)
-	{
-		return;
-	}
-
 	TurnTypeCombo->ClearOptions();
 	OptionValues.Reset();
 
-	// NumEnums() 会比实际枚举值多一项：引擎注册枚举时会**运行期**追加一个 `_MAX`
-	//（值 = 原最大值 + 1，见 UObjectGlobals.cpp 里硬编码的 bAddMaxKeyIfMissing），
-	// 它排在末尾、不带任何元数据。所以既不能用 HasMetaData("Hidden") 拦
-	//（对运行期追加的项恒为 false），也不能用 GetMaxEnumValue() 比
-	//（那个函数遍历的 Names 里已经含 _MAX，会把 10 当成最大值）。
-	// 只有按索引跳过末尾这一项才靠谱 —— 引擎自己的 EnumEditorUtils.cpp:68 就这么写。
-	// 放进去的后果是下拉框多一个 "MAX" 伪项，选中会把非法的 10 写进存储。
-	const int32 SelectableCount = FMath::Max(EnumPtr->NumEnums() - 1, 0);
-	for (int32 Index = 0; Index < SelectableCount; ++Index)
+	for (int32 TurnMask = 0; TurnMask <= FSlotInfor::AllTurnMask; ++TurnMask)
 	{
-		OptionValues.Add((FZoneLaneSlotType)EnumPtr->GetValueByIndex(Index));
-		TurnTypeCombo->AddOption(EnumPtr->GetDisplayNameTextByIndex(Index).ToString());
+		OptionValues.Add(TurnMask);
+		TurnTypeCombo->AddOption(TurnMaskToDisplayName(TurnMask));
 	}
+	OptionValues.Add(INDEX_NONE);
+	TurnTypeCombo->AddOption(TEXT("Custom"));
 
 	bOptionsFilled = true;
 }
 
 void UZGVizLaneRowWidget::HandleComboSelectionChanged(FString SelectedItem, ESelectInfo::Type SelectionType)
 {
-	// 这里刻意**不**按 ESelectInfo::Direct 过滤，虽然程序设置选中项时引擎会带上它。
-	// 因为收起的下拉框拿到键盘焦点时按上/下方向键，SComboBox 走的也是
-	// SetSelectedItem() 的单参重载（内部默认就是 Direct）—— 按 Direct 过滤会把
-	// 键盘改值一起吞掉：界面显示变了、TurnType 和存储却没变，最糟的那种不一致。
-	// 区分"谁改的"只能靠自己显式设的标志。
-	//
-	// SelectedItem / SelectionType 都不参与判断：反查靠 GetSelectedIndex() 取下标，
-	// 比拿显示名查表可靠（显示名万一撞了不会静默丢值）。
 	if (bSuppressSelectionChanged)
 	{
 		return;
@@ -161,12 +314,11 @@ void UZGVizLaneRowWidget::HandleComboSelectionChanged(FString SelectedItem, ESel
 		return;
 	}
 
-	const FZoneLaneSlotType NewValue = OptionValues[SelectedIndex];
-	if (NewValue == TurnType)
+	const int32 NewMask = OptionValues[SelectedIndex];
+	if (NewMask == INDEX_NONE)
 	{
+		HandleCustomChanged(true);
 		return;
 	}
-
-	TurnType = NewValue;
-	OnTurnTypeChanged.Broadcast(SlotIndex, TurnType);
+	SetTurnMaskFromUser(NewMask);
 }

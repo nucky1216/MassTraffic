@@ -15,7 +15,7 @@ class UZGVizLaneRowWidget;
 DECLARE_MULTICAST_DELEGATE(FOnZGVizEdgePanelClosed);
 
 /**
- * 车道面板：显示**一条边**的车道列表，每行一个转向下拉框。
+ * 车道面板：显示**一条边**的车道列表，每行独立编辑转向掩码。
  *
  * 它只服务"边视图" —— 用户点了某个边图标之后，这里列出那条边的车道。
  * 面板自己不读 ZoneGraph 存储、也不决定选中语义，那些都在 AZoneGraphDrawActor 里。
@@ -37,14 +37,16 @@ class TRAFFICSIM_API UZGVizEdgeListWidget : public UUserWidget
 	GENERATED_BODY()
 
 public:
-	/** 用一条边的车道填充面板；重复调用会先撤掉旧行再重建。 */
+	/** 用一条边的车道填充面板；入口结构不变时复用现有行。 */
 	void SetEdge(int32 InZoneIndex, const FZGVisualizeEdgeEntry& InEdge);
+	void SetPreviewStatus(const FText& Status);
 
 	/** 关闭按钮出口。 */
 	FOnZGVizEdgePanelClosed OnCloseRequested;
 
 	/** 某条物理入口车道的转向被用户改了，绘制 Actor 订阅它。 */
 	FOnZGVizSlotTurnTypeChanged OnSlotTurnTypeChanged;
+	FOnZGVizSlotTurnMaskChanged OnSlotTurnMaskChanged;
 
 	/** 用户想换这条边所在整段路的 lane profile，绘制 Actor 订阅它。 */
 	FOnZGVizEdgeProfileChanged OnProfileChanged;
@@ -65,6 +67,7 @@ protected:
 	void HandleCloseClicked();
 
 	void HandleSlotTurnTypeChanged(int32 SlotIndex, FZoneLaneSlotType NewType);
+	void HandleSlotTurnMaskChanged(int32 SlotIndex, int32 TurnMask);
 
 	UFUNCTION()
 	void HandleProfileSelectionChanged(FString SelectedItem, ESelectInfo::Type SelectionType);
@@ -86,6 +89,9 @@ protected:
 	TObjectPtr<UComboBoxString> ProfileCombo = nullptr;
 
 private:
+	void RefreshTitle();
+	FText PreviewStatus;
+	int32 CurrentSlotCount = 0;
 	/** 搭纯 C++ 兜底树。只有 WidgetTree 里还没有根控件时才会被调用。 */
 	void BuildFallbackTree();
 
@@ -99,6 +105,7 @@ private:
 	 *  向上转发时要靠这两个补全。 */
 	int32 CurrentZoneIndex = INDEX_NONE;
 	int32 CurrentEdgeIndex = INDEX_NONE;
+	FGuid CurrentProfileID;
 
 	/** 与 ProfileCombo 的选项一一对应（按 AddOption 的顺序）。 */
 	TArray<FGuid> ProfileIDs;

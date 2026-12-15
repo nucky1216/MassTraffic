@@ -52,6 +52,15 @@ void UDynamicSpawnProcessor::ConfigureQueries()
 void UDynamicSpawnProcessor::Execute(FMassEntityManager& EntityManager, FMassExecutionContext& Context)
 {
 	UE_LOG(LogTrafficSim, VeryVerbose, TEXT("DynamicSpawnProcessor.."));
+	if (TrafficSimSubsystem == nullptr)
+	{
+		return;
+	}
+	const uint64 SpawnGeneration = TrafficSimSubsystem->GetTrafficSpawnGeneration();
+	if (!TrafficSimSubsystem->IsTrafficSpawnRequestCurrent(SpawnGeneration))
+	{
+		return;
+	}
 
 	if (VehicleLenth.Num() == 0)
 	{
@@ -59,10 +68,6 @@ void UDynamicSpawnProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 		UE_LOG(LogTrafficSim, Warning, TEXT("No Vehicle Config"));
 		return;
 	}
-
-	TArray<FName> NewSpawnVehIDs;
-	TArray<int32> NewSpawnVehTypeIndex;
-	TArray<FVector> NewSpawnLocations;
 
 	TMultiMap<int32, FSpawnPointData> ReadySpawnLocs;
 	auto SelectRandomItem = [&]()
@@ -152,9 +157,6 @@ void UDynamicSpawnProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 
 						if (Configs[i].Controlled)
 						{
-							NewSpawnVehIDs.Add(VehID);
-							NewSpawnVehTypeIndex.Add(Config.VehicleTypes[Config.SpawnVehicleIDIndex]);
-							NewSpawnLocations.Add(LaneLocation.Position);
 							Config.SpawnVehicleIDIndex++;
 						}
 					}
@@ -210,11 +212,24 @@ void UDynamicSpawnProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 			TWeakObjectPtr<UMassRepresentationSubsystem> WeakRepSubsystem = RepSubsystem;
 
 			FMassEntityTemplate EntityTemplateCopy = *EntityTemplatePtr; // full copy (immutable data)
-			EntityManager.Defer().PushCommand<FMassDeferredCreateCommand>([EntityTemplateCopy,  LaneLocationsCopy = MoveTemp(LaneLocationsCopy), ConfigIndexCopy, WeakTrafficSim, WeakRepSubsystem](FMassEntityManager& System) mutable
+			EntityManager.Defer().PushCommand<FMassDeferredCreateCommand>([EntityTemplateCopy, LaneLocationsCopy = MoveTemp(LaneLocationsCopy), ConfigIndexCopy, WeakTrafficSim, WeakRepSubsystem, SpawnGeneration](FMassEntityManager& System) mutable
 			{
+				UTrafficSimSubsystem* LiveTrafficSim = WeakTrafficSim.Get();
+				if (LiveTrafficSim == nullptr || !LiveTrafficSim->IsTrafficSpawnRequestCurrent(SpawnGeneration)
+					|| LiveTrafficSim->ZoneGraphStorage == nullptr)
+				{
+					return;
+				}
+				for (const FSpawnPointData& SpawnData : LaneLocationsCopy)
+				{
+					if (!LiveTrafficSim->ZoneGraphStorage->Lanes.IsValidIndex(SpawnData.LaneLocation.LaneHandle.Index))
+					{
+						return;
+					}
+				}
 				// 1. Create with shared fragments
 				TArray<FMassEntityHandle> NewEntities;
-				TSharedRef<FMassEntityManager::FEntityCreationContext> CreationContext = System.BatchCreateEntities(
+				TSharedPtr<FMassEntityManager::FEntityCreationContext> CreationContext = System.BatchCreateEntities(
 					EntityTemplateCopy.GetArchetype(),
 					EntityTemplateCopy.GetSharedFragmentValues(),
 					LaneLocationsCopy.Num(),
@@ -224,10 +239,9 @@ void UDynamicSpawnProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 				System.BatchSetEntityFragmentsValues(CreationContext->GetEntityCollection(), EntityTemplateCopy.GetInitialFragmentValues());
 
 				// 3. Runtime custom init (similar to VehicleParamsInitProcessor essentials)
-				UWorld* World = System.GetWorld();
-				UTrafficSimSubsystem* TrafficSimSubsystemLocal = World ? World->GetSubsystem<UTrafficSimSubsystem>() : nullptr;
-
-			
+				TArray<FName> NewSpawnVehIDs;
+				TArray<int32> NewSpawnVehTypeIndex;
+				TArray<FVector> NewSpawnLocations;
 
 				for (int32 i = 0; i < NewEntities.Num(); ++i)
 				{
@@ -262,6 +276,12 @@ void UDynamicSpawnProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 					MoveFrag.Speed = FMath::RandRange(MoveFrag.MinSpeed, MoveFrag.TargetSpeed);
 					MoveFrag.VehID = LaneLocationsCopy[i].VehID;
 					WeakTrafficSim->RegisterVehPlateID(MoveFrag.VehID, NewEntities[i]);
+					if (LaneLocationsCopy[i].Controlled)
+					{
+						NewSpawnVehIDs.Add(MoveFrag.VehID);
+						NewSpawnVehTypeIndex.Add(ConfigIndexCopy);
+						NewSpawnLocations.Add(LaneLoc.Position);
+					}
 					
 					if(MoveFrag.Speed==0.0 || MoveFrag.TargetSpeed==0.0)
 					{
@@ -305,12 +325,15 @@ void UDynamicSpawnProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 					}
 
 				}
+				CreationContext.Reset();
+				if (!NewSpawnVehIDs.IsEmpty())
+				{
+					LiveTrafficSim->BroadcastEntitySpawnedEvent(NewSpawnVehIDs, NewSpawnVehTypeIndex, NewSpawnLocations);
+				}
 				//UE_LOG(LogTrafficSim, Log, TEXT("Deferred Spawned Entity Num:%d ConfigIndex:%d"), NewEntities.Num(), ConfigIndexCopy);
 			});
 		}
 
-		if (NewSpawnVehIDs.Num() != 0)
-			TrafficSimSubsystem->BroadcastEntitySpawnedEvent(NewSpawnVehIDs, NewSpawnVehTypeIndex, NewSpawnLocations);
 	}
 	// Removed MassSpawnerSubsystem spawning & initializer processor usage; deferred commands will flush later.
 	// Removed invalid call to EntityManager.Defer().BatchCreateEntities();

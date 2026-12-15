@@ -4,21 +4,31 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
+#include "TimerManager.h"
 #include "ZoneGraphTypes.h"
+#include "ZGVisualize/RoadCameraRequest.h"
 #include "ZGVisualize/ZGVisualizeTypes.h"
 #include "ZGVisualize/ZoneGraphLineRenderer.h"
 #include "ZoneGraphDrawActor.generated.h"
 
+class ACameraActor;
 class APlayerController;
 class AZoneGraphData;
+class ULineBatchComponent;
+class UProceduralMeshComponent;
 class UWidgetComponent;
 class UZGVizClickableWidget;
 class UZGVizEdgeListWidget;
 class UZGVizLaneRowWidget;
+class UZGVizOverlayWidget;
 struct FZoneGraphStorage;
 
 /** 选择状态变化时广播，UI 层据此刷新自己的高亮。 */
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnZGVizSelectionChanged, int32, ZoneIndex, int32, EdgeIndex);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnZGVizRebuildFinished, bool, bSuccess, const FString&, Error);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE(FOnZGVizEditDraftChanged);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnZGVizEditModeChanged, ERoadEditorToolMode, NewMode);
+DECLARE_MULTICAST_DELEGATE_TwoParams(FOnZGVizSignalEdgeMarkerClicked, int32 /*ZoneIndex*/, int32 /*EdgeIndex*/);
 
 /**
  * 把运行期 ZoneGraph 画成线条，并缓存一份"Zone / 边"模型供选择 UI 使用。
@@ -114,12 +124,15 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "TrafficSim|ZGVisualize|Selection")
 	bool GetZoneEdges(int32 ZoneIndex, TArray<FZGVisualizeEdgeEntry>& OutEdges) const;
 
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadEdit")
+	bool GetEditingZoneEdges(int32 ZoneIndex, TArray<FZGVisualizeEdgeEntry>& OutEdges) const;
+
 	/**
 	 * 改一条车道的转向（LaneIndex 是 GetZoneEdges() 返回的 Lanes 里的值，即存储下标）。
 	 *
-	 * 写的是**作者层**约束：SlotTypes[StartEntryId].LaneSlots[SourceSlotIndex].Type。
+	 * 写入待提交的作者层草稿：SlotTypes[StartEntryId].LaneSlots[SourceSlotIndex]。
 	 * 不直接写 FZoneLaneData::TurnType —— 那是烘焙时算出来的结果，重建会把它整份重算覆盖。
-	 * 所以调用本函数后要走一次 RebuildAndApplyZoneGraph() 才能看到新的 TurnType 与连接拓扑。
+	 * 调用 RebuildAndApplyZoneGraph() 成功后才会更新活动快照、TurnType 与连接拓扑。
 	 *
 	 * 影响的是 GetNextLanesFromPhaseLane 那条配时路径，它读 FZoneLaneData::TurnType；
 	 * 而 FSide::TurnTypeToLanes 是另一套独立推导的（TrafficTypes.cpp 里按边索引取模算），
@@ -137,6 +150,10 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "TrafficSim|ZGVisualize|Selection")
 	bool SetSlotTurnType(int32 ZoneIndex, int32 EntryId, int32 SlotIndex, FZoneLaneSlotType NewType);
 
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|ZGVisualize|Selection")
+	bool SetSlotTurnMask(int32 ZoneIndex, int32 EntryId, int32 SlotIndex,
+		UPARAM(meta = (Bitmask, BitmaskEnum = "/Script/ZoneGraph.EZoneLaneTurnFlags")) int32 TurnMask);
+
 	/**
 	 * 把某条边所在**整段路**的 lane profile 换成指定的一份。
 	 *
@@ -144,7 +161,7 @@ public:
 	 * 只改一端会让另一端因车道数不匹配而断开 —— ConnectLanes 是 2cm 精确匹配，
 	 * 连不上时不报错，表现为「车开到那儿就没了」。
 	 *
-	 * 改 profile 的同时会把路口点上的 SlotTypes 调整到新的朝内车道数。
+	 * 槽位保留从右起的编号。若任一关联入口将失去本草稿已编辑的车道，整次更换失败。
 	 *
 	 * @param ProfileID UZoneGraphSettings 里某份 profile 的 ID
 	 */
@@ -156,13 +173,153 @@ public:
 	void GetAvailableLaneProfiles(TArray<FGuid>& OutIDs, TArray<FString>& OutNames) const;
 
 	/**
-	 * 用当前作者层快照重建 ZoneGraph storage 并提交，随后重建面板模型并重画连线。
-	 *
-	 * 提交是**逐字段替换**（保留 DataHandle），不是整体赋值 —— 后者会用局部 storage 的无效句柄
-	 * 覆盖掉注册期句柄，而旧句柄在 FZoneGraphLaneHandle::IsValid() 看来仍然有效，会变成静默指错。
+	 * 构建并提交作者层草稿，失败时丢弃草稿并保留活动快照和 storage。
+	 * 编辑 UI 打开或草稿由该 UI 持有时会拒绝发布并保留草稿。
+	 * 其他调用尚未协调车辆、信号或其他消费者，调用方必须自行保证它们不会使用旧图。
 	 */
 	UFUNCTION(BlueprintCallable, Category = "TrafficSim|ZGVisualize|Selection")
 	bool RebuildAndApplyZoneGraph();
+
+	bool ApplyRoadEditorDraft();
+
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|ZGVisualize|Selection")
+	bool HasPendingZoneGraphEdits() const { return bHasEditDraft; }
+
+	/** 只读获取当前活动或编辑草稿的作者层快照（仅供外部程序化道路系统读取，不返回可写引用）。 */
+	TConstArrayView<FZoneShapeSnapshot> GetActiveOrDraftSnapshots(bool bPreferDraft = true) const;
+
+	/** 查询指定快照、路口边与物理槽位在候选校验中的实际连通转向掩码。 */
+	bool QuerySlotCandidateConnectedTurns(int32 SnapshotIndex, int32 EntryId, int32 SlotIndex, int32& OutConnectedTurnsMask) const;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficSim|ZGVisualize|Selection")
+	FString LastRebuildError;
+
+	UPROPERTY(BlueprintAssignable, Category = "TrafficSim|ZGVisualize|Selection")
+	FOnZGVizRebuildFinished OnRebuildFinished;
+
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadEdit")
+	bool OpenRoadEditor();
+
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadEdit")
+	bool CloseRoadEditor();
+
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|RoadEdit")
+	bool IsRoadEditorOpen() const { return !RoadEditorSourceData.IsExplicitlyNull(); }
+
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|RoadEdit")
+	bool IsRoadEditorDataSetCurrent() const;
+
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|RoadEdit")
+	bool HasZoneGraphShapeSnapshots() const;
+
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadEdit")
+	bool ValidateZoneGraphEditDraft();
+
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadEdit")
+	bool DiscardZoneGraphEditDraft();
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficSim|RoadEdit")
+	FZGVizDraftValidationResult LastDraftValidation;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficSim|RoadEdit")
+	FString LastRoadEditorError;
+
+	UPROPERTY(BlueprintAssignable, Category = "TrafficSim|RoadEdit")
+	FOnZGVizEditDraftChanged OnEditDraftChanged;
+
+	/** 信号相位编辑态下点击场景入口边标签时触发（不切换车道编辑，只交由信号面板切换焦点/网格高亮）。 */
+	FOnZGVizSignalEdgeMarkerClicked OnSignalEdgeMarkerClicked;
+
+	/** 面板上的关闭按钮：关面板 + 清选中 + 退出边视图（回到路口视图）。 */
+	void HandleEdgePanelCloseRequested();
+
+	void HandleSlotTurnTypeChanged(int32 ZoneIndex, int32 EntryId, int32 SlotIndex, FZoneLaneSlotType NewType);
+	void HandleSlotTurnMaskChanged(int32 ZoneIndex, int32 EntryId, int32 SlotIndex, int32 TurnMask);
+
+	void HandleEdgeProfileChanged(int32 ZoneIndex, int32 EdgeIndex, FGuid ProfileID);
+	DECLARE_DELEGATE_RetVal_ThreeParams(bool, FPresentRoadPanel, APlayerController*, int32, const FZGVisualizeEdgeEntry&);
+	DECLARE_DELEGATE_OneParam(FSetRoadPanelStatus, const FText&);
+	FPresentRoadPanel PresentGameplayPanel;
+	FSimpleDelegate CloseGameplayPanel;
+	FSetRoadPanelStatus SetGameplayPanelStatus;
+
+	DECLARE_DELEGATE_RetVal_TwoParams(bool, FPresentSignalPanel, APlayerController*, int32 /*ZoneIndex*/);
+	FPresentSignalPanel PresentSignalPanel;
+	FSimpleDelegate CloseSignalPanel;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficSim|RoadEdit")
+	ERoadEditorToolMode ActiveEditMode = ERoadEditorToolMode::RoadLane;
+
+	UPROPERTY(BlueprintAssignable, Category = "TrafficSim|RoadEdit")
+	FOnZGVizEditModeChanged OnEditModeChanged;
+
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadEdit", meta = (DisplayName = "切换编辑器模式"))
+	void SetEditMode(ERoadEditorToolMode NewMode);
+
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadEdit", meta = (DisplayName = "打开路口信号相位面板"))
+	bool ShowSignalPanel(int32 ZoneIndex);
+
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadEdit", meta = (DisplayName = "关闭路口信号相位面板"))
+	void HideSignalPanel();
+
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|RoadEdit")
+	bool IsSignalPanelVisible() const { return SignalPanelZoneIndex != INDEX_NONE; }
+
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadEdit", meta = (DisplayName = "绘制信号相位转向路径预览"))
+	bool SetSignalPreviewLanes(int32 ZoneIndex, const TArray<int32>& GreenLanes, const TArray<int32>& RedLanes);
+
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadEdit", meta = (DisplayName = "绘制信号相位轨迹与冲突预览"))
+	bool SetSignalPreviewState(
+		int32 ZoneIndex,
+		const TArray<int32>& GreenLanes,
+		const TArray<int32>& ConflictGreenLanes,
+		const TArray<int32>& RedStopEdgeIndices,
+		const TArray<FVector>& ConflictPoints,
+		bool bInClearance);
+
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadEdit", meta = (DisplayName = "设置空闲隐藏路网辅助线"))
+	void SetIdleHideNetworkLines(bool bHide);
+
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadEdit", meta = (DisplayName = "闪烁高亮信号编辑入口边范围"))
+	bool SetSignalFocusedEdge(int32 ZoneIndex, int32 EdgeIndex);
+
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadEdit", meta = (DisplayName = "清除入口边闪烁高亮"))
+	void ClearSignalFocusedEdge();
+
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|RoadEdit", meta = (DisplayName = "获取入口边闪烁线条数量"))
+	int32 GetSignalFocusedEdgeLineCount() const;
+
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|RoadEdit", meta = (DisplayName = "获取信号预览线条数量"))
+	int32 GetSignalPreviewLineCount() const;
+
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadEdit", meta = (DisplayName = "清除信号相位预览线"))
+	void ClearSignalPreview();
+
+	/** 只读获取用于信号相位预览的有效 ZoneGraphStorage（有草稿且可重建时优先候选图，否则回退活动图） */
+	bool ResolveStorageForSignalPreview(FZoneGraphStorage& OutCandidateStorage, const FZoneGraphStorage*& OutActiveStorage) const;
+
+	FRoadCameraHandler RoadCameraHandler;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "ZGVisualize|UI")
+	TSubclassOf<UZGVizOverlayWidget> RoadEditorWidgetClass;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "ZGVisualize|UI")
+	int32 RoadEditorZOrder = 12;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "ZGVisualize|UI")
+	bool bShowCandidatePreviewOnValidation = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "ZGVisualize|UI")
+	bool bAutoPreviewPanelEdits = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "ZGVisualize|UI")
+	FLinearColor CandidatePreviewColor = FLinearColor(0.0f, 0.8f, 1.0f, 1.0f);
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "ZGVisualize|UI")
+	bool bOverlayActiveNetworkInPreview = false;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "ZGVisualize|UI", meta = (EditCondition = "bOverlayActiveNetworkInPreview"))
+	float CandidatePreviewHeight = 25.0f;
 
 	UPROPERTY(BlueprintAssignable, Category = "ZGVisualize|Selection")
 	FOnZGVizSelectionChanged OnSelectionChanged;
@@ -215,7 +372,7 @@ public:
 	void HideEdgePanel();
 
 	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "TrafficSim|ZGVisualize|UI")
-	bool IsEdgePanelVisible() const { return EdgeListWidget != nullptr; }
+	bool IsEdgePanelVisible() const { return PanelZoneIndex != INDEX_NONE && PanelEdgeIndex != INDEX_NONE; }
 
 	/** 路口图标用哪个控件类；留空则用 C++ 基类（引擎默认按钮外观）。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "ZGVisualize|UI")
@@ -227,10 +384,19 @@ public:
 
 	/**
 	 * 边图标在屏幕上的整体尺寸（Slate 单位），零表示不约束。
-	 * 比路口图标宽得多 —— 边图标要装下 "Edge 3 - 2 lane(s)" 这种横条文字。
+	 * 比路口图标宽得多 —— 边图标要装下 "Edge 3 - 2 path(s)" 这种横条文字。
 	 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "ZGVisualize|UI")
-	FVector2D EdgeMarkerDrawSize = FVector2D(150.0, 32.0);
+	FVector2D EdgeMarkerDrawSize = FVector2D(168.0, 40.0);
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "ZGVisualize|UI")
+	bool bFocusCameraOnEdgeClick = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "ZGVisualize|UI", meta = (ClampMin = "1.0", Units = "cm", EditCondition = "bFocusCameraOnEdgeClick"))
+	float EdgeFocusDistance = 1800.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "ZGVisualize|UI", meta = (ClampMin = "0.0", Units = "cm", EditCondition = "bFocusCameraOnEdgeClick"))
+	float EdgeFocusHeight = 900.0f;
 
 	/** 车道面板用哪个控件类；留空则用 C++ 基类。 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "ZGVisualize|UI")
@@ -293,11 +459,22 @@ protected:
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
 private:
+	bool CommitZoneGraph(bool bFromEditor);
 	bool ResolveZoneGraphData();
+	void BindZoneGraphData(AZoneGraphData* Data);
+	void InvalidateZoneGraphData(AActor* Data);
+	void ReleaseRoadEditorSessionIfUnused();
+
+	void HandleZoneGraphDataDestroyed(AActor* Data);
+
+	UFUNCTION()
+	void HandleZoneGraphDataEndPlay(AActor* Data, EEndPlayReason::Type EndPlayReason);
+
 	void ResolveIntersectionFilter();
 
-	/** 确保渲染器拿到了世界的持久线 batcher。扫描与可视化两个入口都靠它。 */
+	/** 确保渲染器使用当前 Actor 的线批次组件。 */
 	bool EnsureRendererReady();
+	void ReleaseRenderer();
 
 	/** 撤掉上一次扫描留下的高亮，当前选中的路口会保留。 */
 	void ClearScannedHighlights();
@@ -318,6 +495,8 @@ private:
 	void SyncMarkerSelection();
 
 	void HandleMarkerPicked(const FZGVisualizePick& InPick);
+	void FocusCameraOnEdge(int32 ZoneIndex, int32 EdgeIndex);
+	void ReleaseEdgeFocusCamera();
 
 	/** 销毁所有边图标组件。不动选中态，也不动路口图标。 */
 	void ReleaseEdgeMarkers();
@@ -325,13 +504,20 @@ private:
 	/** 把当前选中的边刷到每个边图标，让图标的选中态跟上。 */
 	void SyncEdgeMarkerSelection();
 
-	/** 面板上的关闭按钮：关面板 + 清选中 + 退出边视图（回到路口视图）。 */
-	void HandleEdgePanelCloseRequested();
-
-	/** 面板上的车道转向被改了：写进存储，再把面板刷一遍。 */
-	void HandleSlotTurnTypeChanged(int32 ZoneIndex, int32 EntryId, int32 SlotIndex, FZoneLaneSlotType NewType);
-
-	void HandleEdgeProfileChanged(int32 ZoneIndex, int32 EdgeIndex, FGuid ProfileID);
+	void BeginEditDraftLocked();
+	void RecordEditedSlot(int32 SnapshotIndex, int32 EntryId, int32 SlotIndex);
+	void ResetEditDraft();
+	bool IsEditBaseCurrentLocked() const;
+	void NotifyDraftChanged();
+	void SchedulePanelRefresh();
+	void RefreshSelectedEdgePanel();
+	void UpdatePanelPreviewStatus();
+	void RefreshLaneNumberMarkers(int32 ZoneIndex, const FZGVisualizeEdgeEntry& Edge);
+	void ReleaseLaneNumberMarkers();
+	bool GetZoneEdgesInternal(int32 ZoneIndex, TArray<FZGVisualizeEdgeEntry>& OutEdges, bool bUseDraft) const;
+	void ReportPanelEditFailure(bool bProfileRequest);
+	bool DrawCandidatePreview(const FZoneGraphStorage& Candidate);
+	void ClearCandidatePreview();
 
 	/** 一个路口一个标记组件，键是 Zone 索引。只在路口视图下非空。 */
 	UPROPERTY(Transient)
@@ -341,9 +527,60 @@ private:
 	UPROPERTY(Transient)
 	TMap<int32, TObjectPtr<UWidgetComponent>> EdgeMarkerComponents;
 
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UWidgetComponent>> LaneNumberMarkers;
+
 	/** 车道面板，挂在 viewport 上；没打开时为空。 */
 	UPROPERTY(Transient)
 	TObjectPtr<UZGVizEdgeListWidget> EdgeListWidget;
+
+	UPROPERTY(Transient)
+	TObjectPtr<ACameraActor> EdgeFocusCamera;
+	TWeakObjectPtr<APlayerController> EdgeFocusController;
+	TWeakObjectPtr<AActor> PreviousEdgeViewTarget;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UZGVizOverlayWidget> RoadEditorWidget;
+
+	UPROPERTY(Transient)
+	TObjectPtr<ULineBatchComponent> NetworkLineBatch;
+
+	UPROPERTY(Transient)
+	TObjectPtr<ULineBatchComponent> CandidatePreviewLineBatch;
+
+	void UpdateNetworkLineVisibility();
+	void HandleSignalEdgeBlinkTimer();
+
+	UPROPERTY(Transient)
+	TObjectPtr<ULineBatchComponent> SignalPreviewLineBatch;
+
+	UPROPERTY(Transient)
+	TObjectPtr<ULineBatchComponent> SignalFocusedEdgeLineBatch;
+
+	UPROPERTY(Transient)
+	TObjectPtr<UProceduralMeshComponent> SignalFocusedEdgeGridMesh;
+
+	FTimerHandle SignalEdgeBlinkTimer;
+	bool bIdleHideNetworkLines = false;
+	bool bSignalFocusedEdgeBlinkOn = true;
+	int32 EdgeMarkerZoneIndex = INDEX_NONE;
+	int32 SignalFocusedZoneIndex = INDEX_NONE;
+	int32 SignalFocusedEdgeIndex = INDEX_NONE;
+
+	void SetPanelStatus(const FText& Status);
+	bool bGameplayPanel = false;
+	int32 PanelZoneIndex = INDEX_NONE;
+	int32 PanelEdgeIndex = INDEX_NONE;
+	int32 SignalPanelZoneIndex = INDEX_NONE;
+	bool bPanelPreviewPending = false;
+	bool bNetworkLineVisibilitySuppressed = false;
+	struct FSlotConnections
+	{
+		int32 Count = 0;
+		int32 Turns = 0;
+	};
+	bool bHasCandidateSlotConnections = false;
+	TMap<FIntVector, FSlotConnections> CandidateSlotConnections;
 
 	/** 打开标记之前的鼠标光标状态，关闭时还原。 */
 	bool bSavedShowMouseCursor = false;
@@ -374,13 +611,32 @@ private:
 	const FZGVisualizeZoneEntry* FindZoneEntry(int32 ZoneIndex) const;
 	static const FZGVisualizeEdgeEntry* FindEdgeEntry(const FZGVisualizeZoneEntry& Zone, int32 EdgeIndex);
 
-	/**
-	 * 与 UTrafficSimSubsystem 的局限一致：只取世界里找到的第一个 AZoneGraphData。
-	 *
-	 * 刻意不用 const：车道转向的编辑要写进存储（GetStorageMutable() 是非 const 成员）。
-	 * 其余用途都只调 const 接口（GetStorage() / GetStorageLock()），放宽没有副作用。
-	 */
-	AZoneGraphData* ZoneGraphData = nullptr;
+	TWeakObjectPtr<AZoneGraphData> ZoneGraphData;
+	TWeakObjectPtr<AZoneGraphData> RoadEditorSourceData;
+	TWeakObjectPtr<UWorld> DataObserverWorld;
+	FDelegateHandle DataDestroyedHandle;
+
+	UPROPERTY(Transient)
+	TArray<FZoneShapeSnapshot> EditDraftSnapshots;
+
+	UPROPERTY(Transient)
+	TArray<FZoneShapeSnapshot> EditBaseSnapshots;
+
+	UPROPERTY(Transient)
+	FZoneGraphStorage EditBaseStorage;
+
+	UPROPERTY(Transient)
+	FZoneGraphBuildSettings EditBaseBuildSettings;
+
+	TWeakObjectPtr<AZoneGraphData> EditSourceData;
+	uint32 EditBaseShapeHash = 0;
+	bool bHasEditDraft = false;
+	bool bHasProfileEditDraft = false;
+	bool bDraftRequiresCoordinator = false;
+	FString LastProfileConflict;
+	bool bPanelProfileRefreshPending = false;
+	TMap<TPair<int32, int32>, int32> HighestEditedSlotByEntry;
+	FTimerHandle PendingPanelUpdateTimer;
 
 	FZGVisualizeLineRenderer Renderer;
 	TArray<FZGVisualizeZoneEntry> ZoneEntries;

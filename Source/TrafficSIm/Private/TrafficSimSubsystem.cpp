@@ -112,11 +112,14 @@ void UTrafficSimSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 void UTrafficSimSubsystem::Deinitialize()
 {
+	FWorldDelegates::OnWorldInitializedActors.RemoveAll(this);
 	LaneToEntitiesMap.Empty();
 	AdjMergeLanes.Empty();
 	ZoneGraphStorage = nullptr;
 	mutableZoneGraphSotrage = nullptr;
 	ZoneGraphData = nullptr;
+	ZoneGraphSubsystem = nullptr;
+	World = nullptr;
 
 	Super::Deinitialize();
 }
@@ -202,6 +205,11 @@ void UTrafficSimSubsystem::GetZonesSeg(TArray<FVector> Points, FZoneGraphTag Any
 
 void UTrafficSimSubsystem::FillVehsOnLane(TArray<int32> LaneIndice, TArray<float> StartDist, TArray<float> EndDist, float CruiseSpeed, UPARAM(ref) FTagLaneFillGap& TagLaneFillGap,
 	UPARAM(ref)TArray<FName>& VehIDs, UPARAM(ref)TArray<int32>& VehTypeIndice, TArray<FName>& UsedVehIDs, TArray<int32>& UsedVehTypes){
+	const uint64 SpawnGeneration = GetTrafficSpawnGeneration();
+	if (!IsTrafficSpawnRequestCurrent(SpawnGeneration))
+	{
+		return;
+	}
 	if (!ZoneGraphStorage)
 	{
 		UE_LOG(LogTrafficSim, Error, TEXT("ZoneGraphData is not initialized! Cannot fill vehicles on lane."));
@@ -347,9 +355,14 @@ void UTrafficSimSubsystem::FillVehsOnLane(TArray<int32> LaneIndice, TArray<float
 
 
 	// 在一个自定义 Processor 或合适初始化阶段调用
+	TWeakObjectPtr<UTrafficSimSubsystem> WeakTrafficSim(this);
 	EntityManager.Defer().PushCommand<FMassDeferredCreateCommand>(
-		[this,UniqueTypeIndices, CruiseSpeed, TypeToVehInfoMap](FMassEntityManager& System) mutable
+		[this, WeakTrafficSim, SpawnGeneration, UniqueTypeIndices, CruiseSpeed, TypeToVehInfoMap](FMassEntityManager& System) mutable
 		{
+			if (!WeakTrafficSim.IsValid() || !WeakTrafficSim->IsTrafficSpawnRequestCurrent(SpawnGeneration))
+			{
+				return;
+			}
 			for (int32 TypeIndex : UniqueTypeIndices)
 			{
 				if (!EntityTemplates.IsValidIndex(TypeIndex))
@@ -823,6 +836,11 @@ void UTrafficSimSubsystem::ClearAllEntities()
 
 void UTrafficSimSubsystem::AddSpawnPointAtLane(int32 LaneIndex, float DistanceAlongLane, float CruiseSpeed, UMassEntityConfigAsset* EntityConfigAsset, TArray<FName> VehIDs, TArray<int32> VehTypes,UPARAM(ref)FTagLaneFillGap TagLaneFillGap)
 {
+	const uint64 SpawnGeneration = GetTrafficSpawnGeneration();
+	if (!IsTrafficSpawnRequestCurrent(SpawnGeneration))
+	{
+		return;
+	}
 	if (!World || !ZoneGraphStorage)
 	{
 		UE_LOG(LogTrafficSim, Warning, TEXT("AddSpawnPointAtLane: World or ZoneGraphStorage invalid."));
@@ -884,17 +902,23 @@ void UTrafficSimSubsystem::AddSpawnPointAtLane(int32 LaneIndex, float DistanceAl
 
 	FMassEntityManager& EntityManager = EntitySubsystem->GetMutableEntityManager();
 	const FMassArchetypeSharedFragmentValues& SharedValues = Template.GetSharedFragmentValues();
+	const FMassEntityTemplate TemplateCopy = Template;
+	TWeakObjectPtr<UTrafficSimSubsystem> WeakTrafficSim(this);
 
 	// 使用 deferred 命令在安全时机创建并初始化实体（避免同步 API）
 	EntityManager.Defer().PushCommand<FMassDeferredCreateCommand>(
-		[this, LaneLocation, CruiseSpeed, VehIDs, VehTypes, &Template, SharedValues,MinGap,MaxGap](FMassEntityManager& System)
+		[WeakTrafficSim, SpawnGeneration, LaneLocation, CruiseSpeed, VehIDs, VehTypes, TemplateCopy, SharedValues,MinGap,MaxGap](FMassEntityManager& System)
 		{
+			if (!WeakTrafficSim.IsValid() || !WeakTrafficSim->IsTrafficSpawnRequestCurrent(SpawnGeneration))
+			{
+				return;
+			}
 			TArray<FMassEntityHandle> Spawned;
 			TSharedRef<FMassEntityManager::FEntityCreationContext> Ctx =
-				System.BatchCreateEntities(Template.GetArchetype(), SharedValues, 1, Spawned);
+				System.BatchCreateEntities(TemplateCopy.GetArchetype(), SharedValues, 1, Spawned);
 
 			// 应用模板初始片段值
-			System.BatchSetEntityFragmentsValues(Ctx->GetEntityCollection(), Template.GetInitialFragmentValues());
+			System.BatchSetEntityFragmentsValues(Ctx->GetEntityCollection(), TemplateCopy.GetInitialFragmentValues());
 
 			if (Spawned.Num() == 1)
 			{
@@ -1081,7 +1105,12 @@ bool UTrafficSimSubsystem::FindFrontVehicle(int32 LaneIndex, int32 NextLaneIndex
 	int32 CurIndex = VehiclesPtr.IndexOfByPredicate([CurVehicle](const FLaneVehicle* const& V) {
 		return V->EntityHandle == CurVehicle;
 		});
-	const FLaneVehicle* CurLaneVehiclePtr = (CurIndex != INDEX_NONE) ? VehiclesPtr[CurIndex] : nullptr;
+	if (CurIndex == INDEX_NONE)
+	{
+		UE_LOG(LogTrafficSim, Warning, TEXT("FindFrontVehicle: Current vehicle not found in lane %d."), LaneIndex);
+		return false;
+	}
+	const FLaneVehicle* CurLaneVehiclePtr = VehiclesPtr[CurIndex];
 
 	
 	const TArray<int32>* AdjLanes = AdjMergeLanes.Find(LaneIndex);
@@ -1105,12 +1134,6 @@ bool UTrafficSimSubsystem::FindFrontVehicle(int32 LaneIndex, int32 NextLaneIndex
 					VehiclesPtr.Add(&V);
 			}
 		}
-	}
-
-	if (VehiclesPtr.Num() == 0)
-	{
-		UE_LOG(LogTrafficSim, VeryVerbose, TEXT("FindFrontVehicle: No vehicles found for lane %d and adjacents."), LaneIndex);
-		return false;
 	}
 
 	// 合并场景下按剩余距离 LeftDistance 降序排序（剩余距离越大越靠前）
@@ -1309,12 +1332,15 @@ void UTrafficSimSubsystem::CollectLaneVehicles(FMassEntityHandle EntityHandle, c
 
 void UTrafficSimSubsystem::GetLaneVehicles(int32 LaneIndex, TConstArrayView<FLaneVehicle>& Vehilces)
 {
-	if (!LaneToEntitiesMap.Contains(LaneIndex))
+	if (const TArray<FLaneVehicle>* LaneVehicles = LaneToEntitiesMap.Find(LaneIndex))
 	{
+		Vehilces = *LaneVehicles;
+	}
+	else
+	{
+		Vehilces = TConstArrayView<FLaneVehicle>();
 		UE_LOG(LogTrafficSim, Error, TEXT("Failed to find the lane by index:%d in the LaneToEntityMap!"),LaneIndex);
 	}
-
-	Vehilces=LaneToEntitiesMap.FindRef(LaneIndex);
 }
 
 void UTrafficSimSubsystem::InitializeTrafficTypes(TConstArrayView<FMassSpawnedEntityType> InTrafficTypes,FZoneGraphTag ConnectorTagIn)
@@ -1403,6 +1429,10 @@ void UTrafficSimSubsystem::BroadcastEntityDestoryEvent(const TArray<FName>& VehI
 
 void UTrafficSimSubsystem::InitOnPostLoadMap(const UWorld::FActorsInitializedParams& Params)
 {
+	if (Params.World != GetWorld())
+	{
+		return;
+	}
 	UE_LOG(LogTrafficSim, Log, TEXT("Post Init.."));
 	World = Params.World;
 	ZoneGraphSubsystem = UWorld::GetSubsystem<UZoneGraphSubsystem>(World);
@@ -1446,6 +1476,11 @@ void UTrafficSimSubsystem::InitOnPostEditorWorld(UWorld* InWorld, UWorld::Initia
 
 void UTrafficSimSubsystem::AdjustLaneCongestion(int32 LaneIndex, ELaneCongestionMetric MetricType, float TargetValue, UMassEntityConfigAsset* OptionalConfig, float StartDist, float EndDist, float MinSafetyGap)
 {
+	const uint64 SpawnGeneration = GetTrafficSpawnGeneration();
+	if (!IsTrafficSpawnRequestCurrent(SpawnGeneration))
+	{
+		return;
+	}
 	UMassEntitySubsystem* EntitySubsystem = UWorld::GetSubsystem<UMassEntitySubsystem>(World);
 	if (!EntitySubsystem)
 	{
@@ -1472,6 +1507,32 @@ void UTrafficSimSubsystem::AdjustLaneCongestion(int32 LaneIndex, ELaneCongestion
 	FMassEntityManager& EntityManager = EntitySubsystem->GetMutableEntityManager();
 	FMassProcessingContext ProcessingContext(EntityManager, 0.f);
 	UE::Mass::Executor::Run(*Processor, ProcessingContext);
+}
+
+uint64 UTrafficSimSubsystem::GetTrafficSpawnGeneration() const
+{
+	return TrafficSpawnGeneration.Load();
+}
+
+bool UTrafficSimSubsystem::IsTrafficSpawnRequestCurrent(uint64 Generation) const
+{
+	return (Generation & 1u) == 0 && TrafficSpawnGeneration.Load() == Generation;
+}
+
+void UTrafficSimSubsystem::SuspendTrafficSpawning()
+{
+	check(IsInGameThread());
+	TrafficSpawnGeneration.Store((TrafficSpawnGeneration.Load() + 2u) | 1u);
+}
+
+void UTrafficSimSubsystem::ClearRemovedTrafficState(const TArray<FName>& RemovedVehicleIds)
+{
+	for (TPair<int32, TArray<FLaneVehicle>>& Lane : LaneToEntitiesMap)
+	{
+		Lane.Value.Reset();
+	}
+	VehIDToEntityMap.Reset();
+	BroadcastEntityDestoryEvent(RemovedVehicleIds);
 }
 
 void UTrafficSimSubsystem::TagLaneSpeedGapSetup(const TMap<FZoneGraphTag, FTagLaneSpeed>& InTagLaneSpeed, const TMap<FZoneGraphTag, FTagLaneGap>& InTagLaneGap)

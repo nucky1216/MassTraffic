@@ -117,6 +117,7 @@ void UTrafficLightInitProcessor::Execute(FMassEntityManager& EntityManager, FMas
 
 			ZoneIndex = InitData.ZoneIndex[EntityIndex];
 			SideIndex= InitData.StartSideIndex[EntityIndex];
+			TrafficLightSubsystem->RegisterZoneEntity(ZoneIndex, Context.GetEntity(EntityIndex));
 
 			ETrafficSignalType TrafficSignalType = TrafficLightFragment.CurrentLightState;
 			TimeInDuration = TrafficLightFragment.LightDurations[TrafficSignalType];
@@ -124,10 +125,39 @@ void UTrafficLightInitProcessor::Execute(FMassEntityManager& EntityManager, FMas
 			//Init the PhaseLanes
 			TrafficLightFragment.CrossPhaseLanes = InitData.Arr_PhaseLanes[EntityIndex];
 
-			//Init Light State
-			ETrafficSignalType& CurrentSignal = TrafficLightFragment.CurrentLightState;
-			
-			TrafficLightSubsystem->SetCrossBySignalState(TrafficLightFragment.ZoneIndex, CurrentSignal, SideIndex);
+			if (TrafficLightFragment.CrossPhaseLanes.IsEmpty()
+				&& TrafficLightSubsystem->GetOrBuildIntersectionSignalPlan(ZoneIndex, TrafficLightFragment.ActiveSignalPlan))
+			{
+				TrafficLightFragment.bUseSignalPlan = true;
+				TrafficLightSubsystem->ResolvePhaseOpenLanes(
+					*TrafficSimSubsystem->ZoneGraphStorage,
+					TrafficLightFragment.ActiveSignalPlan,
+					TrafficLightFragment.ResolvedPhases);
+				TrafficLightFragment.AppliedPlanRevision = TrafficLightSubsystem->ActiveSignalPlanRevisions.FindRef(ZoneIndex);
+
+				FIntersectionSignalRuntimeState RuntimeState;
+				TArray<int32> OpenLanes;
+				if (UTrafficLightSubsystem::EvaluateSignalPlanAtTime(
+					TrafficLightFragment.ActiveSignalPlan,
+					TrafficLightFragment.ResolvedPhases,
+					TrafficLightSubsystem->GetSignalSimTimeSeconds(),
+					RuntimeState,
+					OpenLanes))
+				{
+					TrafficLightFragment.ActivePlanPhaseIndex = RuntimeState.ActivePhaseIndex;
+					TrafficLightFragment.bActivePlanInClearance = RuntimeState.bInClearance;
+					TrafficLightFragment.TimeInDuration = RuntimeState.RemainingSeconds;
+					TrafficLightFragment.CurrentPhase = RuntimeState.ActivePhaseId;
+					TrafficLightSubsystem->SetPhaseLanesOpened(ZoneIndex, OpenLanes);
+					TrafficLightSubsystem->NotifyIntersectionSignalStateChanged(ZoneIndex);
+				}
+			}
+			else
+			{
+				//Init Light State
+				ETrafficSignalType& CurrentSignal = TrafficLightFragment.CurrentLightState;
+				TrafficLightSubsystem->SetCrossBySignalState(TrafficLightFragment.ZoneIndex, CurrentSignal, SideIndex);
+			}
 
 
 			//TrafficLightSubsystem->DebugDrawState(TrafficLightFragment.ZoneIndex, TimeInDuration);

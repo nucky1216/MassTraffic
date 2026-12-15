@@ -41,25 +41,20 @@ public:
 	void SetEdgeHighlighted(const FZoneGraphStorage& Storage, const FZGVisualizeZoneEntry& Zone, const FZGVisualizeEdgeEntry& Edge,
 		bool bHighlighted, const FZGVisualizeSettings& Settings, TConstArrayView<FZoneGraphTagInfo> TagInfos);
 
-	/** 重画某个路口 Zone 的边界，用于选中/取消选中整个路口，也用于显示扫描结果。
-	 *  bIsIntersection 决定走「入口按车道宽度展开」还是普通折线，必须与 RebuildNetwork 里的画法一致，
-	 *  否则取消高亮时会画回一个形状不同的轮廓。 */
+	/** 重画某个 Zone 已生成的边界，用于选中/取消选中及显示扫描结果。 */
 	void SetZoneBoundaryHighlighted(const FZoneGraphStorage& Storage, int32 ZoneIndex, bool bHighlighted, bool bIsIntersection,
 		const FZGVisualizeSettings& Settings, TConstArrayView<FZoneGraphTagInfo> TagInfos);
 
+	void DrawLanePolyline(const FZoneGraphStorage& Storage, int32 LaneIndex, const FLinearColor& Color, float Thickness, uint32 BatchID, const FZGVisualizeSettings& Settings);
+
+	void DrawLanePolylineWithArrows(const FZoneGraphStorage& Storage, int32 LaneIndex, const FLinearColor& Color, float Thickness, uint32 BatchID, const FZGVisualizeSettings& Settings, bool bDoubleArrows = true);
+
+	void DrawStopBar(const FVector& Start, const FVector& End, const FLinearColor& Color, float Thickness, uint32 BatchID, const FZGVisualizeSettings& Settings);
+
+	void DrawConflictMarker(const FVector& WorldPos, float Radius, const FLinearColor& Color, float Thickness, uint32 BatchID, const FZGVisualizeSettings& Settings);
+
 private:
 	void DrawZoneBoundary(const FZoneGraphStorage& Storage, int32 ZoneIndex, const FLinearColor& Color, float Thickness, uint32 BatchID, const FZGVisualizeSettings& Settings);
-
-	/**
-	 * 路口 Zone 的边界。多边形顶点本身的位置不动，但每个入口顶点在绘制时
-	 * 按该入口车道实际铺出来的宽度展开成左右两个边缘点 —— 这样路口轮廓
-	 * 和相接路段的左右边缘能在入口处对齐。
-	 *
-	 * 宽度来自 Storage 里的 Lane.Width 与 LanePoints，天然跟随 lane profile 变化，
-	 * 不需要另行读取快照。没有 lane 的顶点（死路、纯装饰点）保持原位置。
-	 */
-	void DrawIntersectionBoundary(const FZoneGraphStorage& Storage, int32 ZoneIndex, const FLinearColor& Color, float Thickness, uint32 BatchID, const FZGVisualizeSettings& Settings);
-	void DrawLanePolyline(const FZoneGraphStorage& Storage, int32 LaneIndex, const FLinearColor& Color, float Thickness, uint32 BatchID, const FZGVisualizeSettings& Settings);
 	void DrawEdgeLanes(const FZoneGraphStorage& Storage, const FZGVisualizeZoneEntry& Zone, const FZGVisualizeEdgeEntry& Edge, bool bHighlighted, uint32 BatchID, const FZGVisualizeSettings& Settings, TConstArrayView<FZoneGraphTagInfo> TagInfos);
 	void DrawEdgeAnchor(const FVector& Anchor, const FLinearColor& Color, uint32 BatchID, const FZGVisualizeSettings& Settings);
 	void DrawSegment(const FVector& Start, const FVector& End, const FLinearColor& Color, float Thickness, uint32 BatchID, const FZGVisualizeSettings& Settings);
@@ -70,6 +65,7 @@ private:
 	FLinearColor ResolveColor(const FZoneGraphStorage& Storage, int32 ZoneIndex, int32 EdgeIndex, const FZGVisualizeSettings& Settings, TConstArrayView<FZoneGraphTagInfo> TagInfos) const;
 
 	void ClearIssuedBatches();
+	void RefreshBounds();
 
 	/** 不持有。可以为 null（专用服务器），此时所有调用都是空操作。 */
 	ULineBatchComponent* LineBatch = nullptr;

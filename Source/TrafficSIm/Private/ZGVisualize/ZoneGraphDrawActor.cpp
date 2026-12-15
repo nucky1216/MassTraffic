@@ -1,21 +1,38 @@
 // Fill out your copyright notice in the Description page of Project Settings.
 
 #include "ZGVisualize/ZoneGraphDrawActor.h"
+#include "Algo/Count.h"
+#include "Camera/CameraActor.h"
 #include "Camera/PlayerCameraManager.h"
 #include "Components/LineBatchComponent.h"
 #include "Components/SceneComponent.h"
 #include "Components/WidgetComponent.h"
 #include "EngineUtils.h"
+#include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
 #include "Kismet/GameplayStatics.h"
+#include "Materials/MaterialInstanceDynamic.h"
+#include "Materials/MaterialInterface.h"
+#include "ProceduralMeshComponent.h"
+#include "RoadTrafficEditSubsystem.h"
+#include "TrafficLightSubsystem.h"
+#include "TrafficSimSubsystem.h"
+#include "ZGVisualize/RoadEditorSessionSubsystem.h"
 #include "ZGVisualize/ZGVizClickableWidget.h"
 #include "ZGVisualize/ZGVizEdgeListWidget.h"
+#include "ZGVisualize/ZGVizLaneRowWidget.h"
+#include "ZGVisualize/ZGVizOverlayWidget.h"
 #include "RoadNetworkRebuilder.h"
+#include "Misc/PackageName.h"
 #include "TimerManager.h"
+#include "UObject/Class.h"
+#include "UObject/ConstructorHelpers.h"
 #include "ZoneGraphData.h"
 #include "ZoneGraphQuery.h"
+#include "ZoneGraphRenderingComponent.h"
 #include "ZoneGraphSettings.h"
 #include "ZoneGraphSubsystem.h"
+#include "ZoneShapeUtilities.h"
 
 namespace
 {
@@ -57,12 +74,201 @@ namespace
 		return INDEX_NONE;
 	}
 
+	bool AreSnapshotsIdentical(const TArray<FZoneShapeSnapshot>& Left, const TArray<FZoneShapeSnapshot>& Right)
+	{
+		if (Left.Num() != Right.Num())
+		{
+			return false;
+		}
+		for (int32 Index = 0; Index < Left.Num(); ++Index)
+		{
+			if (!FZoneShapeSnapshot::StaticStruct()->CompareScriptStruct(&Left[Index], &Right[Index], 0))
+			{
+				return false;
+			}
+		}
+		return true;
+	}
+
+	const TArray<FZoneShapePoint>& GetSnapshotPoints(const FZoneShapeSnapshot& Snapshot)
+	{
+		return !Snapshot.Points.IsEmpty() && Snapshot.AdjustedPoints.Num() == Snapshot.Points.Num()
+			? Snapshot.AdjustedPoints : Snapshot.Points;
+	}
+
+	int32 GetIncomingSlotCount(const FZoneShapeSnapshot& Snapshot, const int32 EntryId)
+	{
+		return Algo::CountIf(Snapshot.GetEffectiveLaneProfile(EntryId).Lanes,
+			[](const FZoneLaneDesc& Lane) { return Lane.Direction == EZoneLaneDirection::Forward; });
+	}
+
+	int32 GetConnectedTurn(const FZoneGraphStorage& Storage, const FZoneLaneData& Lane, const FZoneShapeSnapshot* Snapshot)
+	{
+		if (Snapshot == nullptr || Snapshot->ShapeType != FZoneShapeType::Polygon || Lane.GetNumPoints() < 2
+			|| !Storage.LanePoints.IsValidIndex(Lane.PointsBegin) || !Storage.LanePoints.IsValidIndex(Lane.GetLastPoint()))
+		{
+			return 0;
+		}
+		const TArray<FZoneShapePoint>& Points = GetSnapshotPoints(*Snapshot);
+		if (!Points.IsValidIndex(Lane.StartEntryId) || !Points.IsValidIndex(Lane.EndEntryId))
+		{
+			return 0;
+		}
+		const FZoneShapePoint& Source = Points[Lane.StartEntryId];
+		const TArray<FSlotInfor>* Slots = Snapshot->SlotTypes.IsValidIndex(Lane.StartEntryId)
+			? &Snapshot->SlotTypes[Lane.StartEntryId].LaneSlots : nullptr;
+		const float Threshold = Slots != nullptr && Slots->IsValidIndex(Lane.SourceSlotIndex)
+			? (*Slots)[Lane.SourceSlotIndex].TurnThresholdAngle : FSlotInfor().TurnThresholdAngle;
+		const FMatrix LocalToWorld = Snapshot->Transform.ToMatrixWithScale();
+		return static_cast<int32>(UE::ZoneShape::Utilities::ClassifyLaneConnectionTurn(
+			Storage.LanePoints[Lane.PointsBegin], Storage.LanePoints[Lane.GetLastPoint()],
+			LocalToWorld.TransformVector(Source.Rotation.RotateVector(FVector::ForwardVector)),
+			LocalToWorld.TransformVector(Source.Rotation.RotateVector(FVector::UpVector)),
+			Threshold, Lane.StartEntryId == Lane.EndEntryId));
+	}
+
+	template <typename TWidget>
+	UClass* ResolveDefaultWidgetBlueprintClass(TSubclassOf<TWidget>& ConfiguredClass, const TCHAR* PackagePath, const TCHAR* ClassPath)
+	{
+		if (ConfiguredClass == nullptr && FPackageName::DoesPackageExist(PackagePath))
+		{
+			if (UClass* LoadedClass = StaticLoadClass(TWidget::StaticClass(), nullptr, ClassPath))
+			{
+				ConfiguredClass = LoadedClass;
+			}
+		}
+		return ConfiguredClass.Get();
+	}
+
 }
 
 AZoneGraphDrawActor::AZoneGraphDrawActor()
 {
 	PrimaryActorTick.bCanEverTick = false;
 	RootComponent = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
+
+	static ConstructorHelpers::FClassFinder<UZGVizOverlayWidget> RoadEditorOverlayFinder(TEXT("/Game/UI/RoadEditor/WBP_RoadEditorOverlay"));
+	if (RoadEditorOverlayFinder.Succeeded())
+	{
+		RoadEditorWidgetClass = RoadEditorOverlayFinder.Class;
+	}
+
+	static ConstructorHelpers::FClassFinder<UZGVizClickableWidget> IntersectionMarkerFinder(TEXT("/Game/UI/RoadEditor/WBP_IntersectionMarker"));
+	if (IntersectionMarkerFinder.Succeeded())
+	{
+		MarkerWidgetClass = IntersectionMarkerFinder.Class;
+	}
+
+	static ConstructorHelpers::FClassFinder<UZGVizClickableWidget> EdgeMarkerFinder(TEXT("/Game/UI/RoadEditor/WBP_EdgeMarker"));
+	if (EdgeMarkerFinder.Succeeded())
+	{
+		EdgeMarkerWidgetClass = EdgeMarkerFinder.Class;
+	}
+
+	static ConstructorHelpers::FClassFinder<UZGVizEdgeListWidget> EdgePanelFinder(TEXT("/Game/UI/RoadEditor/WBP_EdgePanel"));
+	if (EdgePanelFinder.Succeeded())
+	{
+		EdgeListWidgetClass = EdgePanelFinder.Class;
+	}
+
+	static ConstructorHelpers::FClassFinder<UZGVizLaneRowWidget> LaneRowFinder(TEXT("/Game/UI/RoadEditor/WBP_LaneRow"));
+	if (LaneRowFinder.Succeeded())
+	{
+		LaneRowWidgetClass = LaneRowFinder.Class;
+	}
+}
+
+void AZoneGraphDrawActor::BeginEditDraftLocked()
+{
+	if (!bHasEditDraft)
+	{
+		EditBaseSnapshots = ZoneGraphData->GetShapeSnapshots();
+		EditDraftSnapshots = EditBaseSnapshots;
+		EditBaseStorage = ZoneGraphData->GetStorage();
+		EditBaseBuildSettings = GetDefault<UZoneGraphSettings>()->GetBuildSettings();
+		EditBaseShapeHash = ZoneGraphData->GetCombinedShapeHash();
+		EditSourceData = ZoneGraphData;
+		bHasEditDraft = true;
+	}
+	if (IsRoadEditorOpen())
+	{
+		bDraftRequiresCoordinator = true;
+	}
+}
+
+void AZoneGraphDrawActor::RecordEditedSlot(const int32 SnapshotIndex, const int32 EntryId, const int32 SlotIndex)
+{
+	int32& Highest = HighestEditedSlotByEntry.FindOrAdd(TPair<int32, int32>(SnapshotIndex, EntryId));
+	Highest = FMath::Max(Highest, SlotIndex);
+}
+
+void AZoneGraphDrawActor::ResetEditDraft()
+{
+	bPanelPreviewPending = false;
+	ClearCandidatePreview();
+	EditDraftSnapshots.Empty();
+	EditBaseSnapshots.Empty();
+	EditBaseStorage = FZoneGraphStorage();
+	EditBaseBuildSettings = FZoneGraphBuildSettings();
+	EditSourceData.Reset();
+	EditBaseShapeHash = 0;
+	bHasEditDraft = false;
+	bHasProfileEditDraft = false;
+	bDraftRequiresCoordinator = false;
+	LastProfileConflict.Reset();
+	HighestEditedSlotByEntry.Reset();
+	LastDraftValidation = FZGVizDraftValidationResult();
+	UpdatePanelPreviewStatus();
+}
+
+bool AZoneGraphDrawActor::IsEditBaseCurrentLocked() const
+{
+	if (!ZoneGraphData.IsValid() || EditSourceData.Get() != ZoneGraphData.Get())
+	{
+		return false;
+	}
+	const UZoneGraphSettings* Settings = GetDefault<UZoneGraphSettings>();
+	const FZoneGraphStorage& Storage = ZoneGraphData->GetStorage();
+	return Settings != nullptr
+		&& EditBaseShapeHash == ZoneGraphData->GetCombinedShapeHash()
+		&& EditBaseStorage.DataHandle == Storage.DataHandle
+		&& FZoneGraphBuildSettings::StaticStruct()->CompareScriptStruct(&EditBaseBuildSettings, &Settings->GetBuildSettings(), 0)
+		&& AreSnapshotsIdentical(EditBaseSnapshots, ZoneGraphData->GetShapeSnapshots())
+		&& FZoneGraphStorage::StaticStruct()->CompareScriptStruct(&EditBaseStorage, &Storage, 0);
+}
+
+bool AZoneGraphDrawActor::IsRoadEditorDataSetCurrent() const
+{
+	AZoneGraphData* Data = ZoneGraphData.Get();
+	if (Data == nullptr || Data->IsActorBeingDestroyed() || GetWorld() == nullptr || Data->GetWorld() != GetWorld()
+		|| (IsRoadEditorOpen() && RoadEditorSourceData.Get() != Data)
+		|| (bHasEditDraft && bDraftRequiresCoordinator && EditSourceData.Get() != Data))
+	{
+		return false;
+	}
+	int32 DataSetCount = 0;
+	for (TActorIterator<AZoneGraphData> It(GetWorld()); It; ++It)
+	{
+		if (IsValid(*It) && !It->IsActorBeingDestroyed())
+		{
+			if (*It != Data || ++DataSetCount > 1)
+			{
+				return false;
+			}
+		}
+	}
+	return DataSetCount == 1;
+}
+
+void AZoneGraphDrawActor::NotifyDraftChanged()
+{
+	LastProfileConflict.Reset();
+	ClearCandidatePreview();
+	ClearSignalPreview();
+	HideSignalPanel();
+	LastDraftValidation = FZGVizDraftValidationResult();
+	UpdatePanelPreviewStatus();
+	OnEditDraftChanged.Broadcast();
 }
 
 void AZoneGraphDrawActor::BeginPlay()
@@ -77,13 +283,26 @@ void AZoneGraphDrawActor::BeginPlay()
 
 void AZoneGraphDrawActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	GetWorldTimerManager().ClearTimer(PendingPanelUpdateTimer);
+	GetWorldTimerManager().ClearTimer(SignalEdgeBlinkTimer);
+	BindZoneGraphData(nullptr);
+	RoadEditorSourceData.Reset();
+	if (RoadEditorWidget != nullptr)
+	{
+		RoadEditorWidget->SetDrawActor(nullptr);
+		RoadEditorWidget->RemoveFromParent();
+		RoadEditorWidget = nullptr;
+	}
+	ResetEditDraft();
+	ReleaseRoadEditorSessionIfUnused();
 	// 这里刻意不走 HideIntersectionMarkers()：它现在会连选中一起清，
 	// 而清选中要回头去改 ZoneGraph 的持久线批次，世界正在拆的时候那个存储未必还可靠。
 	// Actor 马上就要没了，光标也不必还原（PlayerController 同样在销毁）。
 	HideEdgePanel();
+	HideSignalPanel();
 	ReleaseEdgeMarkers();
 	ReleaseMarkers(false);
-	Renderer.Shutdown();
+	ReleaseRenderer();
 	bVisualizationEnabled = false;
 
 	Super::EndPlay(EndPlayReason);
@@ -93,13 +312,18 @@ bool AZoneGraphDrawActor::SetVisualizationEnabled(const bool bEnabled)
 {
 	if (!bEnabled)
 	{
+		if (RoadEditorWidget != nullptr && !CloseRoadEditor())
+		{
+			return false;
+		}
 		// 可视化关掉之后整套标记 UI 都没有意义了（线都没了，点图标也看不见高亮），
 		// 面板、边图标、路口图标、选中、光标一并收干净，和 HideIntersectionMarkers() 一样彻底。
 		ClearSelection();     // 内含关面板
 		ReleaseEdgeMarkers();
 		ReleaseMarkers(true); // 这条路径要还原光标
 
-		Renderer.Shutdown();
+		ClearCandidatePreview();
+		ReleaseRenderer();
 		bVisualizationEnabled = false;
 		return true;
 	}
@@ -124,12 +348,372 @@ bool AZoneGraphDrawActor::SetVisualizationEnabled(const bool bEnabled)
 	return true;
 }
 
+bool AZoneGraphDrawActor::OpenRoadEditor()
+{
+	if (!IsInGameThread())
+	{
+		return false;
+	}
+	if (RoadEditorWidget != nullptr)
+	{
+		if (IsRoadEditorDataSetCurrent())
+		{
+			return true;
+		}
+		LastRoadEditorError = bHasEditDraft
+			? TEXT("数据集已变化或失效；请放弃草稿并重新打开编辑器。")
+			: TEXT("数据集已变化或失效；请关闭并重新打开编辑器。");
+		RoadEditorWidget->SetFeedback(FText::FromString(LastRoadEditorError));
+		return false;
+	}
+	const auto Fail = [this](const FString& Error)
+	{
+		LastRoadEditorError = Error;
+		UE_LOG(LogTemp, Warning, TEXT("AZoneGraphDrawActor: %s"), *Error);
+		return false;
+	};
+	UWorld* World = GetWorld();
+	if (World == nullptr || !World->IsGameWorld())
+	{
+		return Fail(TEXT("路网编辑器需要游戏世界。"));
+	}
+	APlayerController* PlayerController = UGameplayStatics::GetPlayerController(this, 0);
+	if (PlayerController == nullptr || !PlayerController->IsLocalController() || PlayerController->GetLocalPlayer() == nullptr)
+	{
+		return Fail(TEXT("路网编辑器需要本地玩家控制器。"));
+	}
+	AZoneGraphData* SingleData = nullptr;
+	for (TActorIterator<AZoneGraphData> It(World); It; ++It)
+	{
+		if (!IsValid(*It) || It->IsActorBeingDestroyed())
+		{
+			continue;
+		}
+		if (SingleData != nullptr)
+		{
+			return Fail(TEXT("草稿编辑暂只支持一个 ZoneGraph 数据集。"));
+		}
+		SingleData = *It;
+	}
+	if (SingleData == nullptr)
+	{
+		return Fail(TEXT("当前世界没有 ZoneGraph 数据集。"));
+	}
+	if (bHasEditDraft && EditSourceData.Get() != SingleData)
+	{
+		return Fail(TEXT("草稿所属的数据集已改变，请先放弃草稿。"));
+	}
+	URoadEditorSessionSubsystem* Sessions = World->GetSubsystem<URoadEditorSessionSubsystem>();
+	if (Sessions == nullptr)
+	{
+		return Fail(TEXT("路网编辑会话不可用。"));
+	}
+	if (!Sessions->TryAcquire(this))
+	{
+		return Fail(TEXT("当前世界已有其他路网编辑会话或未放弃的草稿。"));
+	}
+	BindZoneGraphData(SingleData);
+	const bool bWasVisualizationEnabled = bVisualizationEnabled;
+	if (!bVisualizationEnabled && !SetVisualizationEnabled(true))
+	{
+		ReleaseRoadEditorSessionIfUnused();
+		return Fail(TEXT("无法初始化路网可视化。"));
+	}
+	if (bWasVisualizationEnabled)
+	{
+		ResolveIntersectionFilter();
+		RebuildNetwork();
+	}
+	UClass* WidgetClass = ResolveDefaultWidgetBlueprintClass(
+		RoadEditorWidgetClass,
+		TEXT("/Game/UI/RoadEditor/WBP_RoadEditorOverlay"),
+		TEXT("/Game/UI/RoadEditor/WBP_RoadEditorOverlay.WBP_RoadEditorOverlay_C"));
+	if (WidgetClass == nullptr)
+	{
+		WidgetClass = UZGVizOverlayWidget::StaticClass();
+	}
+	UZGVizOverlayWidget* Widget = CreateWidget<UZGVizOverlayWidget>(PlayerController, WidgetClass);
+	if (Widget == nullptr)
+	{
+		if (!bWasVisualizationEnabled)
+		{
+			SetVisualizationEnabled(false);
+		}
+		ReleaseRoadEditorSessionIfUnused();
+		return Fail(TEXT("无法创建路网编辑界面。"));
+	}
+	RoadEditorWidget = Widget;
+	RoadEditorSourceData = SingleData;
+	bDraftRequiresCoordinator |= bHasEditDraft;
+	LastRoadEditorError.Reset();
+	LastDraftValidation = FZGVizDraftValidationResult();
+	Widget->SetDrawActor(this);
+	Widget->AddToViewport(RoadEditorZOrder);
+	if (RoadEditorWidget != Widget)
+	{
+		ReleaseRoadEditorSessionIfUnused();
+		return false;
+	}
+	if (!bMarkerCursorSaved)
+	{
+		bSavedShowMouseCursor = PlayerController->bShowMouseCursor;
+		bMarkerCursorSaved = true;
+	}
+	PlayerController->bShowMouseCursor = true;
+	PlayerController->SetInputMode(FInputModeGameAndUI().SetHideCursorDuringCapture(false));
+	if (!Widget->SupportsCollapsedToolbar())
+	{
+		bIdleHideNetworkLines = false;
+		ScanIntersectionsInView();
+		if (!bShowMarkersOnScan)
+		{
+			ShowIntersectionMarkers();
+		}
+		if (VisibleIntersectionZones.IsEmpty())
+		{
+			Widget->SetFeedback(FText::FromString(TEXT("没有扫描到路口，请检查相机视野和路口标签。")));
+		}
+	}
+	else
+	{
+		// 收起待机态（待机·路口 / 运行态）隐藏全部路网红色 debug 线条，点击「开始编辑」后再进入编辑视图
+		SetIdleHideNetworkLines(true);
+	}
+	return true;
+}
+
+bool AZoneGraphDrawActor::CloseRoadEditor()
+{
+	if (!IsInGameThread())
+	{
+		return false;
+	}
+	if (RoadEditorWidget == nullptr)
+	{
+		ReleaseRoadEditorSessionIfUnused();
+		return true;
+	}
+	GetWorldTimerManager().ClearTimer(PendingPanelUpdateTimer);
+	PendingPanelUpdateTimer.Invalidate();
+	UZGVizOverlayWidget* Widget = RoadEditorWidget;
+	RoadEditorWidget = nullptr;
+	RoadEditorSourceData.Reset();
+	Widget->SetDrawActor(nullptr);
+	Widget->RemoveFromParent();
+	ClearCandidatePreview();
+	ClearSignalPreview();
+	HideSignalPanel();
+	HideIntersectionMarkers();
+	ClearScannedHighlights();
+	VisibleIntersectionZones.Reset();
+	LastRoadEditorError.Reset();
+	ReleaseRoadEditorSessionIfUnused();
+	return true;
+}
+
+bool AZoneGraphDrawActor::HasZoneGraphShapeSnapshots() const
+{
+	if (!ZoneGraphData.IsValid())
+	{
+		return false;
+	}
+	FScopeLock Lock(&ZoneGraphData->GetStorageLock());
+	return !ZoneGraphData->GetShapeSnapshots().IsEmpty();
+}
+
+bool AZoneGraphDrawActor::ValidateZoneGraphEditDraft()
+{
+	if (!IsInGameThread())
+	{
+		return false;
+	}
+	bPanelPreviewPending = false;
+	FZGVizDraftValidationResult Result;
+	Result.bHasResult = true;
+	ClearCandidatePreview();
+	FZoneGraphStorage Candidate;
+	if (!ZoneGraphData.IsValid())
+	{
+		Result.Error = TEXT("No valid ZoneGraphData is resolved.");
+	}
+	else if ((IsRoadEditorOpen() || bDraftRequiresCoordinator) && !IsRoadEditorDataSetCurrent())
+	{
+		Result.Error = TEXT("The editor's single ZoneGraph data set has changed.");
+	}
+	else
+	{
+		FScopeLock Lock(&ZoneGraphData->GetStorageLock());
+		if (bHasEditDraft && !IsEditBaseCurrentLocked())
+		{
+			Result.Error = TEXT("The active ZoneGraph or build settings changed after this edit draft was created.");
+		}
+		else
+		{
+			Candidate.DataHandle = ZoneGraphData->GetStorage().DataHandle;
+			const TArray<FZoneShapeSnapshot>& Snapshots = bHasEditDraft ? EditDraftSnapshots : ZoneGraphData->GetShapeSnapshots();
+			Result.bSucceeded = FRoadNetworkRebuilder::TryRebuild(Snapshots, Candidate, Result.Error);
+			if (Result.bSucceeded)
+			{
+				Result.ZoneCount = Candidate.Zones.Num();
+				Result.LaneCount = Candidate.Lanes.Num();
+				Result.LinkCount = Candidate.LaneLinks.Num();
+			}
+		}
+	}
+	if (Result.bSucceeded && (IsRoadEditorOpen() || IsEdgePanelVisible()) && bShowCandidatePreviewOnValidation)
+	{
+		Result.bPreviewDrawn = DrawCandidatePreview(Candidate);
+	}
+	if (Result.bSucceeded && bHasEditDraft)
+	{
+		for (const FZoneLaneData& Lane : Candidate.Lanes)
+		{
+			FSlotConnections& Connections = CandidateSlotConnections.FindOrAdd(FIntVector(Lane.ZoneIndex, Lane.StartEntryId, Lane.SourceSlotIndex));
+			++Connections.Count;
+			Connections.Turns |= GetConnectedTurn(Candidate, Lane, &EditDraftSnapshots[Lane.ZoneIndex]);
+		}
+		bHasCandidateSlotConnections = true;
+	}
+	LastDraftValidation = MoveTemp(Result);
+	RefreshSelectedEdgePanel();
+	UpdatePanelPreviewStatus();
+	OnEditDraftChanged.Broadcast();
+	return LastDraftValidation.bSucceeded;
+}
+
+bool AZoneGraphDrawActor::DiscardZoneGraphEditDraft()
+{
+	if (!IsInGameThread())
+	{
+		return false;
+	}
+	const bool bProfilePanelNeedsRefresh = bHasProfileEditDraft && IsEdgePanelVisible();
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(PendingPanelUpdateTimer);
+	}
+	PendingPanelUpdateTimer.Invalidate();
+	ResetEditDraft();
+	bPanelProfileRefreshPending |= bProfilePanelNeedsRefresh;
+	ReleaseRoadEditorSessionIfUnused();
+	SchedulePanelRefresh();
+	OnEditDraftChanged.Broadcast();
+	return true;
+}
+
+bool AZoneGraphDrawActor::DrawCandidatePreview(const FZoneGraphStorage& Candidate)
+{
+	const UZoneGraphSettings* Settings = GetDefault<UZoneGraphSettings>();
+	if (GetWorld() == nullptr || Settings == nullptr || RootComponent == nullptr)
+	{
+		return false;
+	}
+	TArray<FZGVisualizeZoneEntry> CandidateZones;
+	CandidateZones.Reserve(Candidate.Zones.Num());
+	for (int32 ZoneIndex = 0; ZoneIndex < Candidate.Zones.Num(); ++ZoneIndex)
+	{
+		const FZoneData& Zone = Candidate.Zones[ZoneIndex];
+		FZGVisualizeZoneEntry& Entry = CandidateZones.AddDefaulted_GetRef();
+		Entry.ZoneIndex = ZoneIndex;
+		Entry.bIsIntersection = bIntersectionFilterValid && IntersectionFilter.Pass(Zone.Tags);
+		if (!Entry.bIsIntersection)
+		{
+			continue;
+		}
+		TMap<int32, int32> EdgeSlots;
+		for (int32 LaneIndex = Zone.LanesBegin; LaneIndex < Zone.LanesEnd; ++LaneIndex)
+		{
+			if (!Candidate.Lanes.IsValidIndex(LaneIndex))
+			{
+				return false;
+			}
+			const int32 EdgeIndex = Candidate.Lanes[LaneIndex].StartEntryId;
+			int32& EdgeSlot = EdgeSlots.FindOrAdd(EdgeIndex, INDEX_NONE);
+			if (EdgeSlot == INDEX_NONE)
+			{
+				EdgeSlot = Entry.Edges.AddDefaulted();
+				Entry.Edges[EdgeSlot].EdgeIndex = EdgeIndex;
+			}
+			Entry.Edges[EdgeSlot].Lanes.Add(LaneIndex);
+		}
+	}
+	CandidatePreviewLineBatch = NewObject<ULineBatchComponent>(this);
+	if (CandidatePreviewLineBatch == nullptr)
+	{
+		return false;
+	}
+	CandidatePreviewLineBatch->SetupAttachment(RootComponent);
+	FZGVisualizeSettings PreviewSettings = DrawSettings;
+	PreviewSettings.ColorMode = EZGVisualizeColorMode::Uniform;
+	PreviewSettings.UniformColor = CandidatePreviewColor;
+	PreviewSettings.HighlightColor = CandidatePreviewColor;
+	PreviewSettings.SetLayer(EZGVisualizeLayer::ZoneBoundary, true);
+	PreviewSettings.SetLayer(EZGVisualizeLayer::LaneCenterlines, true);
+	if (bOverlayActiveNetworkInPreview)
+	{
+		PreviewSettings.WorldZOffset += CandidatePreviewHeight;
+	}
+	PreviewSettings.SetLayer(EZGVisualizeLayer::EdgeAnchors, false);
+	if (!bIntersectionFilterValid)
+	{
+		PreviewSettings.SetLayer(EZGVisualizeLayer::IntersectionOnly, false);
+	}
+	FZGVisualizeLineRenderer PreviewRenderer;
+	PreviewRenderer.Initialize(CandidatePreviewLineBatch);
+	PreviewRenderer.RebuildNetwork(Candidate, PreviewSettings, CandidateZones, Settings->GetTagInfos());
+	if (CandidateZones.IsValidIndex(PanelZoneIndex))
+	{
+		const FZGVisualizeZoneEntry& Zone = CandidateZones[PanelZoneIndex];
+		if (const FZGVisualizeEdgeEntry* Edge = FindEdgeEntry(Zone, PanelEdgeIndex))
+		{
+			PreviewRenderer.SetEdgeHighlighted(Candidate, Zone, *Edge, true, PreviewSettings, Settings->GetTagInfos());
+		}
+	}
+	if (CandidatePreviewLineBatch->BatchedLines.IsEmpty())
+	{
+		ClearCandidatePreview();
+		return false;
+	}
+	CandidatePreviewLineBatch->RegisterComponent();
+	if (!CandidatePreviewLineBatch->IsRegistered())
+	{
+		ClearCandidatePreview();
+		return false;
+	}
+	if (!bOverlayActiveNetworkInPreview && IsValid(NetworkLineBatch) && NetworkLineBatch->IsVisible())
+	{
+		NetworkLineBatch->SetVisibility(false);
+		bNetworkLineVisibilitySuppressed = true;
+	}
+	return true;
+}
+
+void AZoneGraphDrawActor::ClearCandidatePreview()
+{
+	if (IsValid(CandidatePreviewLineBatch))
+	{
+		CandidatePreviewLineBatch->DestroyComponent();
+	}
+	CandidatePreviewLineBatch = nullptr;
+	CandidateSlotConnections.Reset();
+	bHasCandidateSlotConnections = false;
+	bNetworkLineVisibilitySuppressed = false;
+	UpdateNetworkLineVisibility();
+	LastDraftValidation.bPreviewDrawn = false;
+	UpdatePanelPreviewStatus();
+}
+
 void AZoneGraphDrawActor::RebuildNetwork()
 {
 	if (!ResolveZoneGraphData())
 	{
 		return;
 	}
+	const bool bHadValidation = LastDraftValidation.bHasResult;
+	ClearCandidatePreview();
+	ClearSignalPreview();
+	HideSignalPanel();
+	LastDraftValidation = FZGVizDraftValidationResult();
 
 	// 清选中要排在 RebuildModel() 之前 —— 它内部要拿旧的 ZoneEntries 才能找到
 	// 上一条选中的边、把线条颜色还原回去。
@@ -141,6 +725,10 @@ void AZoneGraphDrawActor::RebuildNetwork()
 	// 退出边视图排在重建**之后**：HideEdgeMarkers() 会顺手重挂一遍路口图标，
 	// 而那一步要按新的 ZoneEntries 取锚点，放在前面挂出来的还是旧位置。
 	HideEdgeMarkers();
+	if (bHadValidation)
+	{
+		OnEditDraftChanged.Broadcast();
+	}
 }
 
 void AZoneGraphDrawActor::ScanIntersectionsInView()
@@ -148,6 +736,22 @@ void AZoneGraphDrawActor::ScanIntersectionsInView()
 	// 必须先撤掉上一次的高亮，再清空结果数组。
 	ClearScannedHighlights();
 	VisibleIntersectionZones.Reset();
+
+	if ((IsRoadEditorOpen() || (bHasEditDraft && bDraftRequiresCoordinator)) && !IsRoadEditorDataSetCurrent())
+	{
+		ClearCandidatePreview();
+		LastDraftValidation = FZGVizDraftValidationResult();
+		HideIntersectionMarkers();
+		LastRoadEditorError = bHasEditDraft
+			? TEXT("数据集已变化或失效；请放弃草稿并重新打开编辑器。")
+			: TEXT("数据集已变化或失效；请关闭并重新打开编辑器。");
+		OnEditDraftChanged.Broadcast();
+		if (RoadEditorWidget != nullptr)
+		{
+			RoadEditorWidget->SetFeedback(FText::FromString(LastRoadEditorError));
+		}
+		return;
+	}
 
 	if (!ResolveZoneGraphData())
 	{
@@ -225,7 +829,7 @@ void AZoneGraphDrawActor::ScanIntersectionsInView()
 
 void AZoneGraphDrawActor::ClearScannedHighlights()
 {
-	if (VisibleIntersectionZones.Num() == 0 || ZoneGraphData == nullptr || !Renderer.IsReady())
+	if (VisibleIntersectionZones.Num() == 0 || !ZoneGraphData.IsValid() || !Renderer.IsReady())
 	{
 		return;
 	}
@@ -344,7 +948,7 @@ void AZoneGraphDrawActor::ReleaseMarkers(const bool bRestoreMouseCursor)
 	// 只有真的记录过原状态才还原。否则 bSavedShowMouseCursor 还是初始的 false，
 	// 会凭空把用户当前的光标状态改成 false —— 而"从没开过标记 UI 就调
 	// HideIntersectionMarkers() 收个尾"是很常见的写法。
-	if (bRestoreMouseCursor && bMarkerCursorSaved)
+	if (bRestoreMouseCursor && bMarkerCursorSaved && RoadEditorWidget == nullptr)
 	{
 		if (APlayerController* PlayerController = UGameplayStatics::GetPlayerController(this, 0))
 		{
@@ -361,7 +965,10 @@ void AZoneGraphDrawActor::SyncMarkerForZone(const int32 ZoneIndex, const FZGVisu
 	TObjectPtr<UWidgetComponent>& ComponentPtr = MarkerComponents.FindOrAdd(ZoneIndex);
 
 	// 没指定芯片类时退回 C++ 基类。分两步写是因为 TSubclassOf 与 UClass* 在条件表达式里类型有歧义。
-	UClass* WidgetClass = MarkerWidgetClass.Get();
+	UClass* WidgetClass = ResolveDefaultWidgetBlueprintClass(
+		MarkerWidgetClass,
+		TEXT("/Game/UI/RoadEditor/WBP_IntersectionMarker"),
+		TEXT("/Game/UI/RoadEditor/WBP_IntersectionMarker.WBP_IntersectionMarker_C"));
 	if (WidgetClass == nullptr)
 	{
 		WidgetClass = UZGVizClickableWidget::StaticClass();
@@ -374,13 +981,18 @@ void AZoneGraphDrawActor::SyncMarkerForZone(const int32 ZoneIndex, const FZGVisu
 
 		// Space 必须在注册之前定好：OnRegister() 会按它决定要不要准备 3D 渲染资源。
 		Component->SetWidgetSpace(EWidgetSpace::Screen);
+		Component->SetOwnerPlayer(PlayerController->GetLocalPlayer());
 		Component->SetInitialSharedLayerName(TEXT("ZGVizMarkers"));
 		Component->SetInitialLayerZOrder(MarkerLayerZOrder);
 		Component->SetupAttachment(RootComponent);
 		Component->RegisterComponent();
 
-		// 钉住整体尺寸：按钮做根时外面没有槽位约束，尺寸完全由内容（图片）撑出来。
-		if (!MarkerDrawSize.IsZero())
+		// 自定义 WBP 一级标记按期望尺寸自适应；兜底 C++ 按钮仍由 MarkerDrawSize 约束。
+		if (WidgetClass != UZGVizClickableWidget::StaticClass())
+		{
+			Component->SetDrawAtDesiredSize(true);
+		}
+		else if (!MarkerDrawSize.IsZero())
 		{
 			Component->SetDrawSize(MarkerDrawSize);
 		}
@@ -415,6 +1027,10 @@ void AZoneGraphDrawActor::SyncMarkerForZone(const int32 ZoneIndex, const FZGVisu
 		MarkerPick.ZoneIndex = ZoneIndex;
 
 		Marker->Configure(MarkerPick, FText::FromString(FString::Printf(TEXT("Zone %d, %d edge(s)"), ZoneIndex, Entry.Edges.Num())));
+		if (WidgetClass != UZGVizClickableWidget::StaticClass())
+		{
+			Marker->SetLabel(FText::FromString(FString::Printf(TEXT("路口 %d"), ZoneIndex)));
+		}
 	}
 }
 
@@ -461,9 +1077,13 @@ bool AZoneGraphDrawActor::ShowEdgeMarkers(const int32 ZoneIndex)
 
 	// 边集合可能和上一次不同，整批重建。
 	ReleaseEdgeMarkers();
+	EdgeMarkerZoneIndex = ZoneIndex;
 
 	// 没指定边图标类时，与路口图标共用一个 C++ 基类。分两步写是因为 TSubclassOf 与 UClass* 在条件表达式里类型有歧义。
-	UClass* WidgetClass = EdgeMarkerWidgetClass.Get();
+	UClass* WidgetClass = ResolveDefaultWidgetBlueprintClass(
+		EdgeMarkerWidgetClass,
+		TEXT("/Game/UI/RoadEditor/WBP_EdgeMarker"),
+		TEXT("/Game/UI/RoadEditor/WBP_EdgeMarker.WBP_EdgeMarker_C"));
 	if (WidgetClass == nullptr)
 	{
 		WidgetClass = UZGVizClickableWidget::StaticClass();
@@ -476,12 +1096,17 @@ bool AZoneGraphDrawActor::ShowEdgeMarkers(const int32 ZoneIndex)
 		// Space 必须在注册之前定好：OnRegister() 会按它决定要不要准备 3D 渲染资源。
 		// 用独立的图层名，免得和路口图标的图层互相覆盖。
 		Component->SetWidgetSpace(EWidgetSpace::Screen);
+		Component->SetOwnerPlayer(PlayerController->GetLocalPlayer());
 		Component->SetInitialSharedLayerName(TEXT("ZGVizEdgeMarkers"));
 		Component->SetInitialLayerZOrder(MarkerLayerZOrder);
 		Component->SetupAttachment(RootComponent);
 		Component->RegisterComponent();
 
-		if (!EdgeMarkerDrawSize.IsZero())
+		if (WidgetClass != UZGVizClickableWidget::StaticClass())
+		{
+			Component->SetDrawAtDesiredSize(true);
+		}
+		else if (!EdgeMarkerDrawSize.IsZero())
 		{
 			Component->SetDrawSize(EdgeMarkerDrawSize);
 		}
@@ -499,11 +1124,17 @@ bool AZoneGraphDrawActor::ShowEdgeMarkers(const int32 ZoneIndex)
 		Pick.ZoneIndex = ZoneIndex;
 		Pick.EdgeIndex = Edge.EdgeIndex;
 
-		const FString Label = FString::Printf(TEXT("Edge %d - %d lane(s)"), Edge.EdgeIndex, Edge.Lanes.Num());
-		Marker->Configure(Pick, FText::FromString(Label));
+		const bool bUsingCustomEdgeMarkerWidget = WidgetClass != UZGVizClickableWidget::StaticClass();
+		const FString Label = bUsingCustomEdgeMarkerWidget
+			? FString::Printf(TEXT("%d 进"), Edge.Slots.Num())
+			: FString::Printf(TEXT("Edge %d - %d path(s)"), Edge.EdgeIndex, Edge.Lanes.Num());
+		const FString ToolTip = bUsingCustomEdgeMarkerWidget
+			? FString::Printf(TEXT("路口边 %d · %d 条进口道 / %d 条转向路径"), Edge.EdgeIndex, Edge.Slots.Num(), Edge.Lanes.Num())
+			: Label;
+		Marker->Configure(Pick, FText::FromString(ToolTip));
 
 		// 不钉兜底按钮的尺寸，让它按文字自撑：路口图标那个 40x40 是给方形芯片的，
-		// 拿来装 "Edge 3 - 2 lane(s)" 这种横条会被挤坏。整体外框仍由 EdgeMarkerDrawSize 约束。
+		// 拿来装 "Edge 3 - 2 path(s)" 这种横条会被挤坏。整体外框仍由 EdgeMarkerDrawSize 约束。
 		Marker->SetFallbackSize(FVector2D::ZeroVector);
 
 		// 边图标和路口图标走同一条点击链路：都抛回本 Actor 决定语义。
@@ -544,6 +1175,7 @@ void AZoneGraphDrawActor::HideEdgeMarkers()
 
 void AZoneGraphDrawActor::ReleaseEdgeMarkers()
 {
+	RoadCameraHandler.ExecuteIfBound(FRoadCameraRequest());
 	for (const TPair<int32, TObjectPtr<UWidgetComponent>>& Pair : EdgeMarkerComponents)
 	{
 		if (UWidgetComponent* Component = Pair.Value)
@@ -553,10 +1185,12 @@ void AZoneGraphDrawActor::ReleaseEdgeMarkers()
 	}
 
 	EdgeMarkerComponents.Reset();
+	EdgeMarkerZoneIndex = INDEX_NONE;
 }
 
 void AZoneGraphDrawActor::SyncEdgeMarkerSelection()
 {
+	const bool bSignalMode = (ActiveEditMode == ERoadEditorToolMode::SignalPhase);
 	for (const TPair<int32, TObjectPtr<UWidgetComponent>>& Pair : EdgeMarkerComponents)
 	{
 		const UWidgetComponent* Component = Pair.Value;
@@ -567,7 +1201,12 @@ void AZoneGraphDrawActor::SyncEdgeMarkerSelection()
 
 		if (UZGVizClickableWidget* Marker = Cast<UZGVizClickableWidget>(Component->GetUserWidgetObject()))
 		{
-			Marker->SetSelected(Pair.Key == SelectedEdgeIndex);
+			Marker->SetSelected(!bSignalMode && (Pair.Key == SelectedEdgeIndex));
+			Marker->SetFlowingGlow(
+				bSignalMode
+				&& EdgeMarkerZoneIndex != INDEX_NONE
+				&& SignalFocusedZoneIndex == EdgeMarkerZoneIndex
+				&& SignalFocusedEdgeIndex == Pair.Key);
 		}
 	}
 }
@@ -575,7 +1214,7 @@ void AZoneGraphDrawActor::SyncEdgeMarkerSelection()
 void AZoneGraphDrawActor::ShowEdgePanel(const int32 ZoneIndex, const int32 EdgeIndex)
 {
 	TArray<FZGVisualizeEdgeEntry> Edges;
-	if (!GetZoneEdges(ZoneIndex, Edges))
+	if (!GetEditingZoneEdges(ZoneIndex, Edges))
 	{
 		HideEdgePanel();
 		return;
@@ -598,10 +1237,22 @@ void AZoneGraphDrawActor::ShowEdgePanel(const int32 ZoneIndex, const int32 EdgeI
 		return;
 	}
 
-	if (EdgeListWidget == nullptr)
+	if (!EdgeListWidget && IsRoadEditorOpen() && PresentGameplayPanel.IsBound())
+	{
+		if (!PresentGameplayPanel.Execute(PlayerController, ZoneIndex, *Edge))
+		{
+			HideEdgePanel();
+			return;
+		}
+		bGameplayPanel = true;
+	}
+	else if (EdgeListWidget == nullptr)
 	{
 		// 没指定面板类时退回 C++ 基类。分两步写是因为 TSubclassOf 与 UClass* 在条件表达式里类型有歧义。
-		UClass* WidgetClass = EdgeListWidgetClass.Get();
+		UClass* WidgetClass = ResolveDefaultWidgetBlueprintClass(
+			EdgeListWidgetClass,
+			TEXT("/Game/UI/RoadEditor/WBP_EdgePanel"),
+			TEXT("/Game/UI/RoadEditor/WBP_EdgePanel.WBP_EdgePanel_C"));
 		if (WidgetClass == nullptr)
 		{
 			WidgetClass = UZGVizEdgeListWidget::StaticClass();
@@ -614,11 +1265,19 @@ void AZoneGraphDrawActor::ShowEdgePanel(const int32 ZoneIndex, const int32 EdgeI
 			return;
 		}
 
-		Panel->LaneRowWidgetClass = LaneRowWidgetClass;
+		ResolveDefaultWidgetBlueprintClass(
+			LaneRowWidgetClass,
+			TEXT("/Game/UI/RoadEditor/WBP_LaneRow"),
+			TEXT("/Game/UI/RoadEditor/WBP_LaneRow.WBP_LaneRow_C"));
+		if (LaneRowWidgetClass != nullptr)
+		{
+			Panel->LaneRowWidgetClass = LaneRowWidgetClass;
+		}
 
 		// 车道转向也走同一个模式：面板只回传"哪条车道改成了什么"，写不写、写到哪由这里决定。
 		Panel->OnCloseRequested.AddUObject(this, &AZoneGraphDrawActor::HandleEdgePanelCloseRequested);
 		Panel->OnSlotTurnTypeChanged.AddUObject(this, &AZoneGraphDrawActor::HandleSlotTurnTypeChanged);
+		Panel->OnSlotTurnMaskChanged.AddUObject(this, &AZoneGraphDrawActor::HandleSlotTurnMaskChanged);
 		Panel->OnProfileChanged.AddUObject(this, &AZoneGraphDrawActor::HandleEdgeProfileChanged);
 		Panel->AddToViewport(EdgePanelZOrder);
 
@@ -627,7 +1286,16 @@ void AZoneGraphDrawActor::ShowEdgePanel(const int32 ZoneIndex, const int32 EdgeI
 		UE_LOG(LogTemp, Verbose, TEXT("AZoneGraphDrawActor: lane panel created."));
 	}
 
-	EdgeListWidget->SetEdge(ZoneIndex, *Edge);
+	if (PanelZoneIndex != ZoneIndex || PanelEdgeIndex != EdgeIndex)
+	{
+		LastProfileConflict.Reset();
+	}
+	PanelZoneIndex = ZoneIndex;
+	PanelEdgeIndex = EdgeIndex;
+	if (EdgeListWidget) EdgeListWidget->SetEdge(ZoneIndex, *Edge);
+	UpdatePanelPreviewStatus();
+	RefreshLaneNumberMarkers(ZoneIndex, *Edge);
+	bPanelProfileRefreshPending = false;
 
 	// 面板按物理入口车道建行，所以同时打印两个数：入口车道数（= 面板行数）与连接路径数
 	// （这些车道分叉出来的 FZoneLaneData 总数）。两者常常不等 —— 一条车道若同时允许
@@ -639,8 +1307,24 @@ void AZoneGraphDrawActor::ShowEdgePanel(const int32 ZoneIndex, const int32 EdgeI
 
 void AZoneGraphDrawActor::HideEdgePanel()
 {
+	LastProfileConflict.Reset();
+	bPanelPreviewPending = false;
+	ReleaseEdgeFocusCamera();
+	ReleaseLaneNumberMarkers();
+	if (bGameplayPanel)
+	{
+		bGameplayPanel = false;
+		CloseGameplayPanel.ExecuteIfBound();
+	}
+	PanelZoneIndex = INDEX_NONE;
+	PanelEdgeIndex = INDEX_NONE;
+	bPanelProfileRefreshPending = false;
 	if (EdgeListWidget != nullptr)
 	{
+		EdgeListWidget->OnCloseRequested.RemoveAll(this);
+		EdgeListWidget->OnSlotTurnTypeChanged.RemoveAll(this);
+		EdgeListWidget->OnSlotTurnMaskChanged.RemoveAll(this);
+		EdgeListWidget->OnProfileChanged.RemoveAll(this);
 		EdgeListWidget->RemoveFromParent();
 		EdgeListWidget = nullptr;
 
@@ -722,13 +1406,789 @@ void AZoneGraphDrawActor::HandleMarkerPicked(const FZGVisualizePick& InPick)
 {
 	if (InPick.Kind == EZGVisualizePickKind::Edge)
 	{
-		SelectEdge(InPick.ZoneIndex, InPick.EdgeIndex);
+		// 相位编辑态禁止从 3D 入口边标签跳回“车道编辑”（避免丢失/打断相位草稿），改为切换选中边聚焦网格
+		if (ActiveEditMode == ERoadEditorToolMode::SignalPhase)
+		{
+			OnSignalEdgeMarkerClicked.Broadcast(InPick.ZoneIndex, InPick.EdgeIndex);
+			return;
+		}
+		if (SelectEdge(InPick.ZoneIndex, InPick.EdgeIndex) && bFocusCameraOnEdgeClick)
+		{
+			FocusCameraOnEdge(InPick.ZoneIndex, InPick.EdgeIndex);
+		}
+	}
+	else if (ActiveEditMode == ERoadEditorToolMode::SignalPhase)
+	{
+		// 统一路口编辑态：进入信号配时时保持该路口的边号标记 (0/1/2/3) 可见，方便对照流向矩阵
+		ShowEdgeMarkers(InPick.ZoneIndex);
+		SelectIntersection(InPick.ZoneIndex);
+		ShowSignalPanel(InPick.ZoneIndex);
+		if (RoadCameraHandler.IsBound())
+		{
+			if (const FZGVisualizeZoneEntry* Zone = FindZoneEntry(InPick.ZoneIndex))
+			{
+				FRoadCameraRequest Request;
+				Request.Action = ERoadCameraAction::FocusIntersection;
+				Request.ZoneIndex = InPick.ZoneIndex;
+				Request.Center = Zone->Center;
+				RoadCameraHandler.Execute(Request);
+			}
+		}
 	}
 	else
 	{
 		// 点路口图标不是"选中"，而是进入这个路口的边视图：收掉路口图标、挂上边图标。
-		ShowEdgeMarkers(InPick.ZoneIndex);
+		if (ShowEdgeMarkers(InPick.ZoneIndex) && RoadCameraHandler.IsBound())
+		{
+			if (const FZGVisualizeZoneEntry* Zone = FindZoneEntry(InPick.ZoneIndex))
+			{
+				FRoadCameraRequest Request;
+				Request.Action = ERoadCameraAction::FocusIntersection;
+				Request.ZoneIndex = InPick.ZoneIndex;
+				Request.Center = Zone->Center;
+				RoadCameraHandler.Execute(Request);
+			}
+		}
 	}
+}
+
+void AZoneGraphDrawActor::SetEditMode(const ERoadEditorToolMode NewMode)
+{
+	if (ActiveEditMode == NewMode)
+	{
+		return;
+	}
+
+	const int32 RememberedZoneIndex = (SelectedZoneIndex != INDEX_NONE)
+		? SelectedZoneIndex
+		: ((PanelZoneIndex != INDEX_NONE) ? PanelZoneIndex : SignalPanelZoneIndex);
+
+	ActiveEditMode = NewMode;
+	if (NewMode == ERoadEditorToolMode::SignalPhase)
+	{
+		HideEdgePanel();
+		int32 TargetZone = RememberedZoneIndex;
+		if (TargetZone == INDEX_NONE && VisibleIntersectionZones.Num() == 1)
+		{
+			TargetZone = VisibleIntersectionZones[0];
+		}
+		if (TargetZone != INDEX_NONE && FindZoneEntry(TargetZone) != nullptr)
+		{
+			if (IsRoadEditorOpen() && bVisualizationEnabled)
+			{
+				ShowEdgeMarkers(TargetZone);
+			}
+			SelectIntersection(TargetZone);
+			ShowSignalPanel(TargetZone);
+		}
+		else if (IsRoadEditorOpen() && bVisualizationEnabled)
+		{
+			ReleaseEdgeMarkers();
+			ShowIntersectionMarkers();
+		}
+	}
+	else
+	{
+		HideSignalPanel();
+		ClearSignalPreview();
+		ClearSignalFocusedEdge();
+		if (IsRoadEditorOpen() && bVisualizationEnabled)
+		{
+			if (RememberedZoneIndex != INDEX_NONE && FindZoneEntry(RememberedZoneIndex) != nullptr)
+			{
+				if (!IsEdgeViewActive())
+				{
+					ShowEdgeMarkers(RememberedZoneIndex);
+				}
+			}
+			else
+			{
+				ShowIntersectionMarkers();
+			}
+		}
+	}
+
+	UpdateNetworkLineVisibility();
+	OnEditModeChanged.Broadcast(ActiveEditMode);
+}
+
+bool AZoneGraphDrawActor::ShowSignalPanel(const int32 ZoneIndex)
+{
+	if (FindZoneEntry(ZoneIndex) == nullptr)
+	{
+		return false;
+	}
+	HideEdgePanel();
+
+	APlayerController* PlayerController = UGameplayStatics::GetPlayerController(this, 0);
+	if (PlayerController == nullptr || !PresentSignalPanel.IsBound())
+	{
+		return false;
+	}
+	if (!PresentSignalPanel.Execute(PlayerController, ZoneIndex))
+	{
+		return false;
+	}
+	SignalPanelZoneIndex = ZoneIndex;
+	UpdateNetworkLineVisibility();
+	return true;
+}
+
+void AZoneGraphDrawActor::HideSignalPanel()
+{
+	ClearSignalPreview();
+	ClearSignalFocusedEdge();
+	if (SignalPanelZoneIndex != INDEX_NONE)
+	{
+		SignalPanelZoneIndex = INDEX_NONE;
+		CloseSignalPanel.ExecuteIfBound();
+	}
+	if (ActiveEditMode == ERoadEditorToolMode::SignalPhase)
+	{
+		ActiveEditMode = ERoadEditorToolMode::RoadLane;
+		OnEditModeChanged.Broadcast(ActiveEditMode);
+	}
+	UpdateNetworkLineVisibility();
+}
+
+bool AZoneGraphDrawActor::SetSignalPreviewLanes(const int32 ZoneIndex, const TArray<int32>& GreenLanes, const TArray<int32>& RedLanes)
+{
+	TArray<int32> RedStopEdgeIndices;
+	FZoneGraphStorage CandidateStorage;
+	const FZoneGraphStorage* ActiveStorage = nullptr;
+	if (!RedLanes.IsEmpty() && ResolveStorageForSignalPreview(CandidateStorage, ActiveStorage))
+	{
+		const FZoneGraphStorage* Storage = ActiveStorage ? ActiveStorage : &CandidateStorage;
+		for (const int32 LaneIdx : RedLanes)
+		{
+			if (Storage->Lanes.IsValidIndex(LaneIdx))
+			{
+				RedStopEdgeIndices.AddUnique(static_cast<int32>(Storage->Lanes[LaneIdx].StartEntryId));
+			}
+		}
+	}
+	return SetSignalPreviewState(ZoneIndex, GreenLanes, TArray<int32>(), RedStopEdgeIndices, TArray<FVector>(), false);
+}
+
+namespace
+{
+	bool ComputeEntranceEdgeExtent(
+		const FZoneGraphStorage& Storage,
+		const int32 ZoneIndex,
+		const int32 EdgeIndex,
+		FVector& OutBarStart,
+		FVector& OutBarEnd,
+		FVector& OutInwardFwd,
+		int32& OutLaneCount)
+	{
+		if (!Storage.Zones.IsValidIndex(ZoneIndex))
+		{
+			return false;
+		}
+		const FZoneData& Zone = Storage.Zones[ZoneIndex];
+		TArray<FVector> EntryPoints;
+		FVector AvgTangent = FVector::ZeroVector;
+		for (int32 LaneIdx = Zone.LanesBegin; LaneIdx < Zone.LanesEnd; ++LaneIdx)
+		{
+			if (!Storage.Lanes.IsValidIndex(LaneIdx))
+			{
+				continue;
+			}
+			const FZoneLaneData& Lane = Storage.Lanes[LaneIdx];
+			if (static_cast<int32>(Lane.StartEntryId) != EdgeIndex || !Storage.LanePoints.IsValidIndex(Lane.PointsBegin))
+			{
+				continue;
+			}
+			const FVector StartPt = Storage.LanePoints[Lane.PointsBegin];
+			bool bUnique = true;
+			for (const FVector& Existing : EntryPoints)
+			{
+				if (FVector::DistSquared2D(Existing, StartPt) < FMath::Square(5.0))
+				{
+					bUnique = false;
+					break;
+				}
+			}
+			if (bUnique)
+			{
+				EntryPoints.Add(StartPt);
+			}
+			if (Storage.LaneTangentVectors.IsValidIndex(Lane.PointsBegin))
+			{
+				AvgTangent += Storage.LaneTangentVectors[Lane.PointsBegin].GetSafeNormal();
+			}
+			else if (Lane.PointsEnd - Lane.PointsBegin >= 2 && Storage.LanePoints.IsValidIndex(Lane.PointsBegin + 1))
+			{
+				AvgTangent += (Storage.LanePoints[Lane.PointsBegin + 1] - StartPt).GetSafeNormal();
+			}
+		}
+
+		if (EntryPoints.IsEmpty())
+		{
+			return false;
+		}
+
+		FVector Fwd = AvgTangent.GetSafeNormal();
+		Fwd.Z = 0.0;
+		Fwd = Fwd.GetSafeNormal();
+		if (Fwd.IsNearlyZero())
+		{
+			Fwd = FVector::ForwardVector;
+		}
+		const FVector RightAxis = FVector::CrossProduct(FVector::UpVector, Fwd).GetSafeNormal();
+		FVector Center = FVector::ZeroVector;
+		for (const FVector& Pt : EntryPoints)
+		{
+			Center += Pt;
+		}
+		Center /= static_cast<double>(EntryPoints.Num());
+
+		double MinProj = TNumericLimits<double>::Max();
+		double MaxProj = TNumericLimits<double>::Lowest();
+		for (const FVector& Pt : EntryPoints)
+		{
+			const double Proj = FVector::DotProduct(Pt - Center, RightAxis);
+			MinProj = FMath::Min(MinProj, Proj);
+			MaxProj = FMath::Max(MaxProj, Proj);
+		}
+		const double HalfPad = 165.0;
+		OutBarStart = Center + RightAxis * (MinProj - HalfPad);
+		OutBarEnd = Center + RightAxis * (MaxProj + HalfPad);
+		OutInwardFwd = Fwd;
+		OutLaneCount = EntryPoints.Num();
+		return true;
+	}
+}
+
+bool AZoneGraphDrawActor::SetSignalPreviewState(
+	const int32 ZoneIndex,
+	const TArray<int32>& GreenLanes,
+	const TArray<int32>& ConflictGreenLanes,
+	const TArray<int32>& RedStopEdgeIndices,
+	const TArray<FVector>& ConflictPoints,
+	const bool bInClearance)
+{
+	ClearSignalPreview();
+
+	const UZoneGraphSettings* Settings = GetDefault<UZoneGraphSettings>();
+	if (GetWorld() == nullptr || Settings == nullptr || RootComponent == nullptr)
+	{
+		return false;
+	}
+	if (GreenLanes.IsEmpty() && RedStopEdgeIndices.IsEmpty() && ConflictPoints.IsEmpty())
+	{
+		return false;
+	}
+
+	FZoneGraphStorage CandidateStorage;
+	const FZoneGraphStorage* ActiveStorage = nullptr;
+	if (!ResolveStorageForSignalPreview(CandidateStorage, ActiveStorage))
+	{
+		return false;
+	}
+
+	const FZoneGraphStorage* DrawStorage = ActiveStorage ? ActiveStorage : &CandidateStorage;
+	if (!DrawStorage->Zones.IsValidIndex(ZoneIndex))
+	{
+		return false;
+	}
+
+	SignalPreviewLineBatch = NewObject<ULineBatchComponent>(this);
+	if (SignalPreviewLineBatch == nullptr)
+	{
+		return false;
+	}
+	SignalPreviewLineBatch->SetupAttachment(RootComponent);
+
+	FZGVisualizeLineRenderer PreviewRenderer;
+	PreviewRenderer.Initialize(SignalPreviewLineBatch);
+	const uint32 BatchID = FZGVisualizeBatchID::ForZone(ZoneIndex);
+
+	// 1. 放行通行轨迹（清除了满屏红线，仅画当前相位真正放行的绿色轨迹）
+	if (!bInClearance)
+	{
+		FZGVisualizeSettings GreenSettings = DrawSettings;
+		GreenSettings.bDrawLaneArrows = true;
+		GreenSettings.WorldZOffset += 14.0f;
+
+		FZGVisualizeSettings ConflictOverlaySettings = DrawSettings;
+		ConflictOverlaySettings.bDrawLaneArrows = true;
+		ConflictOverlaySettings.WorldZOffset += 18.0f;
+
+		const TSet<int32> ConflictLaneSet(ConflictGreenLanes);
+		const FLinearColor SafeGreenColor(0.06f, 0.89f, 0.50f, 1.0f);
+		const FLinearColor ConflictAccentColor(1.0f, 0.36f, 0.16f, 1.0f);
+
+		for (const int32 LaneIndex : GreenLanes)
+		{
+			if (!DrawStorage->Lanes.IsValidIndex(LaneIndex))
+			{
+				continue;
+			}
+			PreviewRenderer.DrawLanePolylineWithArrows(*DrawStorage, LaneIndex, SafeGreenColor, 8.5f, BatchID, GreenSettings, true);
+			if (ConflictLaneSet.Contains(LaneIndex))
+			{
+				PreviewRenderer.DrawLanePolylineWithArrows(*DrawStorage, LaneIndex, ConflictAccentColor, 4.5f, BatchID, ConflictOverlaySettings, false);
+			}
+		}
+
+		// 2. 冲突路径几何交点 3D 警示环 (X 交叉标)
+		if (!ConflictPoints.IsEmpty())
+		{
+			FZGVisualizeSettings MarkerSettings = DrawSettings;
+			MarkerSettings.WorldZOffset += 22.0f;
+			const FLinearColor MarkerColor(1.0f, 0.24f, 0.15f, 1.0f);
+			for (const FVector& HitPos : ConflictPoints)
+			{
+				PreviewRenderer.DrawConflictMarker(HitPos, 75.0f, MarkerColor, 7.0f, BatchID, MarkerSettings);
+			}
+		}
+	}
+
+	// 3. 禁行边停止线红杠（清空期全部进口边显示琥珀橙停止杠，普通期未全放行边显示红杠）
+	if (!RedStopEdgeIndices.IsEmpty())
+	{
+		FZGVisualizeSettings StopSettings = DrawSettings;
+		StopSettings.WorldZOffset += 12.0f;
+		const FLinearColor StopBarColor = bInClearance
+			? FLinearColor(0.96f, 0.65f, 0.14f, 0.98f)
+			: FLinearColor(0.85f, 0.26f, 0.30f, 0.98f);
+
+		for (const int32 EdgeIndex : RedStopEdgeIndices)
+		{
+			FVector BarStart = FVector::ZeroVector;
+			FVector BarEnd = FVector::ZeroVector;
+			FVector InwardFwd = FVector::ForwardVector;
+			int32 LaneCount = 0;
+			if (ComputeEntranceEdgeExtent(*DrawStorage, ZoneIndex, EdgeIndex, BarStart, BarEnd, InwardFwd, LaneCount))
+			{
+				PreviewRenderer.DrawStopBar(BarStart, BarEnd, StopBarColor, 10.0f, BatchID, StopSettings);
+			}
+		}
+	}
+
+	if (SignalPreviewLineBatch->BatchedLines.IsEmpty())
+	{
+		ClearSignalPreview();
+		return false;
+	}
+
+	SignalPreviewLineBatch->RegisterComponent();
+	if (!SignalPreviewLineBatch->IsRegistered())
+	{
+		ClearSignalPreview();
+		return false;
+	}
+	UpdateNetworkLineVisibility();
+	return true;
+}
+
+int32 AZoneGraphDrawActor::GetSignalPreviewLineCount() const
+{
+	return IsValid(SignalPreviewLineBatch) ? SignalPreviewLineBatch->BatchedLines.Num() : 0;
+}
+
+void AZoneGraphDrawActor::ClearSignalPreview()
+{
+	if (IsValid(SignalPreviewLineBatch))
+	{
+		SignalPreviewLineBatch->DestroyComponent();
+	}
+	SignalPreviewLineBatch = nullptr;
+}
+
+void AZoneGraphDrawActor::SetIdleHideNetworkLines(const bool bHide)
+{
+	bIdleHideNetworkLines = bHide;
+	UpdateNetworkLineVisibility();
+}
+
+void AZoneGraphDrawActor::UpdateNetworkLineVisibility()
+{
+	if (IsValid(NetworkLineBatch))
+	{
+		const bool bShouldShow = !bNetworkLineVisibilitySuppressed
+			&& !bIdleHideNetworkLines
+			&& ActiveEditMode != ERoadEditorToolMode::SignalPhase
+			&& !IsSignalPanelVisible();
+		NetworkLineBatch->SetVisibility(bShouldShow);
+	}
+}
+
+bool AZoneGraphDrawActor::SetSignalFocusedEdge(const int32 ZoneIndex, const int32 EdgeIndex)
+{
+	if (SignalFocusedZoneIndex == ZoneIndex
+		&& SignalFocusedEdgeIndex == EdgeIndex
+		&& ((IsValid(SignalFocusedEdgeGridMesh) && SignalFocusedEdgeGridMesh->GetNumSections() > 0)
+			|| (IsValid(SignalFocusedEdgeLineBatch) && !SignalFocusedEdgeLineBatch->BatchedLines.IsEmpty())))
+	{
+		return true;
+	}
+
+	ClearSignalFocusedEdge();
+
+	if (GetWorld() == nullptr || RootComponent == nullptr || ZoneIndex < 0 || EdgeIndex < 0)
+	{
+		return false;
+	}
+
+	FZoneGraphStorage CandidateStorage;
+	const FZoneGraphStorage* ActiveStorage = nullptr;
+	if (!ResolveStorageForSignalPreview(CandidateStorage, ActiveStorage))
+	{
+		return false;
+	}
+	const FZoneGraphStorage* DrawStorage = ActiveStorage ? ActiveStorage : &CandidateStorage;
+
+	FVector BarStart = FVector::ZeroVector;
+	FVector BarEnd = FVector::ZeroVector;
+	FVector InwardFwd = FVector::ForwardVector;
+	int32 LaneCount = 1;
+	if (!ComputeEntranceEdgeExtent(*DrawStorage, ZoneIndex, EdgeIndex, BarStart, BarEnd, InwardFwd, LaneCount))
+	{
+		return false;
+	}
+
+	// 将全息绿色网格贴合投射到停止线后方的入口车道上（躲开斑马线：-360cm .. -1460cm），Z 抬高 +5.5cm 避免 Z-Fighting
+	const FVector ZLift(0.0, 0.0, 5.5);
+	const FVector FrontOffset = -InwardFwd * 360.0 + ZLift;
+	const FVector BackOffset = -InwardFwd * 1460.0 + ZLift;
+	const FVector FrontLeft = BarStart + FrontOffset;
+	const FVector FrontRight = BarEnd + FrontOffset;
+	const FVector BackLeft = BarStart + BackOffset;
+	const FVector BackRight = BarEnd + BackOffset;
+
+	bool bBuiltGridMesh = false;
+	if (UMaterialInterface* GridBaseMat = LoadObject<UMaterialInterface>(
+		nullptr, TEXT("/Game/Blender2UE/RoadProcedural/Materials/M_Road_SignalEdgeGrid.M_Road_SignalEdgeGrid")))
+	{
+		SignalFocusedEdgeGridMesh = NewObject<UProceduralMeshComponent>(this);
+		if (SignalFocusedEdgeGridMesh != nullptr)
+		{
+			SignalFocusedEdgeGridMesh->SetupAttachment(RootComponent);
+			SignalFocusedEdgeGridMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+			SignalFocusedEdgeGridMesh->SetCastShadow(false);
+			SignalFocusedEdgeGridMesh->bUseComplexAsSimpleCollision = false;
+
+			constexpr int32 Cols = 4;
+			constexpr int32 Rows = 10;
+			TArray<FVector> Vertices;
+			TArray<int32> Triangles;
+			TArray<FVector> Normals;
+			TArray<FVector2D> UV0;
+			TArray<FColor> Colors;
+			TArray<FProcMeshTangent> Tangents;
+
+			Vertices.Reserve((Cols + 1) * (Rows + 1));
+			Normals.Reserve((Cols + 1) * (Rows + 1));
+			UV0.Reserve((Cols + 1) * (Rows + 1));
+			Colors.Reserve((Cols + 1) * (Rows + 1));
+			Tangents.Reserve((Cols + 1) * (Rows + 1));
+
+			const FVector UAxis = (FrontRight - FrontLeft).GetSafeNormal();
+			const FProcMeshTangent ProcTangent(UAxis, false);
+			for (int32 r = 0; r <= Rows; ++r)
+			{
+				const double VFrac = static_cast<double>(r) / static_cast<double>(Rows);
+				const FVector RowLeft = FMath::Lerp(BackLeft, FrontLeft, VFrac);
+				const FVector RowRight = FMath::Lerp(BackRight, FrontRight, VFrac);
+				for (int32 c = 0; c <= Cols; ++c)
+				{
+					const double UFrac = static_cast<double>(c) / static_cast<double>(Cols);
+					Vertices.Add(FMath::Lerp(RowLeft, RowRight, UFrac));
+					Normals.Add(FVector::UpVector);
+					UV0.Add(FVector2D(static_cast<float>(UFrac), static_cast<float>(VFrac)));
+					Colors.Add(FColor::White);
+					Tangents.Add(ProcTangent);
+				}
+			}
+
+			Triangles.Reserve(Cols * Rows * 6);
+			for (int32 r = 0; r < Rows; ++r)
+			{
+				for (int32 c = 0; c < Cols; ++c)
+				{
+					const int32 V00 = r * (Cols + 1) + c;
+					const int32 V10 = V00 + 1;
+					const int32 V01 = (r + 1) * (Cols + 1) + c;
+					const int32 V11 = V01 + 1;
+					Triangles.Add(V00);
+					Triangles.Add(V01);
+					Triangles.Add(V11);
+					Triangles.Add(V00);
+					Triangles.Add(V11);
+					Triangles.Add(V10);
+				}
+			}
+
+			SignalFocusedEdgeGridMesh->CreateMeshSection(0, Vertices, Triangles, Normals, UV0, Colors, Tangents, false);
+			if (UMaterialInstanceDynamic* GridMID = UMaterialInstanceDynamic::Create(GridBaseMat, SignalFocusedEdgeGridMesh))
+			{
+				GridMID->SetScalarParameterValue(TEXT("GridCellsU"), FMath::Max(2.0f, static_cast<float>(LaneCount * 2)));
+				GridMID->SetScalarParameterValue(TEXT("GridCellsV"), 9.0f);
+				SignalFocusedEdgeGridMesh->SetMaterial(0, GridMID);
+			}
+			else
+			{
+				SignalFocusedEdgeGridMesh->SetMaterial(0, GridBaseMat);
+			}
+			SignalFocusedEdgeGridMesh->RegisterComponent();
+			bBuiltGridMesh = SignalFocusedEdgeGridMesh->IsRegistered();
+			if (!bBuiltGridMesh)
+			{
+				SignalFocusedEdgeGridMesh->DestroyComponent();
+				SignalFocusedEdgeGridMesh = nullptr;
+			}
+		}
+	}
+
+	if (!bBuiltGridMesh)
+	{
+		// Fallback：绿色路面线格投影（未加载材质资产时降级兜底）
+		SignalFocusedEdgeLineBatch = NewObject<ULineBatchComponent>(this);
+		if (SignalFocusedEdgeLineBatch == nullptr)
+		{
+			return false;
+		}
+		SignalFocusedEdgeLineBatch->SetupAttachment(RootComponent);
+
+		FZGVisualizeSettings FocusSettings = DrawSettings;
+		FocusSettings.WorldZOffset += 8.0f;
+
+		FZGVisualizeLineRenderer FocusRenderer;
+		FocusRenderer.Initialize(SignalFocusedEdgeLineBatch);
+		const uint32 BatchID = FZGVisualizeBatchID::ForEdge(ZoneIndex, EdgeIndex);
+
+		const FLinearColor GridEdgeColor(0.06f, 0.92f, 0.50f, 0.98f);
+		const FLinearColor GridCellColor(0.18f, 0.98f, 0.68f, 0.72f);
+		FocusRenderer.DrawStopBar(FrontLeft, FrontRight, GridEdgeColor, 9.0f, BatchID, FocusSettings);
+		FocusRenderer.DrawStopBar(FrontRight, BackRight, GridEdgeColor, 6.0f, BatchID, FocusSettings);
+		FocusRenderer.DrawStopBar(BackRight, BackLeft, GridEdgeColor, 5.0f, BatchID, FocusSettings);
+		FocusRenderer.DrawStopBar(BackLeft, FrontLeft, GridEdgeColor, 6.0f, BatchID, FocusSettings);
+
+		const int32 GridCols = FMath::Max(2, LaneCount * 2);
+		for (int32 c = 1; c < GridCols; ++c)
+		{
+			const double Alpha = static_cast<double>(c) / static_cast<double>(GridCols);
+			FocusRenderer.DrawStopBar(FMath::Lerp(BackLeft, BackRight, Alpha), FMath::Lerp(FrontLeft, FrontRight, Alpha), GridCellColor, 3.0f, BatchID, FocusSettings);
+		}
+		for (int32 r = 1; r < 6; ++r)
+		{
+			const double Alpha = static_cast<double>(r) / 6.0;
+			FocusRenderer.DrawStopBar(FMath::Lerp(BackLeft, FrontLeft, Alpha), FMath::Lerp(BackRight, FrontRight, Alpha), GridCellColor, 3.0f, BatchID, FocusSettings);
+		}
+
+		if (SignalFocusedEdgeLineBatch->BatchedLines.IsEmpty())
+		{
+			ClearSignalFocusedEdge();
+			return false;
+		}
+
+		SignalFocusedEdgeLineBatch->RegisterComponent();
+		if (!SignalFocusedEdgeLineBatch->IsRegistered())
+		{
+			ClearSignalFocusedEdge();
+			return false;
+		}
+
+		bSignalFocusedEdgeBlinkOn = true;
+		SignalFocusedEdgeLineBatch->SetVisibility(true);
+		if (UWorld* World = GetWorld())
+		{
+			World->GetTimerManager().SetTimer(
+				SignalEdgeBlinkTimer,
+				this,
+				&AZoneGraphDrawActor::HandleSignalEdgeBlinkTimer,
+				0.35f,
+				true);
+		}
+	}
+
+	SignalFocusedZoneIndex = ZoneIndex;
+	SignalFocusedEdgeIndex = EdgeIndex;
+	SyncEdgeMarkerSelection();
+	return true;
+}
+
+void AZoneGraphDrawActor::ClearSignalFocusedEdge()
+{
+	if (UWorld* World = GetWorld())
+	{
+		World->GetTimerManager().ClearTimer(SignalEdgeBlinkTimer);
+	}
+	if (IsValid(SignalFocusedEdgeGridMesh))
+	{
+		SignalFocusedEdgeGridMesh->DestroyComponent();
+	}
+	SignalFocusedEdgeGridMesh = nullptr;
+	if (IsValid(SignalFocusedEdgeLineBatch))
+	{
+		SignalFocusedEdgeLineBatch->DestroyComponent();
+	}
+	SignalFocusedEdgeLineBatch = nullptr;
+	const bool bHadFocus = (SignalFocusedZoneIndex != INDEX_NONE || SignalFocusedEdgeIndex != INDEX_NONE);
+	SignalFocusedZoneIndex = INDEX_NONE;
+	SignalFocusedEdgeIndex = INDEX_NONE;
+	bSignalFocusedEdgeBlinkOn = true;
+	if (bHadFocus)
+	{
+		SyncEdgeMarkerSelection();
+	}
+}
+
+int32 AZoneGraphDrawActor::GetSignalFocusedEdgeLineCount() const
+{
+	if (IsValid(SignalFocusedEdgeGridMesh) && SignalFocusedEdgeGridMesh->GetNumSections() > 0)
+	{
+		if (const FProcMeshSection* Sec = SignalFocusedEdgeGridMesh->GetProcMeshSection(0))
+		{
+			return Sec->ProcVertexBuffer.Num();
+		}
+	}
+	return IsValid(SignalFocusedEdgeLineBatch) ? SignalFocusedEdgeLineBatch->BatchedLines.Num() : 0;
+}
+
+void AZoneGraphDrawActor::HandleSignalEdgeBlinkTimer()
+{
+	if (!IsValid(SignalFocusedEdgeLineBatch))
+	{
+		if (UWorld* World = GetWorld())
+		{
+			World->GetTimerManager().ClearTimer(SignalEdgeBlinkTimer);
+		}
+		return;
+	}
+	bSignalFocusedEdgeBlinkOn = !bSignalFocusedEdgeBlinkOn;
+	SignalFocusedEdgeLineBatch->SetVisibility(bSignalFocusedEdgeBlinkOn);
+}
+
+bool AZoneGraphDrawActor::ResolveStorageForSignalPreview(FZoneGraphStorage& OutCandidateStorage, const FZoneGraphStorage*& OutActiveStorage) const
+{
+	OutActiveStorage = nullptr;
+	if (bHasEditDraft && !EditDraftSnapshots.IsEmpty())
+	{
+		FString IgnoreError;
+		if (FRoadNetworkRebuilder::TryRebuild(EditDraftSnapshots, OutCandidateStorage, IgnoreError))
+		{
+			return true;
+		}
+	}
+	if (ZoneGraphData.IsValid())
+	{
+		OutActiveStorage = &ZoneGraphData->GetStorage();
+		return true;
+	}
+	return false;
+}
+
+void AZoneGraphDrawActor::FocusCameraOnEdge(const int32 ZoneIndex, const int32 EdgeIndex)
+{
+	UWorld* World = GetWorld();
+	if (World == nullptr || !World->IsGameWorld() || World->bIsTearingDown || !IsEdgePanelVisible()
+		|| PanelZoneIndex != ZoneIndex || PanelEdgeIndex != EdgeIndex)
+	{
+		return;
+	}
+	APlayerController* PlayerController = EdgeListWidget ? EdgeListWidget->GetOwningPlayer() : UGameplayStatics::GetPlayerController(this, 0);
+	const FZGVisualizeZoneEntry* Zone = FindZoneEntry(ZoneIndex);
+	const FZGVisualizeEdgeEntry* Edge = Zone != nullptr ? FindEdgeEntry(*Zone, EdgeIndex) : nullptr;
+	if (Edge == nullptr || PlayerController == nullptr || !PlayerController->IsLocalPlayerController()
+		|| PlayerController->PlayerCameraManager == nullptr)
+	{
+		return;
+	}
+
+	FVector Entrance = Edge->Anchor;
+	FVector EntranceDirection = Edge->Direction;
+	if (ZoneGraphData.IsValid())
+	{
+		FScopeLock Lock(&ZoneGraphData->GetStorageLock());
+		const TArray<FZoneShapeSnapshot>& Snapshots = ZoneGraphData->GetShapeSnapshots();
+		const int32 SnapshotIndex = FindSnapshotIndexByZone(Snapshots, ZoneIndex);
+		if (Snapshots.IsValidIndex(SnapshotIndex))
+		{
+			const FZoneShapeSnapshot& Snapshot = Snapshots[SnapshotIndex];
+			const TArray<FZoneShapePoint>& Points = GetSnapshotPoints(Snapshot);
+			if (Points.IsValidIndex(EdgeIndex))
+			{
+				Entrance = Snapshot.Transform.TransformPosition(Points[EdgeIndex].Position);
+				EntranceDirection = Snapshot.Transform.TransformVector(Points[EdgeIndex].Rotation.Vector());
+			}
+		}
+	}
+	const FVector TowardCenter = (Zone->Center - Entrance).GetSafeNormal2D();
+	FVector Inward = EntranceDirection.GetSafeNormal2D();
+	if (!TowardCenter.IsNearlyZero() && FVector::DotProduct(Inward, TowardCenter) <= 0.0)
+	{
+		Inward = TowardCenter;
+	}
+	if (Inward.IsNearlyZero())
+	{
+		return;
+	}
+	if (RoadCameraHandler.IsBound())
+	{
+		FRoadCameraRequest Request;
+		Request.Action = ERoadCameraAction::FocusEntrance;
+		Request.ZoneIndex = ZoneIndex;
+		Request.EdgeIndex = EdgeIndex;
+		Request.Center = Zone->Center;
+		Request.Entrance = Entrance;
+		Request.Inward = Inward;
+		RoadCameraHandler.Execute(Request);
+		return;
+	}
+	const FVector Location = Entrance - Inward * FMath::Max(EdgeFocusDistance, 1.0f)
+		+ FVector::UpVector * FMath::Max(EdgeFocusHeight, 0.0f);
+	const FRotator Rotation = (Zone->Center - Location).Rotation();
+	if (Location.ContainsNaN() || Rotation.ContainsNaN())
+	{
+		return;
+	}
+
+	if (IsValid(EdgeFocusCamera) && EdgeFocusController.Get() != PlayerController)
+	{
+		ReleaseEdgeFocusCamera();
+	}
+	if (!IsValid(EdgeFocusCamera))
+	{
+		FActorSpawnParameters SpawnParameters;
+		SpawnParameters.Owner = this;
+		SpawnParameters.ObjectFlags |= RF_Transient;
+		SpawnParameters.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+		EdgeFocusCamera = World->SpawnActor<ACameraActor>(Location, Rotation, SpawnParameters);
+		if (EdgeFocusCamera == nullptr)
+		{
+			return;
+		}
+	}
+	else
+	{
+		EdgeFocusCamera->SetActorLocationAndRotation(Location, Rotation);
+	}
+	if (PlayerController->GetViewTarget() != EdgeFocusCamera)
+	{
+		EdgeFocusController = PlayerController;
+		PreviousEdgeViewTarget = PlayerController->GetViewTarget();
+		PlayerController->SetViewTarget(EdgeFocusCamera);
+	}
+}
+
+void AZoneGraphDrawActor::ReleaseEdgeFocusCamera()
+{
+	if (IsValid(EdgeFocusCamera) && GetWorld() != nullptr && !GetWorld()->bIsTearingDown)
+	{
+		APlayerController* PlayerController = EdgeFocusController.Get();
+		if (PlayerController != nullptr && PlayerController->GetViewTarget() == EdgeFocusCamera)
+		{
+			AActor* PreviousTarget = PreviousEdgeViewTarget.Get();
+			PlayerController->SetViewTarget(PreviousTarget != nullptr ? PreviousTarget : PlayerController->GetPawnOrSpectator());
+		}
+		EdgeFocusCamera->Destroy();
+	}
+	EdgeFocusCamera = nullptr;
+	EdgeFocusController.Reset();
+	PreviousEdgeViewTarget.Reset();
 }
 
 bool AZoneGraphDrawActor::GetViewCameraPOV(FVector& OutLocation, FRotator& OutRotation, float& OutFOVDegrees, float& OutAspectRatio) const
@@ -796,6 +2256,11 @@ void AZoneGraphDrawActor::ComputeViewBoundsPoints(const FVector& ViewLocation, c
 void AZoneGraphDrawActor::SetDrawStyle(const EZGVisualizeDrawStyle NewStyle)
 {
 	DrawSettings.ApplyStylePreset(NewStyle);
+	if (CandidatePreviewLineBatch != nullptr)
+	{
+		ClearCandidatePreview();
+		OnEditDraftChanged.Broadcast();
+	}
 
 	if (bVisualizationEnabled)
 	{
@@ -807,6 +2272,11 @@ void AZoneGraphDrawActor::SetDrawStyle(const EZGVisualizeDrawStyle NewStyle)
 void AZoneGraphDrawActor::SetLayerEnabled(const EZGVisualizeLayer Layer, const bool bEnabled)
 {
 	DrawSettings.SetLayer(Layer, bEnabled);
+	if (CandidatePreviewLineBatch != nullptr)
+	{
+		ClearCandidatePreview();
+		OnEditDraftChanged.Broadcast();
+	}
 
 	if (bVisualizationEnabled)
 	{
@@ -817,6 +2287,11 @@ void AZoneGraphDrawActor::SetLayerEnabled(const EZGVisualizeLayer Layer, const b
 void AZoneGraphDrawActor::SetColorMode(const EZGVisualizeColorMode NewColorMode)
 {
 	DrawSettings.ColorMode = NewColorMode;
+	if (CandidatePreviewLineBatch != nullptr)
+	{
+		ClearCandidatePreview();
+		OnEditDraftChanged.Broadcast();
+	}
 
 	if (bVisualizationEnabled)
 	{
@@ -918,7 +2393,21 @@ void AZoneGraphDrawActor::ClearSelection()
 
 bool AZoneGraphDrawActor::GetZoneEdges(const int32 ZoneIndex, TArray<FZGVisualizeEdgeEntry>& OutEdges) const
 {
+	return GetZoneEdgesInternal(ZoneIndex, OutEdges, false);
+}
+
+bool AZoneGraphDrawActor::GetEditingZoneEdges(const int32 ZoneIndex, TArray<FZGVisualizeEdgeEntry>& OutEdges) const
+{
+	return GetZoneEdgesInternal(ZoneIndex, OutEdges, true);
+}
+
+bool AZoneGraphDrawActor::GetZoneEdgesInternal(const int32 ZoneIndex, TArray<FZGVisualizeEdgeEntry>& OutEdges, const bool bUseDraft) const
+{
 	OutEdges.Reset();
+	if (!ZoneGraphData.IsValid())
+	{
+		return false;
+	}
 
 	const FZGVisualizeZoneEntry* Zone = FindZoneEntry(ZoneIndex);
 	if (Zone == nullptr)
@@ -930,35 +2419,39 @@ bool AZoneGraphDrawActor::GetZoneEdges(const int32 ZoneIndex, TArray<FZGVisualiz
 
 	// 转向是可以在面板上直接改的，RebuildModel() 缓存的那份随时会过期，
 	// 所以统一在这里按当前存储现刷一遍，保证出去的数据总是最新的。
-	if (ZoneGraphData != nullptr)
+	if (ZoneGraphData.IsValid())
 	{
 		FScopeLock Lock(&ZoneGraphData->GetStorageLock());
 		const FZoneGraphStorage& Storage = ZoneGraphData->GetStorage();
 
 		// 物理入口车道（Slot）列表来自作者层快照，不是 storage ——
 		// storage 里只有连接路径，同一物理车道会分叉成多条（直行/左转/右转各一条）。
-		const TArray<FZoneShapeSnapshot>& Snapshots = ZoneGraphData->GetShapeSnapshots();
+		const bool bShowingDraft = bUseDraft && bHasEditDraft && EditSourceData.Get() == ZoneGraphData.Get();
+		const TArray<FZoneShapeSnapshot>& Snapshots = bShowingDraft ? EditDraftSnapshots : ZoneGraphData->GetShapeSnapshots();
 		const int32 SnapshotIndex = FindSnapshotIndexByZone(Snapshots, ZoneIndex);
 		const FZoneShapeSnapshot* Snapshot = Snapshots.IsValidIndex(SnapshotIndex) ? &Snapshots[SnapshotIndex] : nullptr;
+		const bool bShowingCandidate = bShowingDraft && bHasCandidateSlotConnections;
+		const bool bUseActiveConnections = !bShowingCandidate && (!bShowingDraft || !bHasProfileEditDraft);
 
 		for (FZGVisualizeEdgeEntry& Edge : OutEdges)
 		{
 			Edge.LaneTurnTypes.Reset(Edge.Lanes.Num());
+			TMap<int32, FSlotConnections> ConnectionsBySlot;
 
 			for (const int32 LaneIndex : Edge.Lanes)
 			{
-				Edge.LaneTurnTypes.Add(Storage.Lanes.IsValidIndex(LaneIndex)
-					? Storage.Lanes[LaneIndex].TurnType
-					: FZoneLaneSlotType::Straight);
-			}
-
-			// 先统计每条物理车道产生了多少条连接路径，仅供面板显示
-			TMap<int32, int32> LaneCountBySlot;
-			for (const int32 LaneIndex : Edge.Lanes)
-			{
-				if (Storage.Lanes.IsValidIndex(LaneIndex))
+				if (!Storage.Lanes.IsValidIndex(LaneIndex))
 				{
-					LaneCountBySlot.FindOrAdd(Storage.Lanes[LaneIndex].SourceSlotIndex)++;
+					Edge.LaneTurnTypes.Add(FZoneLaneSlotType::Straight);
+					continue;
+				}
+				const FZoneLaneData& Lane = Storage.Lanes[LaneIndex];
+				Edge.LaneTurnTypes.Add(Lane.TurnType);
+				if (bUseActiveConnections)
+				{
+					FSlotConnections& Connections = ConnectionsBySlot.FindOrAdd(Lane.SourceSlotIndex);
+					++Connections.Count;
+					Connections.Turns |= GetConnectedTurn(Storage, Lane, Snapshot);
 				}
 			}
 
@@ -979,39 +2472,35 @@ bool AZoneGraphDrawActor::GetZoneEdges(const int32 ZoneIndex, TArray<FZGVisualiz
 				// 这正是烘焙时 BuildLanesBetweenPoints 往 SourceSlots 里塞的口径。
 				// 不能用 SlotTypes[...].LaneSlots.Num()：那是作者配的约束条数，
 				// 可以少于实际车辆数（越界分支）或多于（多余条目用不上）。
-				const FZoneLaneProfile EffectiveProfile = Snapshot->GetEffectiveLaneProfile(Edge.EdgeIndex);
-				int32 ForwardLaneCount = 0;
-				for (const FZoneLaneDesc& LaneDesc : EffectiveProfile.Lanes)
-				{
-					if (LaneDesc.Direction == EZoneLaneDirection::Forward)
-					{
-						++ForwardLaneCount;
-					}
-				}
+				const int32 ForwardLaneCount = GetIncomingSlotCount(*Snapshot, Edge.EdgeIndex);
 
 				const TArray<FSlotInfor>* LaneSlots = Snapshot->SlotTypes.IsValidIndex(Edge.EdgeIndex)
 					? &Snapshot->SlotTypes[Edge.EdgeIndex].LaneSlots
 					: nullptr;
 
-				for (int32 SlotIndex = 0; SlotIndex < ForwardLaneCount; ++SlotIndex)
+				// 面向路口从左向右递增编号（最左侧为 1 号）；底层 SlotIndex 仍保持从右向左 0-based 以匹配 ZoneGraph 烘焙槽位。
+				for (int32 DisplayIndex = 1; DisplayIndex <= ForwardLaneCount; ++DisplayIndex)
 				{
+					const int32 SlotIndex = ForwardLaneCount - DisplayIndex;
 					FZGVisualizeSlotEntry& SlotEntry = Edge.Slots.AddDefaulted_GetRef();
 					SlotEntry.SlotIndex = SlotIndex;
-					// 显示序号从左往右数：SlotIndex 0 在车道组最右侧（profile 按 Lerp(Right, Left) 铺）。
-					SlotEntry.DisplayIndex = ForwardLaneCount - SlotIndex;
-					SlotEntry.bConfigured = LaneSlots != nullptr && LaneSlots->IsValidIndex(SlotIndex);
-					// 未配置的槽没有约束可读，先按 Straight 占位，面板会标出「未配置」。
-					SlotEntry.SlotType = SlotEntry.bConfigured ? (*LaneSlots)[SlotIndex].Type : FZoneLaneSlotType::Straight;
-					SlotEntry.LaneCount = LaneCountBySlot.FindRef(SlotIndex);
+					SlotEntry.DisplayIndex = DisplayIndex;
+					SlotEntry.bConfigured = LaneSlots != nullptr && LaneSlots->IsValidIndex(SlotIndex)
+						&& (*LaneSlots)[SlotIndex].bIsConfigured;
+					if (SlotEntry.bConfigured)
+					{
+						const FSlotInfor& SlotInfo = (*LaneSlots)[SlotIndex];
+						SlotEntry.SlotType = SlotInfo.GetPresetType();
+						SlotEntry.AllowedTurns = SlotInfo.AllowedTurns;
+						SlotEntry.bUseCustomDestination = SlotInfo.bUseCustomDestination;
+					}
+					const FSlotConnections Connections = bShowingCandidate
+						? CandidateSlotConnections.FindRef(FIntVector(ZoneIndex, Edge.EdgeIndex, SlotIndex))
+						: ConnectionsBySlot.FindRef(SlotIndex);
+					SlotEntry.ConnectedTurns = Connections.Turns;
+					SlotEntry.bCandidateLaneCount = bShowingCandidate;
+					SlotEntry.LaneCount = bShowingDraft && !bShowingCandidate ? INDEX_NONE : Connections.Count;
 				}
-
-				// 上面按 SlotIndex 升序建表，但 DisplayIndex 是倒序的（车道组最右侧的下标最小、编号最大），
-				// 面板照数组顺序建行就会从右往左排。这里按显示序号升序重排一次；
-				// 只影响行顺序，回写用的仍是每行自带的 SlotIndex。
-				Edge.Slots.Sort([](const FZGVisualizeSlotEntry& Lhs, const FZGVisualizeSlotEntry& Rhs)
-				{
-					return Lhs.DisplayIndex < Rhs.DisplayIndex;
-				});
 			}
 			else
 			{
@@ -1037,18 +2526,22 @@ bool AZoneGraphDrawActor::GetZoneEdges(const int32 ZoneIndex, TArray<FZGVisualiz
 
 bool AZoneGraphDrawActor::SetLaneTurnType(const int32 LaneIndex, const FZoneLaneSlotType NewType)
 {
-	if (ZoneGraphData == nullptr)
+	if (!IsInGameThread() || !ZoneGraphData.IsValid() || (bHasEditDraft && EditSourceData.Get() != ZoneGraphData.Get()))
 	{
 		return false;
 	}
+	if ((IsRoadEditorOpen() || bDraftRequiresCoordinator) && !IsRoadEditorDataSetCurrent())
+	{
+		return false;
+	}
+	if (bHasProfileEditDraft)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("AZoneGraphDrawActor: commit the pending profile edit before editing a lane."));
+		return false;
+	}
 
-	// 值域校验。这个函数是 BlueprintCallable，蓝图可以传任意字节进来，
-	// 不该让面板成为唯一的把关点。
-	// 两道都要判：查不到索引的是非法值；查得到但落在末尾那一项的，是引擎
-	// 运行期追加的 `_MAX`（值 10）—— 它在 Names 里真实存在，光判 INDEX_NONE 拦不住。
-	const UEnum* EnumPtr = StaticEnum<FZoneLaneSlotType>();
-	const int32 EnumIndex = EnumPtr != nullptr ? EnumPtr->GetIndexByValue((int64)NewType) : INDEX_NONE;
-	if (EnumPtr == nullptr || EnumIndex == INDEX_NONE || EnumIndex >= EnumPtr->NumEnums() - 1)
+	FSlotInfor Preset;
+	if (!Preset.SetPresetType(NewType))
 	{
 		UE_LOG(LogTemp, Warning, TEXT("AZoneGraphDrawActor: %d is not a usable FZoneLaneSlotType, ignoring."), (int32)NewType);
 		return false;
@@ -1056,6 +2549,10 @@ bool AZoneGraphDrawActor::SetLaneTurnType(const int32 LaneIndex, const FZoneLane
 
 	{
 		FScopeLock Lock(&ZoneGraphData->GetStorageLock());
+		if (bHasEditDraft && !IsEditBaseCurrentLocked())
+		{
+			return false;
+		}
 
 		const FZoneGraphStorage& Storage = ZoneGraphData->GetStorage();
 		if (!Storage.Lanes.IsValidIndex(LaneIndex))
@@ -1064,12 +2561,9 @@ bool AZoneGraphDrawActor::SetLaneTurnType(const int32 LaneIndex, const FZoneLane
 			return false;
 		}
 
-		// 写入**作者层**而非结果层。FZoneLaneData::TurnType 是烘焙时由 SlotTypes 经 ConnectionFilter
-		// 算出来的结果，重建会把它整份重算 —— 直接改它在下次重建后必然丢失。
-		// 改约束本身，重建据此重新算出新的 TurnType 与连接拓扑。
 		const FZoneLaneData& Lane = Storage.Lanes[LaneIndex];
 
-		TArray<FZoneShapeSnapshot>& Snapshots = ZoneGraphData->GetShapeSnapshotsMutable();
+		const TArray<FZoneShapeSnapshot>& Snapshots = bHasEditDraft ? EditDraftSnapshots : ZoneGraphData->GetShapeSnapshots();
 		const int32 SnapshotIndex = FindSnapshotIndexByZone(Snapshots, Lane.ZoneIndex);
 		if (SnapshotIndex == INDEX_NONE)
 		{
@@ -1089,7 +2583,7 @@ bool AZoneGraphDrawActor::SetLaneTurnType(const int32 LaneIndex, const FZoneLane
 			return false;
 		}
 
-		FZoneShapeSnapshot& Snapshot = Snapshots[SnapshotIndex];
+		FZoneShapeSnapshot Snapshot = Snapshots[SnapshotIndex];
 		if (!Snapshot.SlotTypes.IsValidIndex(Lane.StartEntryId)
 			|| !Snapshot.SlotTypes[Lane.StartEntryId].LaneSlots.IsValidIndex(Lane.SourceSlotIndex))
 		{
@@ -1099,9 +2593,13 @@ bool AZoneGraphDrawActor::SetLaneTurnType(const int32 LaneIndex, const FZoneLane
 			return false;
 		}
 
-		Snapshot.SlotTypes[Lane.StartEntryId].LaneSlots[Lane.SourceSlotIndex].Type = NewType;
+		Snapshot.SlotTypes[Lane.StartEntryId].LaneSlots[Lane.SourceSlotIndex].SetPresetType(NewType);
+		BeginEditDraftLocked();
+		EditDraftSnapshots[SnapshotIndex] = MoveTemp(Snapshot);
+		RecordEditedSlot(SnapshotIndex, Lane.StartEntryId, Lane.SourceSlotIndex);
 	}
 
+	NotifyDraftChanged();
 	UE_LOG(LogTemp, Verbose, TEXT("AZoneGraphDrawActor: lane %d turn type set to %s."), LaneIndex, *SlotTypeToString(NewType));
 
 	return true;
@@ -1109,53 +2607,87 @@ bool AZoneGraphDrawActor::SetLaneTurnType(const int32 LaneIndex, const FZoneLane
 
 bool AZoneGraphDrawActor::SetSlotTurnType(const int32 ZoneIndex, const int32 EntryId, const int32 SlotIndex, const FZoneLaneSlotType NewType)
 {
-	if (ZoneGraphData == nullptr)
+	if (!IsInGameThread() || !ZoneGraphData.IsValid() || (bHasEditDraft && EditSourceData.Get() != ZoneGraphData.Get()))
 	{
 		return false;
 	}
-
-	// 与 SetLaneTurnType 同一套值域校验：防蓝图传入 _MAX 或非法字节。
-	const UEnum* EnumPtr = StaticEnum<FZoneLaneSlotType>();
-	const int32 EnumIndex = EnumPtr != nullptr ? EnumPtr->GetIndexByValue((int64)NewType) : INDEX_NONE;
-	if (EnumPtr == nullptr || EnumIndex == INDEX_NONE || EnumIndex >= EnumPtr->NumEnums() - 1)
+	if ((IsRoadEditorOpen() || bDraftRequiresCoordinator) && !IsRoadEditorDataSetCurrent())
+	{
+		return false;
+	}
+	FSlotInfor Preset;
+	if (!Preset.SetPresetType(NewType))
 	{
 		UE_LOG(LogTemp, Warning, TEXT("AZoneGraphDrawActor: %d is not a usable FZoneLaneSlotType, ignoring."), (int32)NewType);
 		return false;
 	}
 
-	FScopeLock Lock(&ZoneGraphData->GetStorageLock());
-
-	TArray<FZoneShapeSnapshot>& Snapshots = ZoneGraphData->GetShapeSnapshotsMutable();
-	const int32 SnapshotIndex = FindSnapshotIndexByZone(Snapshots, ZoneIndex);
-	if (SnapshotIndex == INDEX_NONE)
 	{
-		UE_LOG(LogTemp, Warning,
-			TEXT("AZoneGraphDrawActor: 找不到 zone %d 对应的形状快照，无法写入入口 %d 槽 %d。"), ZoneIndex, EntryId, SlotIndex);
+		FScopeLock Lock(&ZoneGraphData->GetStorageLock());
+		if (bHasEditDraft && !IsEditBaseCurrentLocked())
+		{
+			return false;
+		}
+		const TArray<FZoneShapeSnapshot>& Snapshots = bHasEditDraft ? EditDraftSnapshots : ZoneGraphData->GetShapeSnapshots();
+		const int32 SnapshotIndex = FindSnapshotIndexByZone(Snapshots, ZoneIndex);
+		if (SnapshotIndex == INDEX_NONE)
+		{
+			UE_LOG(LogTemp, Warning,
+				TEXT("AZoneGraphDrawActor: 找不到 zone %d 对应的形状快照，无法写入入口 %d 槽 %d。"), ZoneIndex, EntryId, SlotIndex);
+			return false;
+		}
+
+		FZoneShapeSnapshot Snapshot = Snapshots[SnapshotIndex];
+		if (!Snapshot.SetSlotTypeForEntry(EntryId, SlotIndex, NewType))
+		{
+			UE_LOG(LogTemp, Warning,
+				TEXT("AZoneGraphDrawActor: zone %d entry %d slot %d is invalid for its lane profile, cannot write."),
+				ZoneIndex, EntryId, SlotIndex);
+			return false;
+		}
+		BeginEditDraftLocked();
+		EditDraftSnapshots[SnapshotIndex] = MoveTemp(Snapshot);
+		RecordEditedSlot(SnapshotIndex, EntryId, SlotIndex);
+	}
+	NotifyDraftChanged();
+	return true;
+}
+
+bool AZoneGraphDrawActor::SetSlotTurnMask(const int32 ZoneIndex, const int32 EntryId, const int32 SlotIndex, const int32 TurnMask)
+{
+	if (!IsInGameThread() || !ZoneGraphData.IsValid() || (bHasEditDraft && EditSourceData.Get() != ZoneGraphData.Get())
+		|| !FSlotInfor::IsValidTurnMask(TurnMask))
+	{
 		return false;
 	}
-
-	FZoneShapeSnapshot& Snapshot = Snapshots[SnapshotIndex];
-	if (!Snapshot.SlotTypes.IsValidIndex(EntryId))
+	if ((IsRoadEditorOpen() || bDraftRequiresCoordinator) && !IsRoadEditorDataSetCurrent())
 	{
-		UE_LOG(LogTemp, Warning,
-			TEXT("AZoneGraphDrawActor: zone %d 没有入口 %d（该形状只有 %d 个入口），无法写入。"),
-			ZoneIndex, EntryId, Snapshot.SlotTypes.Num());
 		return false;
 	}
-
-	// 物理进车道数可能多于作者配的约束条目（SlotTypes 没配够，烘焙时会走越界分支）。
-	// 用户第一次改这种槽时把约束补齐到该下标 —— 否则改动无处可写。
-	TArray<FSlotInfor>& LaneSlots = Snapshot.SlotTypes[EntryId].LaneSlots;
-	if (LaneSlots.Num() <= SlotIndex)
 	{
-		const int32 PreviousCount = LaneSlots.Num();
-		LaneSlots.SetNum(SlotIndex + 1);
-		UE_LOG(LogTemp, Log,
-			TEXT("AZoneGraphDrawActor: 入口 %d 的约束从 %d 条补齐到 %d 条（槽 %d 原先未配置）。"),
-			EntryId, PreviousCount, LaneSlots.Num(), SlotIndex);
+		FScopeLock Lock(&ZoneGraphData->GetStorageLock());
+		if (bHasEditDraft && !IsEditBaseCurrentLocked())
+		{
+			return false;
+		}
+		const TArray<FZoneShapeSnapshot>& Snapshots = bHasEditDraft ? EditDraftSnapshots : ZoneGraphData->GetShapeSnapshots();
+		const int32 SnapshotIndex = FindSnapshotIndexByZone(Snapshots, ZoneIndex);
+		if (!Snapshots.IsValidIndex(SnapshotIndex))
+		{
+			UE_LOG(LogTemp, Warning, TEXT("AZoneGraphDrawActor: cannot set turn mask for zone %d entry %d slot %d."), ZoneIndex, EntryId, SlotIndex);
+			return false;
+		}
+		FZoneShapeSnapshot Snapshot = Snapshots[SnapshotIndex];
+		if (!Snapshot.SetSlotTurnMaskForEntry(EntryId, SlotIndex, TurnMask))
+		{
+			UE_LOG(LogTemp, Warning, TEXT("AZoneGraphDrawActor: cannot set turn mask for zone %d entry %d slot %d."), ZoneIndex, EntryId, SlotIndex);
+			return false;
+		}
+		BeginEditDraftLocked();
+		EditDraftSnapshots[SnapshotIndex] = MoveTemp(Snapshot);
+		RecordEditedSlot(SnapshotIndex, EntryId, SlotIndex);
 	}
-
-	LaneSlots[SlotIndex].Type = NewType;
+	NotifyDraftChanged();
 	return true;
 }
 
@@ -1179,11 +2711,19 @@ void AZoneGraphDrawActor::GetAvailableLaneProfiles(TArray<FGuid>& OutIDs, TArray
 
 bool AZoneGraphDrawActor::SetEdgeLaneProfile(const int32 ZoneIndex, const int32 EdgeIndex, const FGuid ProfileID)
 {
-	if (ZoneGraphData == nullptr)
+	if (!IsInGameThread())
 	{
 		return false;
 	}
-
+	LastProfileConflict.Reset();
+	if (!ZoneGraphData.IsValid() || (bHasEditDraft && EditSourceData.Get() != ZoneGraphData.Get()))
+	{
+		return false;
+	}
+	if ((IsRoadEditorOpen() || bDraftRequiresCoordinator) && !IsRoadEditorDataSetCurrent())
+	{
+		return false;
+	}
 	const UZoneGraphSettings* Settings = GetDefault<UZoneGraphSettings>();
 	const FZoneLaneProfile* NewProfile = Settings != nullptr ? Settings->GetLaneProfileByID(ProfileID) : nullptr;
 	if (NewProfile == nullptr)
@@ -1193,8 +2733,12 @@ bool AZoneGraphDrawActor::SetEdgeLaneProfile(const int32 ZoneIndex, const int32 
 	}
 
 	FScopeLock Lock(&ZoneGraphData->GetStorageLock());
+	if (bHasEditDraft && !IsEditBaseCurrentLocked())
+	{
+		return false;
+	}
 
-	TArray<FZoneShapeSnapshot>& Snapshots = ZoneGraphData->GetShapeSnapshotsMutable();
+	const TArray<FZoneShapeSnapshot>& Snapshots = bHasEditDraft ? EditDraftSnapshots : ZoneGraphData->GetShapeSnapshots();
 
 	const int32 StartSnapshotIndex = FindSnapshotIndexByZone(Snapshots, ZoneIndex);
 	if (StartSnapshotIndex == INDEX_NONE)
@@ -1222,6 +2766,19 @@ bool AZoneGraphDrawActor::SetEdgeLaneProfile(const int32 ZoneIndex, const int32 
 	{
 		return Snapshot.AdjustedPoints.Num() > 0 ? Snapshot.AdjustedPoints : Snapshot.Points;
 	};
+	auto IsConnectorPoint = [&GetMatchPoints](const FZoneShapeSnapshot& Snapshot, const int32 PointIndex)
+	{
+		const TArray<FZoneShapePoint>& Points = GetMatchPoints(Snapshot);
+		if (!Points.IsValidIndex(PointIndex))
+		{
+			return false;
+		}
+		if (Snapshot.ShapeType == FZoneShapeType::Spline)
+		{
+			return Points.Num() >= 2 && (PointIndex == 0 || PointIndex == Points.Num() - 1);
+		}
+		return Snapshot.ShapeType == FZoneShapeType::Polygon && Points[PointIndex].Type == FZoneShapePointType::LaneProfile;
+	};
 
 	auto ToWorld = [](const FZoneShapeSnapshot& Snapshot, const int32 PointIndex)
 	{
@@ -1230,7 +2787,7 @@ bool AZoneGraphDrawActor::SetEdgeLaneProfile(const int32 ZoneIndex, const int32 
 		return Snapshot.Transform.TransformPosition(Points[PointIndex].Position);
 	};
 
-	if (!GetMatchPoints(Snapshots[StartSnapshotIndex]).IsValidIndex(EdgeIndex))
+	if (!IsConnectorPoint(Snapshots[StartSnapshotIndex], EdgeIndex))
 	{
 		UE_LOG(LogTemp, Warning, TEXT("AZoneGraphDrawActor: zone %d 的快照里没有入口点 %d，无法追踪相邻形状。"),
 			ZoneIndex, EdgeIndex);
@@ -1259,7 +2816,8 @@ bool AZoneGraphDrawActor::SetEdgeLaneProfile(const int32 ZoneIndex, const int32 
 
 		for (int32 PointIndex = 0; PointIndex < OtherPoints.Num(); ++PointIndex)
 		{
-			if (FVector::DistSquared(ToWorld(Other, PointIndex), StartWorld) > FMath::Square(MatchTolerance))
+			if (!IsConnectorPoint(Other, PointIndex)
+				|| FVector::DistSquared(ToWorld(Other, PointIndex), StartWorld) > FMath::Square(MatchTolerance))
 			{
 				continue;
 			}
@@ -1268,7 +2826,7 @@ bool AZoneGraphDrawActor::SetEdgeLaneProfile(const int32 ZoneIndex, const int32 
 			const int32 EntryId = (Other.ShapeType == FZoneShapeType::Spline) ? 0 : PointIndex;
 			Targets.Add(TPair<int32, int32>(OtherIndex, EntryId));
 			Reached.Add({OtherIndex, PointIndex});
-			break;   // 一个形状只认最近的那个点，免得同形状的多个端点重复加
+			break;
 		}
 	}
 
@@ -1303,7 +2861,8 @@ bool AZoneGraphDrawActor::SetEdgeLaneProfile(const int32 ZoneIndex, const int32 
 
 			for (int32 PointIndex = 0; PointIndex < OtherPoints.Num(); ++PointIndex)
 			{
-				if (FVector::DistSquared(ToWorld(Other, PointIndex), FarWorld) > FMath::Square(MatchTolerance))
+				if (!IsConnectorPoint(Other, PointIndex)
+					|| FVector::DistSquared(ToWorld(Other, PointIndex), FarWorld) > FMath::Square(MatchTolerance))
 				{
 					continue;
 				}
@@ -1315,166 +2874,518 @@ bool AZoneGraphDrawActor::SetEdgeLaneProfile(const int32 ZoneIndex, const int32 
 		}
 	}
 
-	// 应用：换 profile，并把路口点的 SlotTypes 调整到新的朝内车道数。
-	int32 AppliedCount = 0;
+	// 应用：换 profile，保留已有槽位约束，未配置的新入口槽位沿用无约束路由。
+	TMap<int32, FZoneShapeSnapshot> UpdatedSnapshots;
 
 	for (const TPair<int32, int32>& Target : Targets)
 	{
-		FZoneShapeSnapshot& Snapshot = Snapshots[Target.Key];
-		const int32 EntryId = Target.Value;
-
-		if (Snapshot.ShapeType == FZoneShapeType::Spline)
+		if (!Snapshots.IsValidIndex(Target.Key))
 		{
-			if (Snapshot.LaneProfiles.Num() == 0)
+			return false;
+		}
+		FZoneShapeSnapshot* Updated = UpdatedSnapshots.Find(Target.Key);
+		if (Updated == nullptr)
+		{
+			Updated = &UpdatedSnapshots.Add(Target.Key, Snapshots[Target.Key]);
+		}
+		if (!Updated->SetLaneProfileForEntry(Target.Value, *NewProfile))
+		{
+			UE_LOG(LogTemp, Warning, TEXT("AZoneGraphDrawActor: cannot update snapshot %d entry %d; no profiles were changed."),
+				Target.Key, Target.Value);
+			return false;
+		}
+		if (const int32* HighestSlot = HighestEditedSlotByEntry.Find(Target))
+		{
+			const int32 IncomingCount = GetIncomingSlotCount(*Updated, Target.Value);
+			if (*HighestSlot >= IncomingCount)
 			{
-				Snapshot.LaneProfiles.AddDefaulted();
+				const int32 AffectedZone = Updated->ZoneIndex != INDEX_NONE ? Updated->ZoneIndex : Target.Key;
+				const int32 CurrentIncomingCount = GetIncomingSlotCount(Snapshots[Target.Key], Target.Value);
+				const int32 DisplayLaneNumber = CurrentIncomingCount > *HighestSlot ? (CurrentIncomingCount - *HighestSlot) : (*HighestSlot + 1);
+				LastProfileConflict = FString::Printf(TEXT("不能更换预设：路口 %d 边 %d 的 %d 号车道已编辑，新预设只有 %d 条入口车道。请选择保留该车道的预设，或放弃草稿。"),
+					AffectedZone, Target.Value, DisplayLaneNumber, IncomingCount);
+				return false;
 			}
-			Snapshot.LaneProfiles[0] = *NewProfile;
-			++AppliedCount;
-			continue;
 		}
-
-		if (!Snapshot.LaneProfiles.IsValidIndex(EntryId))
-		{
-			continue;
-		}
-
-		Snapshot.LaneProfiles[EntryId] = *NewProfile;
-
-		// 朝内车道数变了，SlotTypes 必须同步到同样条数，
-		// 否则该点会重新掉进 ZoneShapeUtilities.cpp:1257 的越界分支（不赋值也不过滤）。
-		if (Snapshot.SlotTypes.IsValidIndex(EntryId))
-		{
-			int32 ForwardLaneCount = 0;
-			for (const FZoneLaneDesc& LaneDesc : Snapshot.GetEffectiveLaneProfile(EntryId).Lanes)
-			{
-				if (LaneDesc.Direction == EZoneLaneDirection::Forward)
-				{
-					++ForwardLaneCount;
-				}
-			}
-			Snapshot.SlotTypes[EntryId].LaneSlots.SetNum(ForwardLaneCount);
-		}
-
-		++AppliedCount;
 	}
+
+	BeginEditDraftLocked();
+	for (TPair<int32, FZoneShapeSnapshot>& Updated : UpdatedSnapshots)
+	{
+		EditDraftSnapshots[Updated.Key] = MoveTemp(Updated.Value);
+	}
+	bHasProfileEditDraft = true;
+	const int32 AppliedCount = Targets.Num();
 
 	UE_LOG(LogTemp, Log,
 		TEXT("AZoneGraphDrawActor: 已把 zone %d 边 %d 所在整段路的 profile 换成「%s」，共改动 %d 个形状入口（几何追踪到 %d 个形状）。"),
 		ZoneIndex, EdgeIndex, *NewProfile->Name.ToString(), AppliedCount, Targets.Num());
+	Lock.Unlock();
 
+	if (IsEdgePanelVisible())
+	{
+		bPanelProfileRefreshPending = true;
+		SchedulePanelRefresh();
+	}
+	NotifyDraftChanged();
 	return true;
 }
 
 bool AZoneGraphDrawActor::RebuildAndApplyZoneGraph()
 {
-	if (ZoneGraphData == nullptr)
+	return CommitZoneGraph(false);
+}
+
+bool AZoneGraphDrawActor::ApplyRoadEditorDraft()
+{
+	if (!IsInGameThread()) return false;
+	URoadTrafficEditSubsystem* Control = GetWorld() ? GetWorld()->GetSubsystem<URoadTrafficEditSubsystem>() : nullptr;
+	if (!IsRoadEditorOpen() || !bHasEditDraft || !IsRoadEditorDataSetCurrent() || !Control)
 	{
-		UE_LOG(LogTemp, Warning, TEXT("AZoneGraphDrawActor: RebuildAndApplyZoneGraph called without a resolved ZoneGraphData."));
+		LastRebuildError = TEXT("请打开当前路网的编辑面板并修改车道。");
 		return false;
 	}
-
-	FZoneGraphStorage Rebuilt;
-
+	if (!Control->CanPublishDraft(ZoneGraphData.Get(), LastRebuildError)) return false;
+	UZoneGraphSubsystem* Registry = GetWorld()->GetSubsystem<UZoneGraphSubsystem>();
+	if (!Registry || !ZoneGraphData->IsRegistered() || Registry->GetZoneGraphData(ZoneGraphData->GetStorage().DataHandle) != ZoneGraphData.Get())
 	{
-		// 重建是纯计算（423 个形状约 10ms 量级），与替换一次持锁完成 ——
-		// 避免渲染线程在中间读到「新 Zones 配旧 LanePoints」这种半替换状态。
-		FScopeLock Lock(&ZoneGraphData->GetStorageLock());
+		LastRebuildError = TEXT("路网尚未完成注册，无法更新车道。");
+		return false;
+	}
+	return CommitZoneGraph(true);
+}
 
-		FRoadNetworkRebuilder::Rebuild(ZoneGraphData->GetShapeSnapshots(), Rebuilt);
-
-		// 逐字段替换。**不能整体赋值**：DataHandle 是注册期赋的运行时句柄，
-		// 用 Rebuilt 的无效句柄覆盖它之后，旧句柄在 FZoneGraphLaneHandle::IsValid()
-		// 看来仍然有效（它只看 Index 与句柄本身，不看 Generation），会变成静默指错。
-		FZoneGraphStorage& Storage = ZoneGraphData->GetStorageMutable();
-		Storage.Zones                 = Rebuilt.Zones;
-		Storage.Lanes                 = Rebuilt.Lanes;
-		Storage.BoundaryPoints        = Rebuilt.BoundaryPoints;
-		Storage.LanePoints            = Rebuilt.LanePoints;
-		Storage.LaneUpVectors         = Rebuilt.LaneUpVectors;
-		Storage.LaneTangentVectors    = Rebuilt.LaneTangentVectors;
-		Storage.LanePointProgressions = Rebuilt.LanePointProgressions;
-		Storage.LaneLinks             = Rebuilt.LaneLinks;
-		Storage.Bounds                = Rebuilt.Bounds;
-		Storage.ZoneBVTree            = Rebuilt.ZoneBVTree;
-		// DataHandle 不动
+bool AZoneGraphDrawActor::CommitZoneGraph(const bool bFromEditor)
+{
+	if (!IsInGameThread())
+	{
+		UE_LOG(LogTemp, Warning, TEXT("AZoneGraphDrawActor: rebuilding must run on the game thread."));
+		return false;
+	}
+	if (!bFromEditor && (IsRoadEditorOpen() || (bHasEditDraft && bDraftRequiresCoordinator)))
+	{
+		LastRebuildError = TEXT("Road editor publication is disabled until traffic consumers are coordinated.");
+		if (RoadEditorWidget != nullptr)
+		{
+			RoadEditorWidget->SetFeedback(FText::FromString(LastRebuildError));
+		}
+		OnRebuildFinished.Broadcast(false, LastRebuildError);
+		return false;
+	}
+	if (UWorld* World = GetWorld())
+	{
+		const URoadTrafficEditSubsystem* TrafficControl = World->GetSubsystem<URoadTrafficEditSubsystem>();
+		if (!bFromEditor && TrafficControl != nullptr && TrafficControl->IsTrafficControlActive())
+		{
+			LastRebuildError = TEXT("Traffic control is active; coordinated graph publication is not implemented.");
+			OnRebuildFinished.Broadcast(false, LastRebuildError);
+			return false;
+		}
+		const URoadEditorSessionSubsystem* Sessions = World->GetSubsystem<URoadEditorSessionSubsystem>();
+		if (!bFromEditor && Sessions != nullptr && Sessions->IsSessionActive())
+		{
+			LastRebuildError = TEXT("Another road editor session or protected draft is active in this world.");
+			OnRebuildFinished.Broadcast(false, LastRebuildError);
+			return false;
+		}
 	}
 
-	UE_LOG(LogTemp, Log, TEXT("AZoneGraphDrawActor: rebuilt and applied ZoneGraph from snapshots (%d zone / %d lane / %d link)."),
-		Rebuilt.Zones.Num(), Rebuilt.Lanes.Num(), Rebuilt.LaneLinks.Num());
-
-	// 面板缓存的 Edge.Lanes 是重建前建的，而重建会改变车道数与下标，必须重跑；
-	// 连线也要按新几何重画。
-	RebuildModel();
-	RedrawLines();
-
-	// 如果边面板正开着，它显示的车道列表与 profile 下拉框也来自重建前的数据，
-	// 按新 storage 重填一次 —— 否则换完 profile 面板上还是旧车道。
-	if (EdgeListWidget != nullptr && SelectedZoneIndex != INDEX_NONE && SelectedEdgeIndex != INDEX_NONE)
+	if (UWorld* World = GetWorld())
 	{
-		TArray<FZGVisualizeEdgeEntry> Edges;
-		if (GetZoneEdges(SelectedZoneIndex, Edges))
+		World->GetTimerManager().ClearTimer(PendingPanelUpdateTimer);
+	}
+	PendingPanelUpdateTimer.Invalidate();
+
+	FString RebuildError;
+	bool bSuccess = false;
+	int32 ZoneCount = 0;
+	int32 LaneCount = 0;
+	int32 LinkCount = 0;
+	if (!ZoneGraphData.IsValid())
+	{
+		RebuildError = TEXT("No valid ZoneGraphData is resolved.");
+	}
+	else
+	{
+		FScopeLock Lock(&ZoneGraphData->GetStorageLock());
+		FZoneGraphStorage& Storage = ZoneGraphData->GetStorageMutable();
+		if (bHasEditDraft && !IsEditBaseCurrentLocked())
 		{
-			for (const FZGVisualizeEdgeEntry& Edge : Edges)
+			RebuildError = TEXT("The active ZoneGraph or build settings changed after this edit draft was created.");
+		}
+		else
+		{
+			FZoneGraphStorage Rebuilt;
+			Rebuilt.DataHandle = Storage.DataHandle;
+			const TArray<FZoneShapeSnapshot>& Snapshots = bHasEditDraft ? EditDraftSnapshots : ZoneGraphData->GetShapeSnapshots();
+			if (FRoadNetworkRebuilder::TryRebuild(Snapshots, Rebuilt, RebuildError))
 			{
-				if (Edge.EdgeIndex == SelectedEdgeIndex)
+				ZoneCount = Rebuilt.Zones.Num();
+				LaneCount = Rebuilt.Lanes.Num();
+				LinkCount = Rebuilt.LaneLinks.Num();
+				UZoneGraphSubsystem* Registry = bFromEditor ? GetWorld()->GetSubsystem<UZoneGraphSubsystem>() : nullptr;
+				if (Registry) Registry->UnregisterZoneGraphData(*ZoneGraphData.Get());
+				if (bHasEditDraft)
 				{
-					EdgeListWidget->SetEdge(SelectedZoneIndex, Edge);
-					break;
+					ZoneGraphData->GetShapeSnapshotsMutable() = MoveTemp(EditDraftSnapshots);
 				}
+				Storage = MoveTemp(Rebuilt);
+				if (Registry) Registry->RegisterZoneGraphData(*ZoneGraphData.Get());
+				bSuccess = true;
 			}
 		}
 	}
 
-	return true;
+	if (bFromEditor && bSuccess)
+	{
+		if (UTrafficSimSubsystem* SimSub = GetWorld()->GetSubsystem<UTrafficSimSubsystem>())
+		{
+			SimSub->InitializeLaneToEntitiesMap();
+		}
+		if (UTrafficLightSubsystem* LightSub = GetWorld()->GetSubsystem<UTrafficLightSubsystem>())
+		{
+			LightSub->RebindActiveSignalPlansAfterGraphRebuild();
+		}
+	}
+	if (bSuccess || !bFromEditor) ResetEditDraft();
+	LastRebuildError = RebuildError;
+	if (bSuccess)
+	{
+		UE_LOG(LogTemp, Log, TEXT("AZoneGraphDrawActor: rebuilt and applied ZoneGraph from snapshots (%d zone / %d lane / %d link)."),
+			ZoneCount, LaneCount, LinkCount);
+	}
+	else
+	{
+		UE_LOG(LogTemp, Warning, TEXT("AZoneGraphDrawActor: rebuild rejected; existing snapshots and storage were not changed: %s"), *RebuildError);
+	}
+
+	if (ZoneGraphData.IsValid())
+	{
+		RebuildModel();
+		RedrawLines();
+	}
+	RefreshSelectedEdgePanel();
+	OnEditDraftChanged.Broadcast();
+	OnRebuildFinished.Broadcast(bSuccess, LastRebuildError);
+	return bSuccess;
+}
+
+void AZoneGraphDrawActor::RefreshSelectedEdgePanel()
+{
+	bPanelProfileRefreshPending = false;
+	if (!IsEdgePanelVisible())
+	{
+		return;
+	}
+	TArray<FZGVisualizeEdgeEntry> Edges;
+	if (GetEditingZoneEdges(PanelZoneIndex, Edges))
+	{
+		for (const FZGVisualizeEdgeEntry& Edge : Edges)
+		{
+			if (Edge.EdgeIndex == PanelEdgeIndex)
+			{
+				if (bGameplayPanel)
+				{
+					if (!PresentGameplayPanel.IsBound() || !PresentGameplayPanel.Execute(UGameplayStatics::GetPlayerController(this, 0), PanelZoneIndex, Edge))
+					{
+						HideEdgePanel();
+						return;
+					}
+				}
+				else if (EdgeListWidget) EdgeListWidget->SetEdge(PanelZoneIndex, Edge);
+				RefreshLaneNumberMarkers(PanelZoneIndex, Edge);
+				return;
+			}
+		}
+	}
+	HideEdgePanel();
+}
+
+void AZoneGraphDrawActor::SetPanelStatus(const FText& Status)
+{
+	if (bGameplayPanel) SetGameplayPanelStatus.ExecuteIfBound(Status);
+	else if (EdgeListWidget) EdgeListWidget->SetPreviewStatus(Status);
+}
+
+void AZoneGraphDrawActor::UpdatePanelPreviewStatus()
+{
+	if (!IsEdgePanelVisible())
+	{
+		return;
+	}
+	FString Status;
+	if (bPanelPreviewPending)
+	{
+		Status = TEXT("正在重算草稿预览…");
+	}
+	else if (LastDraftValidation.bHasResult)
+	{
+		if (!LastDraftValidation.bSucceeded)
+		{
+			Status = FString::Printf(TEXT("预览失败：%s"), *LastDraftValidation.Error);
+		}
+		else if (LastDraftValidation.bPreviewDrawn)
+		{
+			Status = bHasEditDraft ? TEXT("草稿预览（未发布）") : TEXT("现网预览");
+#if !UE_BUILD_SHIPPING && !UE_BUILD_TEST
+			if (!bOverlayActiveNetworkInPreview && UZoneGraphRenderingComponent::IsNavigationShowFlagSet(GetWorld()))
+			{
+				Status += TEXT("；若有旧线，请关闭引擎导航显示（P）");
+			}
+#endif
+		}
+		else
+		{
+			Status = bHasEditDraft ? TEXT("草稿已校验，但未显示预览。") : TEXT("现网已校验，但未显示预览。");
+		}
+	}
+	else if (bHasEditDraft)
+	{
+		Status = TEXT("草稿已暂存；尚未预览。");
+	}
+	if (!LastProfileConflict.IsEmpty())
+	{
+		Status = Status.IsEmpty() ? LastProfileConflict : LastProfileConflict + TEXT("\n") + Status;
+	}
+	SetPanelStatus(FText::FromString(Status));
+}
+
+void AZoneGraphDrawActor::ReleaseLaneNumberMarkers()
+{
+	for (UWidgetComponent* Component : LaneNumberMarkers)
+	{
+		if (Component != nullptr)
+		{
+			Component->DestroyComponent();
+		}
+	}
+	LaneNumberMarkers.Reset();
+}
+
+void AZoneGraphDrawActor::RefreshLaneNumberMarkers(const int32 ZoneIndex, const FZGVisualizeEdgeEntry& Edge)
+{
+	ReleaseLaneNumberMarkers();
+	APlayerController* PlayerController = UGameplayStatics::GetPlayerController(this, 0);
+	if (!ZoneGraphData.IsValid() || PlayerController == nullptr || PlayerController->GetLocalPlayer() == nullptr)
+	{
+		return;
+	}
+
+	TArray<FVector> Positions;
+	{
+		FScopeLock Lock(&ZoneGraphData->GetStorageLock());
+		const bool bUseDraft = bHasEditDraft && EditSourceData.Get() == ZoneGraphData.Get();
+		const TArray<FZoneShapeSnapshot>& Snapshots = bUseDraft ? EditDraftSnapshots : ZoneGraphData->GetShapeSnapshots();
+		const int32 SnapshotIndex = FindSnapshotIndexByZone(Snapshots, ZoneIndex);
+		if (!Snapshots.IsValidIndex(SnapshotIndex))
+		{
+			return;
+		}
+		const FZoneShapeSnapshot& Snapshot = Snapshots[SnapshotIndex];
+		const TArray<FZoneShapePoint>& Points = GetSnapshotPoints(Snapshot);
+		if (!Points.IsValidIndex(Edge.EdgeIndex) || !Snapshot.LaneProfiles.IsValidIndex(Edge.EdgeIndex))
+		{
+			return;
+		}
+		const FZoneLaneProfile Profile = Snapshot.GetEffectiveLaneProfile(Edge.EdgeIndex);
+		const float TotalWidth = Profile.GetLanesTotalWidth();
+		if (TotalWidth <= KINDA_SMALL_NUMBER)
+		{
+			return;
+		}
+		const FZoneShapePoint& Point = Points[Edge.EdgeIndex];
+		float Width = 0.0f;
+		for (const FZoneLaneDesc& Lane : Profile.Lanes)
+		{
+			if (Lane.Direction == EZoneLaneDirection::Forward)
+			{
+				const float Fraction = (Width + Lane.Width * 0.5f) / TotalWidth;
+				Positions.Add(Snapshot.Transform.TransformPosition(FMath::Lerp(Point.GetLaneProfileRight(), Point.GetLaneProfileLeft(), Fraction)));
+			}
+			Width += Lane.Width;
+		}
+	}
+
+	for (const FZGVisualizeSlotEntry& Slot : Edge.Slots)
+	{
+		if (!Positions.IsValidIndex(Slot.SlotIndex))
+		{
+			continue;
+		}
+		UZGVizClickableWidget* Label = CreateWidget<UZGVizClickableWidget>(PlayerController, UZGVizClickableWidget::StaticClass());
+		if (Label == nullptr)
+		{
+			continue;
+		}
+		const FVector2D MarkerSize(38.0f, 50.0f);
+		Label->SetFallbackSize(MarkerSize);
+		Label->SetLaneTurnMask(Slot.bConfigured && !Slot.bUseCustomDestination ? Slot.AllowedTurns : Slot.ConnectedTurns);
+		Label->SetLabel(FText::AsNumber(Slot.DisplayIndex));
+		Label->SetVisibility(ESlateVisibility::HitTestInvisible);
+		UWidgetComponent* Component = NewObject<UWidgetComponent>(this);
+		Component->ComponentTags.Add(TEXT("ZGVizLaneNumber"));
+		Component->SetWidgetSpace(EWidgetSpace::Screen);
+		Component->SetOwnerPlayer(PlayerController->GetLocalPlayer());
+		Component->SetInitialSharedLayerName(TEXT("ZGVizLaneNumbers"));
+		Component->SetInitialLayerZOrder(MarkerLayerZOrder);
+		Component->SetupAttachment(RootComponent);
+		Component->SetDrawSize(MarkerSize);
+		Component->RegisterComponent();
+		Component->SetWidget(Label);
+		Component->SetWorldLocation(Positions[Slot.SlotIndex] + FVector(0.0, 0.0, DrawSettings.WorldZOffset));
+		LaneNumberMarkers.Add(Component);
+	}
+}
+
+void AZoneGraphDrawActor::SchedulePanelRefresh()
+{
+	if (GetWorld() == nullptr)
+	{
+		return;
+	}
+	if (PendingPanelUpdateTimer.IsValid())
+	{
+		return;
+	}
+	PendingPanelUpdateTimer = GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(this, [this]()
+	{
+		PendingPanelUpdateTimer.Invalidate();
+		RefreshSelectedEdgePanel();
+		if (bPanelPreviewPending && IsEdgePanelVisible() && bHasEditDraft)
+		{
+			const bool bValid = ValidateZoneGraphEditDraft();
+			if (!bValid)
+			{
+				UE_LOG(LogTemp, Warning, TEXT("AZoneGraphDrawActor: draft preview failed: %s"), *LastDraftValidation.Error);
+			}
+			UE_LOG(LogTemp, Log, TEXT("RoadEdit panel preview: zone=%d edge=%d valid=%d drawn=%d lanes=%d"),
+				PanelZoneIndex, PanelEdgeIndex, bValid, LastDraftValidation.bPreviewDrawn, LastDraftValidation.LaneCount);
+		}
+		else
+		{
+			bPanelPreviewPending = false;
+		}
+	}));
 }
 
 void AZoneGraphDrawActor::HandleSlotTurnTypeChanged(const int32 ZoneIndex, const int32 EntryId, const int32 SlotIndex, const FZoneLaneSlotType NewType)
 {
-	// 这里**刻意不刷新面板**，两个原因：
-	//
-	// 1. 这个函数是在 SComboBox 的事件回调栈里被调到的。此刻去重建面板的行，
-	//    就会把正在派发事件的 SComboBox 析构掉 —— 而引擎的
-	//    SComboBox::OnSelectionChanged_Internal 在 ExecuteIfBound() 之后还要执行
-	//    this->SetIsOpen(false)（SComboBox.h:598），回头访问已释放的对象 = use-after-free。
-	//    想刷新的话必须推迟一帧（SetTimerForNextTick 之类）。
-	// 2. 也确实没什么可刷的：用户刚选的新值已经在那个下拉框里显示了，
-	//    标题里也不含转向信息。
-	//
-	// 写失败时也不回刷（同样是上面的原因），日志里有 Warning 可查。
-	if (!SetSlotTurnType(ZoneIndex, EntryId, SlotIndex, NewType))
+	if (ZoneIndex != PanelZoneIndex || EntryId != PanelEdgeIndex)
 	{
 		return;
 	}
-
-	// 写入约束后必须重建，新的 TurnType 与连接拓扑才会生效；
-	// 重建会改车道数与连接路径数，面板缓存的 Slots / Edge.Lanes 随之过期，所以连在一起刷新。
-	// 推迟一帧的理由同上 —— 不能在这个回调栈里拆控件。
-	GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(this, [this]()
+	if (bPanelProfileRefreshPending)
 	{
-		RebuildAndApplyZoneGraph();
-	}));
+		SetPanelStatus(FText::FromString(TEXT("车道面板正在刷新，请稍后修改。")));
+		if (RoadEditorWidget != nullptr)
+		{
+			RoadEditorWidget->SetFeedback(FText::FromString(TEXT("车道面板正在刷新，请稍后修改。")));
+		}
+		SchedulePanelRefresh();
+		return;
+	}
+	if (!SetSlotTurnType(ZoneIndex, EntryId, SlotIndex, NewType))
+	{
+		ReportPanelEditFailure(false);
+	}
+	else
+	{
+		bPanelPreviewPending = bAutoPreviewPanelEdits;
+		SetPanelStatus(FText::FromString(bPanelPreviewPending ? TEXT("正在重算草稿预览…") : TEXT("草稿已暂存；自动预览已关闭。")));
+	}
+	SchedulePanelRefresh();
+}
+
+void AZoneGraphDrawActor::HandleSlotTurnMaskChanged(const int32 ZoneIndex, const int32 EntryId, const int32 SlotIndex, const int32 TurnMask)
+{
+	if (ZoneIndex != PanelZoneIndex || EntryId != PanelEdgeIndex)
+	{
+		return;
+	}
+	if (bPanelProfileRefreshPending)
+	{
+		SetPanelStatus(FText::FromString(TEXT("车道面板正在刷新，请稍后修改。")));
+		if (RoadEditorWidget != nullptr)
+		{
+			RoadEditorWidget->SetFeedback(FText::FromString(TEXT("车道面板正在刷新，请稍后修改。")));
+		}
+		SchedulePanelRefresh();
+		return;
+	}
+	if (!SetSlotTurnMask(ZoneIndex, EntryId, SlotIndex, TurnMask))
+	{
+		ReportPanelEditFailure(false);
+	}
+	else
+	{
+		bPanelPreviewPending = bAutoPreviewPanelEdits;
+		SetPanelStatus(FText::FromString(bPanelPreviewPending ? TEXT("正在重算草稿预览…") : TEXT("草稿已暂存；自动预览已关闭。")));
+		UE_LOG(LogTemp, Log, TEXT("RoadEdit panel mask: zone=%d edge=%d slot=%d mask=%d"), ZoneIndex, EntryId, SlotIndex, TurnMask);
+	}
+	SchedulePanelRefresh();
 }
 
 void AZoneGraphDrawActor::HandleEdgeProfileChanged(const int32 ZoneIndex, const int32 EdgeIndex, const FGuid ProfileID)
 {
-	if (!SetEdgeLaneProfile(ZoneIndex, EdgeIndex, ProfileID))
+	if (ZoneIndex != PanelZoneIndex || EdgeIndex != PanelEdgeIndex)
 	{
 		return;
 	}
-
-	// 与改转向同理：本函数跑在 SComboBox 的事件回调栈里，不能当场重建面板控件。
-	// 换 profile 还会改变车道数，所以 storage 与面板都必须重建。
-	GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(this, [this]()
+	if (!SetEdgeLaneProfile(ZoneIndex, EdgeIndex, ProfileID))
 	{
-		RebuildAndApplyZoneGraph();
-	}));
+		ReportPanelEditFailure(true);
+	}
+	else
+	{
+		bPanelPreviewPending = bAutoPreviewPanelEdits;
+		if (RoadEditorWidget != nullptr)
+		{
+			RoadEditorWidget->SetFeedback(FText::FromString(TEXT("车道预设已暂存；活动路网未更改。")));
+		}
+		SetPanelStatus(FText::FromString(bPanelPreviewPending ? TEXT("正在重算草稿预览…") : TEXT("草稿已暂存；自动预览已关闭。")));
+	}
+	SchedulePanelRefresh();
+}
+
+void AZoneGraphDrawActor::ReportPanelEditFailure(const bool bProfileRequest)
+{
+	FString Reason = TEXT("修改未暂存，请检查形状快照、入口车道和预设配置。");
+	if (!IsRoadEditorDataSetCurrent())
+	{
+		Reason = TEXT("数据集已变化或不止一个；请放弃草稿并重新打开编辑器。");
+	}
+	else if (!HasZoneGraphShapeSnapshots())
+	{
+		Reason = TEXT("当前路网缺少形状快照，无法暂存修改。");
+	}
+	else if (bProfileRequest && !LastProfileConflict.IsEmpty())
+	{
+		Reason = LastProfileConflict;
+	}
+	else if (bHasEditDraft && ZoneGraphData.IsValid())
+	{
+		bool bBaseCurrent = false;
+		{
+			FScopeLock Lock(&ZoneGraphData->GetStorageLock());
+			bBaseCurrent = IsEditBaseCurrentLocked();
+		}
+		if (!bBaseCurrent)
+		{
+			Reason = TEXT("活动路网或构建设置已变化；请放弃草稿并重新开始编辑。");
+		}
+	}
+	if (RoadEditorWidget != nullptr)
+	{
+		RoadEditorWidget->SetFeedback(FText::FromString(Reason));
+	}
+	SetPanelStatus(FText::FromString(Reason));
+	UE_LOG(LogTemp, Warning, TEXT("RoadEdit panel: %s"), *Reason);
 }
 
 void AZoneGraphDrawActor::ApplySelectionToLines(const int32 PreviousZoneIndex, const int32 PreviousEdgeIndex)
 {
 	const UZoneGraphSettings* ZoneGraphSettings = GetDefault<UZoneGraphSettings>();
-	if (ZoneGraphData == nullptr || ZoneGraphSettings == nullptr)
+	if (!ZoneGraphData.IsValid() || ZoneGraphSettings == nullptr)
 	{
 		return;
 	}
@@ -1540,9 +3451,13 @@ const FZGVisualizeEdgeEntry* AZoneGraphDrawActor::FindEdgeEntry(const FZGVisuali
 
 bool AZoneGraphDrawActor::ResolveZoneGraphData()
 {
-	if (IsValid(ZoneGraphData))
+	if (ZoneGraphData.IsValid())
 	{
 		return true;
+	}
+	if (IsRoadEditorOpen() || (bHasEditDraft && bDraftRequiresCoordinator))
+	{
+		return false;
 	}
 
 	UWorld* World = GetWorld();
@@ -1553,13 +3468,108 @@ bool AZoneGraphDrawActor::ResolveZoneGraphData()
 
 	for (TActorIterator<AZoneGraphData> It(World); It; ++It)
 	{
-		ZoneGraphData = *It;
-		return true;
+		if (IsValid(*It) && !It->IsActorBeingDestroyed())
+		{
+			BindZoneGraphData(*It);
+			return true;
+		}
 	}
 
 	UE_LOG(LogTemp, Warning, TEXT("AZoneGraphDrawActor: no AZoneGraphData found in the world."));
 
 	return false;
+}
+
+void AZoneGraphDrawActor::BindZoneGraphData(AZoneGraphData* Data)
+{
+	AZoneGraphData* Previous = ZoneGraphData.Get();
+	if (Previous == Data && (Data != nullptr || !DataDestroyedHandle.IsValid()))
+	{
+		return;
+	}
+	if (Previous != nullptr)
+	{
+		Previous->OnEndPlay.RemoveDynamic(this, &AZoneGraphDrawActor::HandleZoneGraphDataEndPlay);
+	}
+	if (UWorld* World = DataObserverWorld.Get())
+	{
+		World->RemoveOnActorDestroyededHandler(DataDestroyedHandle);
+	}
+	DataDestroyedHandle.Reset();
+	DataObserverWorld.Reset();
+	ZoneGraphData = Data;
+	if (Data != nullptr)
+	{
+		Data->OnEndPlay.AddUniqueDynamic(this, &AZoneGraphDrawActor::HandleZoneGraphDataEndPlay);
+		if (UWorld* World = Data->GetWorld())
+		{
+			DataObserverWorld = World;
+			DataDestroyedHandle = World->AddOnActorDestroyedHandler(FOnActorDestroyed::FDelegate::CreateUObject(this, &AZoneGraphDrawActor::HandleZoneGraphDataDestroyed));
+		}
+	}
+}
+
+void AZoneGraphDrawActor::ReleaseRoadEditorSessionIfUnused()
+{
+	if (IsRoadEditorOpen() || (bHasEditDraft && bDraftRequiresCoordinator))
+	{
+		return;
+	}
+	if (UWorld* World = GetWorld())
+	{
+		if (URoadEditorSessionSubsystem* Sessions = World->GetSubsystem<URoadEditorSessionSubsystem>())
+		{
+			Sessions->Release(this);
+		}
+	}
+}
+
+void AZoneGraphDrawActor::InvalidateZoneGraphData(AActor* Data)
+{
+	if (ZoneGraphData.Get() != Data)
+	{
+		return;
+	}
+	BindZoneGraphData(nullptr);
+	UWorld* World = GetWorld();
+	if (World == nullptr || World->bIsTearingDown)
+	{
+		return;
+	}
+	World->GetTimerManager().ClearTimer(PendingPanelUpdateTimer);
+	PendingPanelUpdateTimer.Invalidate();
+	ClearCandidatePreview();
+	ClearSignalPreview();
+	HideSignalPanel();
+	LastDraftValidation = FZGVizDraftValidationResult();
+	ClearSelection();
+	HideEdgePanel();
+	HideSignalPanel();
+	ReleaseEdgeMarkers();
+	ReleaseMarkers(true);
+	VisibleIntersectionZones.Reset();
+	ZoneEntries.Reset();
+	CachedShapeHash = 0;
+	ReleaseRenderer();
+	bVisualizationEnabled = false;
+	LastRoadEditorError = bHasEditDraft
+		? TEXT("数据集已失效；草稿已保留，请放弃草稿并重新打开编辑器。")
+		: TEXT("数据集已失效；请关闭并重新打开编辑器。");
+	OnEditDraftChanged.Broadcast();
+	if (RoadEditorWidget != nullptr)
+	{
+		RoadEditorWidget->SetFeedback(FText::FromString(LastRoadEditorError));
+	}
+}
+
+void AZoneGraphDrawActor::HandleZoneGraphDataDestroyed(AActor* Data)
+{
+	InvalidateZoneGraphData(Data);
+}
+
+void AZoneGraphDrawActor::HandleZoneGraphDataEndPlay(AActor* Data, const EEndPlayReason::Type EndPlayReason)
+{
+	InvalidateZoneGraphData(Data);
 }
 
 void AZoneGraphDrawActor::ResolveIntersectionFilter()
@@ -1596,23 +3606,40 @@ bool AZoneGraphDrawActor::EnsureRendererReady()
 		return true;
 	}
 
-	if (UWorld* World = GetWorld())
+	if (GetWorld() == nullptr || RootComponent == nullptr)
 	{
-		Renderer.Initialize(World->PersistentLineBatcher);
-	}
-
-	if (!Renderer.IsReady())
-	{
-		UE_LOG(LogTemp, Warning, TEXT("AZoneGraphDrawActor: the world has no persistent line batcher, nothing can be drawn."));
 		return false;
 	}
-
+	NetworkLineBatch = NewObject<ULineBatchComponent>(this);
+	if (NetworkLineBatch == nullptr)
+	{
+		return false;
+	}
+	NetworkLineBatch->SetupAttachment(RootComponent);
+	NetworkLineBatch->RegisterComponent();
+	if (!NetworkLineBatch->IsRegistered())
+	{
+		NetworkLineBatch->DestroyComponent();
+		NetworkLineBatch = nullptr;
+		return false;
+	}
+	Renderer.Initialize(NetworkLineBatch);
 	return true;
+}
+
+void AZoneGraphDrawActor::ReleaseRenderer()
+{
+	Renderer.Shutdown();
+	if (IsValid(NetworkLineBatch))
+	{
+		NetworkLineBatch->DestroyComponent();
+	}
+	NetworkLineBatch = nullptr;
 }
 
 void AZoneGraphDrawActor::RebuildModel()
 {
-	if (ZoneGraphData == nullptr)
+	if (!ZoneGraphData.IsValid())
 	{
 		return;
 	}
@@ -1684,13 +3711,28 @@ void AZoneGraphDrawActor::RebuildModel()
 		// 车道起点可能被吸附移动或落在路缘，平均值会偏离入口。
 		// Point.Position 是形状局部坐标，必须用快照的 Transform 转成世界坐标。
 		const FZoneShapeSnapshot* ZoneSnapshot = nullptr;
-		if (ZoneGraphData != nullptr)
+		if (ZoneGraphData.IsValid())
 		{
 			const TArray<FZoneShapeSnapshot>& Snapshots = ZoneGraphData->GetShapeSnapshots();
 			const int32 SnapshotIndex = FindSnapshotIndexByZone(Snapshots, Entry.ZoneIndex);
 			if (Snapshots.IsValidIndex(SnapshotIndex))
 			{
 				ZoneSnapshot = &Snapshots[SnapshotIndex];
+			}
+		}
+
+		if (ZoneSnapshot != nullptr && ZoneSnapshot->ShapeType == FZoneShapeType::Polygon)
+		{
+			for (int32 PointIndex = 0; PointIndex < ZoneSnapshot->Points.Num(); ++PointIndex)
+			{
+				if (ZoneSnapshot->Points[PointIndex].Type != FZoneShapePointType::LaneProfile
+					|| !ZoneSnapshot->LaneProfiles.IsValidIndex(PointIndex) || EdgeSlots.Contains(PointIndex))
+				{
+					continue;
+				}
+				const int32 EdgeSlot = Entry.Edges.AddDefaulted();
+				Entry.Edges[EdgeSlot].EdgeIndex = PointIndex;
+				EdgeSlots.Add(PointIndex, EdgeSlot);
 			}
 		}
 
@@ -1742,7 +3784,7 @@ void AZoneGraphDrawActor::RebuildModel()
 
 void AZoneGraphDrawActor::RedrawLines()
 {
-	if (ZoneGraphData == nullptr)
+	if (!ZoneGraphData.IsValid())
 	{
 		return;
 	}
@@ -1763,4 +3805,64 @@ void AZoneGraphDrawActor::RedrawLines()
 
 	FScopeLock Lock(&ZoneGraphData->GetStorageLock());
 	Renderer.RebuildNetwork(ZoneGraphData->GetStorage(), EffectiveSettings, ZoneEntries, ZoneGraphSettings->GetTagInfos());
+	UpdateNetworkLineVisibility();
+}
+
+TConstArrayView<FZoneShapeSnapshot> AZoneGraphDrawActor::GetActiveOrDraftSnapshots(const bool bPreferDraft) const
+{
+	if (bPreferDraft && bHasEditDraft && EditDraftSnapshots.Num() > 0)
+	{
+		return EditDraftSnapshots;
+	}
+
+	if (const AZoneGraphData* ActiveData = ZoneGraphData.Get())
+	{
+		return ActiveData->GetShapeSnapshots();
+	}
+
+	if (const AZoneGraphData* SourceData = RoadEditorSourceData.Get())
+	{
+		return SourceData->GetShapeSnapshots();
+	}
+
+	return TConstArrayView<FZoneShapeSnapshot>();
+}
+
+bool AZoneGraphDrawActor::QuerySlotCandidateConnectedTurns(
+	const int32 SnapshotIndex,
+	const int32 EntryId,
+	const int32 SlotIndex,
+	int32& OutConnectedTurnsMask) const
+{
+	if (!bHasCandidateSlotConnections)
+	{
+		return false;
+	}
+
+	int32 KeyZoneIndex = SnapshotIndex;
+	if (bHasEditDraft && EditDraftSnapshots.IsValidIndex(SnapshotIndex))
+	{
+		const int32 MappedZoneIndex = EditDraftSnapshots[SnapshotIndex].ZoneIndex;
+		if (MappedZoneIndex != INDEX_NONE)
+		{
+			KeyZoneIndex = MappedZoneIndex;
+		}
+	}
+
+	if (const FSlotConnections* Found = CandidateSlotConnections.Find(FIntVector(KeyZoneIndex, EntryId, SlotIndex)))
+	{
+		OutConnectedTurnsMask = Found->Turns;
+		return true;
+	}
+
+	if (KeyZoneIndex != SnapshotIndex)
+	{
+		if (const FSlotConnections* FallbackFound = CandidateSlotConnections.Find(FIntVector(SnapshotIndex, EntryId, SlotIndex)))
+		{
+			OutConnectedTurnsMask = FallbackFound->Turns;
+			return true;
+		}
+	}
+
+	return false;
 }

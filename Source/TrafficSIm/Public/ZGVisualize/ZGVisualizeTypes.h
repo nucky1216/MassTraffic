@@ -133,8 +133,35 @@ struct TRAFFICSIM_API FZGVisualizeSettings
 	}
 };
 
+USTRUCT(BlueprintType)
+struct TRAFFICSIM_API FZGVizDraftValidationResult
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "Road Edit")
+	bool bHasResult = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Road Edit")
+	bool bSucceeded = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Road Edit")
+	bool bPreviewDrawn = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Road Edit")
+	FString Error;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Road Edit")
+	int32 ZoneCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Road Edit")
+	int32 LaneCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Road Edit")
+	int32 LinkCount = 0;
+};
+
 /**
- * 某条边上的一条**物理入口车道**（即 SlotTypes[EdgeIndex].LaneSlots 里的一项）。
+ * 某条边上的一条**物理入口车道**（可能没有 SlotTypes[EdgeIndex].LaneSlots 条目）。
  *
  * 面板按这个建行，而不是按连接路径 —— 一条物理车道会分叉成多条 FZoneLaneData
  * （直行/左转/右转各一条），按路径列会让用户以为那是多条车道，而且改其中一行
@@ -151,25 +178,34 @@ struct TRAFFICSIM_API FZGVisualizeSlotEntry
 	UPROPERTY(BlueprintReadOnly, Category = "Slot")
 	int32 SlotIndex = INDEX_NONE;
 
-	/** 面板上显示的序号，从 1 开始、**从左往右**数（与驾驶习惯一致）。
-	 *  它与 SlotIndex 相反：DisplayIndex = 该入口的车道总数 - SlotIndex。 */
+	/** 面向路口时从左向右数，DisplayIndex = ForwardLaneCount - SlotIndex（最左侧为 1 号）；面板和场景标记共用。 */
 	UPROPERTY(BlueprintReadOnly, Category = "Slot")
 	int32 DisplayIndex = INDEX_NONE;
 
-	/** 该槽在 SlotTypes 里是否有对应条目。false 表示物理上确实有这条进车道，
-	 *  但作者层没配够约束 —— 烘焙时会走 ZoneShapeUtilities.cpp:1257 的越界分支
-	 *  （不赋值也不过滤，直接放行）。面板应把这种槽标出来。 */
+	/** false 表示该物理入口车道没有显式约束，生成时沿用旧版无约束路由。 */
 	UPROPERTY(BlueprintReadOnly, Category = "Slot")
 	bool bConfigured = true;
 
-	/** 当前约束（FSlotInfor::Type）。改它并重建，才会影响 TurnType 与连接拓扑。
-	 *  bConfigured 为 false 时这个值是占位的 Straight，不代表真实约束。 */
+	/** 当前约束的预设；无法由预设表达的组合为 UseTurnMask。 */
 	UPROPERTY(BlueprintReadOnly, Category = "Slot")
 	FZoneLaneSlotType SlotType = FZoneLaneSlotType::Straight;
 
-	/** 这条物理车道当前产生了多少条连接路径，仅供显示。 */
+	UPROPERTY(BlueprintReadOnly, Category = "Slot", meta = (Bitmask, BitmaskEnum = "/Script/ZoneGraph.EZoneLaneTurnFlags"))
+	int32 AllowedTurns = static_cast<int32>(EZoneLaneTurnFlags::Straight);
+
+	UPROPERTY(BlueprintReadOnly, Category = "Slot")
+	bool bUseCustomDestination = false;
+
+	/** 现网或候选路径推导出的实际连接方向，不是作者约束。 */
+	UPROPERTY(BlueprintReadOnly, Category = "Slot", meta = (Bitmask, BitmaskEnum = "/Script/ZoneGraph.EZoneLaneTurnFlags"))
+	int32 ConnectedTurns = 0;
+
+	/** 活动图或候选图中的连接路径数；草稿待重算时为 INDEX_NONE。 */
 	UPROPERTY(BlueprintReadOnly, Category = "Slot")
 	int32 LaneCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Slot")
+	bool bCandidateLaneCount = false;
 };
 
 /**
@@ -185,7 +221,7 @@ struct TRAFFICSIM_API FZGVisualizeEdgeEntry
 	int32 EdgeIndex = INDEX_NONE;
 
 	/**
-	 * 该边的物理入口车道，按 SlotIndex 升序。面板按它建行。
+	 * 该边的物理入口车道，按 DisplayIndex 升序。面板按它建行。
 	 * 来自 ShapeSnapshots 里对应形状的 SlotTypes[EdgeIndex]，不是 storage。
 	 */
 	UPROPERTY(BlueprintReadOnly, Category = "Edge")
@@ -238,6 +274,14 @@ enum class EZGVisualizePickKind : uint8
 	Edge			UMETA(DisplayName = "Edge"),
 };
 
+/** 路网编辑器当前工具模式 */
+UENUM(BlueprintType)
+enum class ERoadEditorToolMode : uint8
+{
+	RoadLane		UMETA(DisplayName = "路网车道"),
+	SignalPhase		UMETA(DisplayName = "信号配时"),
+};
+
 /** UI 回传给绘制 Actor 的点击意图。 */
 USTRUCT(BlueprintType)
 struct TRAFFICSIM_API FZGVisualizePick
@@ -261,8 +305,12 @@ DECLARE_MULTICAST_DELEGATE_OneParam(FOnZGVizPick, const FZGVisualizePick&);
 /** 行控件 → 面板：某条物理入口车道的转向约束被用户改了。参数：Slot 下标、新约束。 */
 DECLARE_MULTICAST_DELEGATE_TwoParams(FOnZGVizLaneTurnTypeChanged, int32 /*SlotIndex*/, FZoneLaneSlotType /*NewType*/);
 
+DECLARE_MULTICAST_DELEGATE_TwoParams(FOnZGVizLaneTurnMaskChanged, int32 /*SlotIndex*/, int32 /*TurnMask*/);
+
 /** 面板 → 绘制 Actor：某条边上的某条物理入口车道被改了。参数：Zone 下标、边（入口点）下标、Slot 下标、新约束。 */
 DECLARE_MULTICAST_DELEGATE_FourParams(FOnZGVizSlotTurnTypeChanged, int32 /*ZoneIndex*/, int32 /*EntryIndex*/, int32 /*SlotIndex*/, FZoneLaneSlotType /*NewType*/);
+
+DECLARE_MULTICAST_DELEGATE_FourParams(FOnZGVizSlotTurnMaskChanged, int32 /*ZoneIndex*/, int32 /*EntryIndex*/, int32 /*SlotIndex*/, int32 /*TurnMask*/);
 
 /** 面板 → 绘制 Actor：用户想把某条边所在整段路的 lane profile 换成另一份。参数：Zone 下标、边下标、新 profile 的 ID。 */
 DECLARE_MULTICAST_DELEGATE_ThreeParams(FOnZGVizEdgeProfileChanged, int32 /*ZoneIndex*/, int32 /*EdgeIndex*/, FGuid /*ProfileID*/);

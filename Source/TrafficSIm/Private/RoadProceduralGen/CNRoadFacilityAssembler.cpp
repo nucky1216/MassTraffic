@@ -1,0 +1,761 @@
+#include "RoadProceduralGen/CNRoadFacilityAssembler.h"
+
+#include "Components/InstancedStaticMeshComponent.h"
+#include "Engine/CollisionProfile.h"
+#include "Engine/StaticMesh.h"
+#include "GameFramework/Actor.h"
+#include "HAL/IConsoleManager.h"
+#include "Materials/MaterialInterface.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
+#include "RoadProceduralGen/RoadBaseMeshBuilder.h"
+#include "RoadProceduralGen/RoadGraphTopologyExtractor.h"
+#include "TrafficLightSubsystem.h"
+
+static TAutoConsoleVariable<int32> CVarCNGantryEnable(
+	TEXT("r.Traffic.RoadProcedural.CNGantryEnable"),
+	1,
+	TEXT("中国悬臂门架/车道牌/电警总开关 (1=启用, 0=禁用)"),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarMedianFenceEnable(
+	TEXT("r.Traffic.RoadProcedural.MedianFenceEnable"),
+	1,
+	TEXT("中央白蓝隔离护栏联动开关 (1=启用, 0=禁用)"),
+	ECVF_Default);
+
+namespace
+{
+	UInstancedStaticMeshComponent* EnsureFacilityISM(
+		AActor* Owner,
+		USceneComponent* RootComp,
+		TObjectPtr<UInstancedStaticMeshComponent>& SlotPtr,
+		UStaticMesh* Mesh,
+		const int32 MaterialSlotIndex,
+		UMaterialInterface* OverrideMat,
+		const int32 NumCustomDataFloats,
+		const bool bEnableCollision,
+		const bool bCastShadow,
+		TArray<TObjectPtr<UActorComponent>>& InOutAllGeneratedComponents)
+	{
+		if (!Owner || !RootComp || !Mesh)
+		{
+			return nullptr;
+		}
+
+		UInstancedStaticMeshComponent* ISM = SlotPtr.Get();
+		if (!IsValid(ISM))
+		{
+			ISM = NewObject<UInstancedStaticMeshComponent>(Owner, NAME_None, RF_Transient);
+			ISM->SetMobility(EComponentMobility::Movable);
+			ISM->SetupAttachment(RootComp);
+			ISM->SetCastShadow(bCastShadow);
+			if (bEnableCollision)
+			{
+				ISM->SetCollisionEnabled(ECollisionEnabled::QueryOnly);
+				ISM->SetCollisionProfileName(UCollisionProfile::BlockAll_ProfileName);
+			}
+			else
+			{
+				ISM->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+				ISM->SetCollisionProfileName(UCollisionProfile::NoCollision_ProfileName);
+			}
+			ISM->NumCustomDataFloats = NumCustomDataFloats;
+			Owner->AddInstanceComponent(ISM);
+			ISM->RegisterComponent();
+			SlotPtr = ISM;
+			InOutAllGeneratedComponents.Add(ISM);
+		}
+
+		if (ISM->GetStaticMesh() != Mesh)
+		{
+			ISM->SetStaticMesh(Mesh);
+		}
+		if (OverrideMat && MaterialSlotIndex >= 0 && ISM->GetMaterial(MaterialSlotIndex) != OverrideMat)
+		{
+			ISM->SetMaterial(MaterialSlotIndex, OverrideMat);
+		}
+		ISM->NumCustomDataFloats = NumCustomDataFloats;
+		return ISM;
+	}
+
+	int32 GetSlotAllowedTurnsSafe(
+		TConstArrayView<FZoneShapeSnapshot> Snapshots,
+		const int32 PolySnapIdx,
+		const int32 EntryId,
+		const int32 SlotIndex)
+	{
+		if (!Snapshots.IsValidIndex(PolySnapIdx))
+		{
+			return static_cast<int32>(EZoneLaneTurnFlags::Straight);
+		}
+		const FZoneShapeSnapshot& PolySnap = Snapshots[PolySnapIdx];
+		if (!PolySnap.SlotTypes.IsValidIndex(EntryId))
+		{
+			return static_cast<int32>(EZoneLaneTurnFlags::Straight);
+		}
+		const TArray<FSlotInfor>& LaneSlots = PolySnap.SlotTypes[EntryId].LaneSlots;
+		if (LaneSlots.IsValidIndex(SlotIndex) && LaneSlots[SlotIndex].bIsConfigured)
+		{
+			return LaneSlots[SlotIndex].AllowedTurns;
+		}
+		return static_cast<int32>(EZoneLaneTurnFlags::Straight);
+	}
+
+	FZoneLaneSlotType GetSlotPresetTypeSafe(
+		TConstArrayView<FZoneShapeSnapshot> Snapshots,
+		const int32 PolySnapIdx,
+		const int32 EntryId,
+		const int32 SlotIndex)
+	{
+		if (Snapshots.IsValidIndex(PolySnapIdx) && Snapshots[PolySnapIdx].SlotTypes.IsValidIndex(EntryId))
+		{
+			const TArray<FSlotInfor>& LaneSlots = Snapshots[PolySnapIdx].SlotTypes[EntryId].LaneSlots;
+			if (LaneSlots.IsValidIndex(SlotIndex) && LaneSlots[SlotIndex].bIsConfigured)
+			{
+				return LaneSlots[SlotIndex].GetPresetType();
+			}
+		}
+		return FZoneLaneSlotType::Straight;
+	}
+
+	const FIntersectionPolygonTopology* FindPolyBySnap(
+		TConstArrayView<FIntersectionPolygonTopology> Intersections,
+		const int32 PolySnapIdx)
+	{
+		for (const FIntersectionPolygonTopology& Poly : Intersections)
+		{
+			if (Poly.SnapshotIndex == PolySnapIdx)
+			{
+				return &Poly;
+			}
+		}
+		return nullptr;
+	}
+}
+
+void FCNRoadFacilityISMSet::ClearAllInstances()
+{
+	auto ClearIfValid = [](const TObjectPtr<UInstancedStaticMeshComponent>& Comp)
+	{
+		if (IsValid(Comp.Get()))
+		{
+			Comp->ClearInstances();
+		}
+	};
+	ClearIfValid(MedianFenceISM);
+	ClearIfValid(MedianFenceEndCapISM);
+	ClearIfValid(GantryPostISM);
+	ClearIfValid(GantryCrossbeamISM);
+	ClearIfValid(LaneSignStaticISM);
+	ClearIfValid(LaneSignVariableLEDISM);
+	ClearIfValid(CameraEnforcementISM);
+	ClearIfValid(CameraStrobeISM);
+	ClearIfValid(CameraDomePTZISM);
+	ClearIfValid(SignalCantileverPoleISM);
+	ClearIfValid(SignalAuxPoleISM);
+	ClearIfValid(SignalVehHeadISM);
+	ClearIfValid(SignalPedHeadISM);
+	ClearIfValid(SignalLensIndicatorISM);
+	ClearIfValid(RoadsideSignPoleISM);
+	ClearIfValid(RoadsideSignCircleISM);
+	ClearIfValid(RoadsideSignRectISM);
+}
+
+void FCNRoadFacilityISMSet::ResetPointers()
+{
+	MedianFenceISM = nullptr;
+	MedianFenceEndCapISM = nullptr;
+	GantryPostISM = nullptr;
+	GantryCrossbeamISM = nullptr;
+	LaneSignStaticISM = nullptr;
+	LaneSignVariableLEDISM = nullptr;
+	CameraEnforcementISM = nullptr;
+	CameraStrobeISM = nullptr;
+	CameraDomePTZISM = nullptr;
+	SignalCantileverPoleISM = nullptr;
+	SignalAuxPoleISM = nullptr;
+	SignalVehHeadISM = nullptr;
+	SignalPedHeadISM = nullptr;
+	SignalLensIndicatorISM = nullptr;
+	RoadsideSignPoleISM = nullptr;
+	RoadsideSignCircleISM = nullptr;
+	RoadsideSignRectISM = nullptr;
+}
+
+void FCNRoadFacilityAssembler::EnsureComponents(
+	AActor* Owner,
+	USceneComponent* RootComp,
+	const URoadProceduralStyleDataAsset* Style,
+	FCNRoadFacilityISMSet& InOutSet,
+	TArray<TObjectPtr<UActorComponent>>& InOutAllGeneratedComponents)
+{
+	if (!Style)
+	{
+		return;
+	}
+
+	const FCNGantryAndFacilityStyle& Fac = Style->CNFacilities;
+
+	EnsureFacilityISM(Owner, RootComp, InOutSet.MedianFenceISM, Fac.MedianFence_2m.Get(), -1, nullptr, 0, true, true, InOutAllGeneratedComponents);
+	EnsureFacilityISM(Owner, RootComp, InOutSet.MedianFenceEndCapISM, Fac.MedianFence_EndCap.Get(), -1, nullptr, 0, true, true, InOutAllGeneratedComponents);
+	EnsureFacilityISM(Owner, RootComp, InOutSet.GantryPostISM, Fac.GantryPost_6m5.Get(), -1, nullptr, 0, true, true, InOutAllGeneratedComponents);
+	EnsureFacilityISM(Owner, RootComp, InOutSet.GantryCrossbeamISM, Fac.GantryCrossbeam_3m5.Get(), -1, nullptr, 0, false, true, InOutAllGeneratedComponents);
+
+	// 车道牌: Material Slot 1 是 Atlas 面片，Slot 0 是背面铝板/LED箱体
+	EnsureFacilityISM(Owner, RootComp, InOutSet.LaneSignStaticISM, Fac.LaneSign_Static.Get(), 1, Fac.OverheadLaneSignMaterial.Get(), 4, false, false, InOutAllGeneratedComponents);
+	EnsureFacilityISM(Owner, RootComp, InOutSet.LaneSignVariableLEDISM, Fac.LaneSign_VariableLED.Get(), 1, Fac.VariableLaneLEDMaterial.Get(), 4, false, false, InOutAllGeneratedComponents);
+
+	// 电警三件套强制 NoCollision & 无阴影
+	EnsureFacilityISM(Owner, RootComp, InOutSet.CameraEnforcementISM, Fac.Camera_Enforcement.Get(), -1, nullptr, 0, false, false, InOutAllGeneratedComponents);
+	EnsureFacilityISM(Owner, RootComp, InOutSet.CameraStrobeISM, Fac.Camera_StrobeLight.Get(), -1, nullptr, 0, false, false, InOutAllGeneratedComponents);
+	EnsureFacilityISM(Owner, RootComp, InOutSet.CameraDomePTZISM, Fac.Camera_DomePTZ.Get(), -1, nullptr, 0, false, false, InOutAllGeneratedComponents);
+
+	// 信号灯与自发光灯盘图集指示器（NoCollision & 无阴影）
+	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalCantileverPoleISM, Fac.SignalCantileverPole_6m.Get(), -1, nullptr, 0, true, true, InOutAllGeneratedComponents);
+	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalAuxPoleISM, Fac.SignalAuxPole_3m5.Get(), -1, nullptr, 0, true, true, InOutAllGeneratedComponents);
+	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalVehHeadISM, Fac.SignalVehHead_Horiz3.Get(), -1, nullptr, 0, false, false, InOutAllGeneratedComponents);
+	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalPedHeadISM, Fac.SignalPedHead_Vert2.Get(), -1, nullptr, 0, false, false, InOutAllGeneratedComponents);
+	EnsureFacilityISM(Owner, RootComp, InOutSet.SignalLensIndicatorISM, Style->SurfaceMarkings.LaneNumberQuad.Get(), 0, Fac.SignalLensMaterial.Get(), 4, false, false, InOutAllGeneratedComponents);
+
+	// 路侧标志牌: Material Slot 0 是正面 Atlas 面片
+	EnsureFacilityISM(Owner, RootComp, InOutSet.RoadsideSignPoleISM, Fac.RoadsideSignPole_2m8.Get(), -1, nullptr, 0, true, true, InOutAllGeneratedComponents);
+	EnsureFacilityISM(Owner, RootComp, InOutSet.RoadsideSignCircleISM, Fac.RoadsideSignPlate_Circle.Get(), 0, Fac.TrafficSignsCNMaterial.Get(), 4, false, false, InOutAllGeneratedComponents);
+	EnsureFacilityISM(Owner, RootComp, InOutSet.RoadsideSignRectISM, Fac.RoadsideSignPlate_Rect.Get(), 0, Fac.TrafficSignsCNMaterial.Get(), 4, false, false, InOutAllGeneratedComponents);
+}
+
+void FCNRoadFacilityAssembler::RebuildFacilities(
+	TConstArrayView<FZoneShapeSnapshot> Snapshots,
+	TConstArrayView<FRoadSegmentTopology> Segments,
+	TConstArrayView<FIntersectionPolygonTopology> Intersections,
+	const URoadProceduralStyleDataAsset* Style,
+	const TMap<int32, FRoadSegmentSpecialMasks>& SpecialMasksBySplineSnap,
+	FCNRoadFacilityISMSet& InOutSet,
+	FCNRoadFacilityStats& OutStats,
+	TArray<FProceduralSignalHeadBinding>& OutSignalBindings)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(RoadProcedural_RebuildCNGantryFacilities);
+
+	OutStats = FCNRoadFacilityStats();
+	OutSignalBindings.Reset();
+	InOutSet.ClearAllInstances();
+
+	if (!Style)
+	{
+		return;
+	}
+
+	const FRoadProceduralLayoutParams& Layout = Style->LayoutParams;
+	const bool bAllowMedianFence = (CVarMedianFenceEnable.GetValueOnGameThread() != 0);
+	const bool bAllowGantry = (CVarCNGantryEnable.GetValueOnGameThread() != 0);
+	const float CantileverPoleOutwardSign = FRoadBaseMeshBuilder::DetectSideProfileOutwardSign(Style->CNFacilities.SignalCantileverPole_6m.Get());
+	const float GantryClearanceCm = Layout.GantryBeamCenterHeightCm - 85.0f;
+	float RecordedMinClearance = MAX_flt;
+
+	for (const FRoadSegmentTopology& Seg : Segments)
+	{
+		if (Seg.Samples.Num() < 2 || Seg.TotalLengthM <= 2.0f)
+		{
+			continue;
+		}
+
+		const FRoadSegmentSpecialMasks* SpecialMasks = SpecialMasksBySplineSnap.Find(Seg.SnapshotIndex);
+		const int32 BusBits = SpecialMasks ? SpecialMasks->BusLaneBits : 0;
+		const int32 VarBits = SpecialMasks ? SpecialMasks->VariableLaneBits : 0;
+
+		// 1. 中央白蓝隔离护栏（仅双向地面道路 && DividerVMin >= 0；单行道自动撤除）
+		if (bAllowMedianFence && !Seg.bIsElevated && Seg.DividerVMin >= 0.0f
+			&& (Seg.bHasMedianFence || Layout.bGlobalEnableMedianFence)
+			&& InOutSet.MedianFenceISM)
+		{
+			const float DividerCenterV = 0.5f * (Seg.DividerVMin + Seg.DividerVMax);
+			const float DividerRightOffsetCm = (0.5f - DividerCenterV) * Seg.TotalWidthCm;
+			const float StartClearM = (Seg.StartPolygonSnapIdx != INDEX_NONE)
+				? (Layout.StopLineSetbackCm + Layout.CrosswalkWidthCm + 150.0f) * 0.01f
+				: 1.5f;
+			const float EndClearM = (Seg.EndPolygonSnapIdx != INDEX_NONE)
+				? (Layout.StopLineSetbackCm + Layout.CrosswalkWidthCm + 150.0f) * 0.01f
+				: 1.5f;
+
+			const float FenceBeginM = StartClearM;
+			const float FenceEndM = Seg.TotalLengthM - EndClearM;
+			if (FenceEndM - FenceBeginM >= 2.0f)
+			{
+				for (float ArcM = FenceBeginM + 1.0f; ArcM <= FenceEndM - 1.0f + 0.01f; ArcM += 2.0f)
+				{
+					FVector Pos, Fwd, Right, Up;
+					if (FRoadGraphTopologyExtractor::SampleSplineAtArcLengthM(Seg.Samples, ArcM, Pos, Fwd, Right, Up))
+					{
+						const FQuat Rot = FRotationMatrix::MakeFromXZ(Fwd, Up).ToQuat();
+						InOutSet.MedianFenceISM->AddInstance(FTransform(Rot, Pos + Right * DividerRightOffsetCm, FVector::OneVector), true);
+						++OutStats.MedianFenceCount;
+					}
+				}
+
+				if (InOutSet.MedianFenceEndCapISM)
+				{
+					FVector SPos, SFwd, SRight, SUp;
+					if (FRoadGraphTopologyExtractor::SampleSplineAtArcLengthM(Seg.Samples, FenceBeginM, SPos, SFwd, SRight, SUp))
+					{
+						InOutSet.MedianFenceEndCapISM->AddInstance(
+							FTransform(FRotationMatrix::MakeFromXZ(SFwd, SUp).ToQuat(), SPos + SRight * DividerRightOffsetCm, FVector::OneVector), true);
+						++OutStats.MedianFenceEndCapCount;
+					}
+					FVector EPos, EFwd, ERight, EUp;
+					if (FRoadGraphTopologyExtractor::SampleSplineAtArcLengthM(Seg.Samples, FenceEndM, EPos, EFwd, ERight, EUp))
+					{
+						InOutSet.MedianFenceEndCapISM->AddInstance(
+							FTransform(FRotationMatrix::MakeFromXZ(-EFwd, EUp).ToQuat(), EPos + ERight * DividerRightOffsetCm, FVector::OneVector), true);
+						++OutStats.MedianFenceEndCapCount;
+					}
+				}
+			}
+		}
+
+		// 2. 3.5m 模组化龙门架 + 静态/LED 原位互换 + 电警三件套
+		if (bAllowGantry && !Seg.bIsElevated && (Seg.bHasCNGantry || Layout.bGlobalEnableCNGantry) && Seg.TotalWidthCm >= 300.0f)
+		{
+			int32 ForwardCount = 0;
+			int32 BackwardCount = 0;
+			for (const FRoadLaneSlotProjection& Proj : Seg.LaneProjections)
+			{
+				if (Proj.Direction == EZoneLaneDirection::Forward) ++ForwardCount;
+				else if (Proj.Direction == EZoneLaneDirection::Backward) ++BackwardCount;
+			}
+
+			auto TryBuildGantryForApproach = [&](const bool bAtSegmentEnd)
+			{
+				const int32 PolySnapIdx = bAtSegmentEnd ? Seg.EndPolygonSnapIdx : Seg.StartPolygonSnapIdx;
+				const int32 EntryId = bAtSegmentEnd ? Seg.EndEntryId : Seg.StartEntryId;
+				const int32 ApproachCount = bAtSegmentEnd ? ForwardCount : BackwardCount;
+				if (PolySnapIdx == INDEX_NONE || EntryId == INDEX_NONE || ApproachCount < Layout.MinForwardLanesForGantry)
+				{
+					return;
+				}
+
+				const float MinRequiredM = (Layout.StopLineSetbackCm * 0.01f) + 6.0f;
+				if (Seg.TotalLengthM < MinRequiredM)
+				{
+					return;
+				}
+
+				const float DesiredFromEndM = (Layout.StopLineSetbackCm + Layout.GantryUpstreamFromStopCm) * 0.01f;
+				const float MaxSafeM = Seg.TotalLengthM - (Layout.StopLineSetbackCm * 0.01f) - 2.0f;
+				const float TargetArcM = bAtSegmentEnd
+					? FMath::Clamp(Seg.TotalLengthM - DesiredFromEndM, 3.0f, MaxSafeM)
+					: FMath::Clamp(DesiredFromEndM, (Layout.StopLineSetbackCm * 0.01f) + 2.0f, Seg.TotalLengthM - 3.0f);
+
+				FVector CenterPos, Fwd, Right, Up;
+				if (!FRoadGraphTopologyExtractor::SampleSplineAtArcLengthM(Seg.Samples, TargetArcM, CenterPos, Fwd, Right, Up))
+				{
+					return;
+				}
+
+				// 面向来车 (-X 朝向来车方向 -> +X = TravelFwd)
+				const FVector TravelFwd = bAtSegmentEnd ? Fwd : -Fwd;
+				const FVector TravelRight = FVector::CrossProduct(Up, TravelFwd).GetSafeNormal();
+				const FQuat TravelRot = FRotationMatrix::MakeFromXZ(TravelFwd, Up).ToQuat();
+				const float BeamZ = CenterPos.Z + Layout.GantryBeamCenterHeightCm;
+
+				// 模组横梁跨度 (N x 350cm) & 双侧 6.5m 立柱
+				const int32 BeamCount = FMath::Max(1, FMath::RoundToInt(Seg.TotalWidthCm / 350.0f));
+				const float SpanWidthCm = static_cast<float>(BeamCount) * 350.0f;
+
+				if (InOutSet.GantryCrossbeamISM)
+				{
+					for (int32 b = 0; b < BeamCount; ++b)
+					{
+						const float BeamRightOffset = -(SpanWidthCm * 0.5f) + 175.0f + static_cast<float>(b) * 350.0f;
+						const FVector BeamPos = FVector(CenterPos.X, CenterPos.Y, BeamZ) + Right * BeamRightOffset;
+						InOutSet.GantryCrossbeamISM->AddInstance(FTransform(TravelRot, BeamPos, FVector::OneVector), true);
+						++OutStats.GantryCrossbeamCount;
+					}
+				}
+
+				if (InOutSet.GantryPostISM)
+				{
+					const float PostOutOffset = SpanWidthCm * 0.5f + 16.0f;
+					InOutSet.GantryPostISM->AddInstance(FTransform(TravelRot, CenterPos - Right * PostOutOffset, FVector::OneVector), true);
+					InOutSet.GantryPostISM->AddInstance(FTransform(TravelRot, CenterPos + Right * PostOutOffset, FVector::OneVector), true);
+					OutStats.GantryPostCount += 2;
+				}
+
+				if (InOutSet.CameraDomePTZISM)
+				{
+					InOutSet.CameraDomePTZISM->AddInstance(
+						FTransform(TravelRot, FVector(CenterPos.X, CenterPos.Y, BeamZ), FVector::OneVector), true);
+					++OutStats.DomePTZCount;
+				}
+
+				// 逐条进口道挂牌（静态蓝牌 vs 可变 LED 屏原位 Pivot=(0,0,0) 互换）& 卡口电警
+				int32 BackwardCursor = 0;
+				int32 LaneVisualIndex = 0;
+				for (const FRoadLaneSlotProjection& Proj : Seg.LaneProjections)
+				{
+					const bool bIsApproach = bAtSegmentEnd
+						? (Proj.Direction == EZoneLaneDirection::Forward)
+						: (Proj.Direction == EZoneLaneDirection::Backward);
+					if (!bIsApproach)
+					{
+						continue;
+					}
+
+					const int32 EntrySlotIdx = bAtSegmentEnd
+						? Proj.SlotIndex
+						: (BackwardCount - 1 - (BackwardCursor++));
+					const int32 AllowedTurns = GetSlotAllowedTurnsSafe(Snapshots, PolySnapIdx, EntryId, EntrySlotIdx);
+					const bool bIsBus = (Proj.ProfileLaneIndex >= 0 && Proj.ProfileLaneIndex < 30) && ((BusBits & (1 << Proj.ProfileLaneIndex)) != 0);
+					const bool bIsVar = (Proj.ProfileLaneIndex >= 0 && Proj.ProfileLaneIndex < 30) && ((VarBits & (1 << Proj.ProfileLaneIndex)) != 0);
+
+					const float LaneRightOffsetCm = (0.5f - Proj.VCenter) * Seg.TotalWidthCm;
+					const FVector MountWorldPos = FVector(CenterPos.X, CenterPos.Y, BeamZ) + Right * LaneRightOffsetCm;
+
+					if (bIsVar && InOutSet.LaneSignVariableLEDISM)
+					{
+						const int32 LedIdx = InOutSet.LaneSignVariableLEDISM->AddInstance(FTransform(TravelRot, MountWorldPos, FVector::OneVector), true);
+						const int32 LedAtlasSlot = MapTurnMaskToVariableLEDIndex(AllowedTurns, bIsBus);
+						InOutSet.LaneSignVariableLEDISM->SetCustomData(LedIdx, { static_cast<float>(LedAtlasSlot), 1.0f, 1.0f, 1.0f }, false);
+						++OutStats.VariableLEDSignCount;
+					}
+					else if (InOutSet.LaneSignStaticISM)
+					{
+						const int32 StaticIdx = InOutSet.LaneSignStaticISM->AddInstance(FTransform(TravelRot, MountWorldPos, FVector::OneVector), true);
+						InOutSet.LaneSignStaticISM->SetCustomData(StaticIdx, { static_cast<float>(AllowedTurns & 0xF), 1.0f, 1.0f, 1.0f }, false);
+						++OutStats.StaticLaneSignCount;
+					}
+
+					// 每道配电警抓拍 + 每两道配频闪补光灯（旁侧偏移避让牌板中心）
+					if (InOutSet.CameraEnforcementISM)
+					{
+						InOutSet.CameraEnforcementISM->AddInstance(
+							FTransform(TravelRot, MountWorldPos + TravelRight * 62.0f, FVector::OneVector), true);
+						++OutStats.EnforcementCameraCount;
+					}
+					if ((LaneVisualIndex % 2 == 0) && InOutSet.CameraStrobeISM)
+					{
+						InOutSet.CameraStrobeISM->AddInstance(
+							FTransform(TravelRot, MountWorldPos - TravelRight * 62.0f, FVector::OneVector), true);
+						++OutStats.StrobeLightCount;
+					}
+
+					++LaneVisualIndex;
+				}
+
+				++OutStats.GantryGroupCount;
+				RecordedMinClearance = FMath::Min(RecordedMinClearance, GantryClearanceCm);
+			};
+
+			TryBuildGantryForApproach(true);
+			TryBuildGantryForApproach(false);
+		}
+	}
+
+	OutStats.MinGantryClearanceCm = (OutStats.GantryGroupCount > 0) ? RecordedMinClearance : 0.0f;
+
+	// 3. 每个路口边的国标信号灯 + 单行/禁转路侧标志牌联动
+	for (const FIntersectionPolygonTopology& Poly : Intersections)
+	{
+		for (const FIntersectionEdgeAnchor& Edge : Poly.Edges)
+		{
+			if (Edge.TotalWidthCm <= KINDA_SMALL_NUMBER)
+			{
+				continue;
+			}
+
+			int32 ForwardCount = 0;
+			int32 BackwardCount = 0;
+			int32 CombinedAllowedTurns = 0;
+			bool bHasLeftPhase = false;
+
+			for (const FRoadLaneSlotProjection& Proj : Edge.LaneProjections)
+			{
+				if (Proj.Direction == EZoneLaneDirection::Forward)
+				{
+					++ForwardCount;
+					const int32 SlotAllowed = GetSlotAllowedTurnsSafe(Snapshots, Poly.SnapshotIndex, Edge.EntryId, Proj.SlotIndex);
+					CombinedAllowedTurns |= SlotAllowed;
+					if ((SlotAllowed & static_cast<int32>(EZoneLaneTurnFlags::LeftTurn)) != 0)
+					{
+						bHasLeftPhase = true;
+					}
+				}
+				else if (Proj.Direction == EZoneLaneDirection::Backward)
+				{
+					++BackwardCount;
+				}
+			}
+
+			const float HalfW = Edge.TotalWidthCm * 0.5f;
+			// 面向来车视角，Edge.IntoPolyForward 即车流行进方向 TravelForward
+			const FVector TravelFwd = Edge.IntoPolyForward;
+			const FVector TravelRight = Edge.RightDir;
+			const FVector Up = Edge.UpDir;
+
+			// A) 国标悬臂信号灯 + 辅助人行信号灯
+			if (Layout.bEnableTrafficLights && ForwardCount > 0 && InOutSet.SignalCantileverPoleISM)
+			{
+				const FVector PolePos = Edge.CenterPos + TravelRight * (HalfW + 65.0f) - TravelFwd * 120.0f;
+				// 悬臂沿本地 Y，需让本地 Y 朝向 -TravelRight（伸向车道中心）
+				const FVector TargetArmWorldDir = -TravelRight * CantileverPoleOutwardSign;
+				const FVector PoleX = FVector::CrossProduct(TargetArmWorldDir, Up).GetSafeNormal();
+				const FQuat PoleRot = FRotationMatrix::MakeFromXY(PoleX, TargetArmWorldDir).ToQuat();
+				InOutSet.SignalCantileverPoleISM->AddInstance(FTransform(PoleRot, PolePos, FVector::OneVector), true);
+				++OutStats.SignalPoleCount;
+
+				if (InOutSet.SignalVehHeadISM)
+				{
+					const FQuat HeadRot = FRotationMatrix::MakeFromXZ(TravelFwd, Up).ToQuat();
+					// 自发光灯盘面片（+X=Up, +Z=-TravelFwd 朝向来车）置于横三联车行灯箱正下方 44cm，避免遮挡上方 3D 三色物理灯盘
+					const FQuat LensRot = FRotationMatrix::MakeFromXZ(Up, -TravelFwd).ToQuat();
+					const FVector LensScale(0.24f, 0.24f, 1.0f);
+
+					auto EmitSignalHeadAndLens = [&](const FVector& HeadPos, const ETurnType TurnType)
+					{
+						const int32 HeadIdx = InOutSet.SignalVehHeadISM->AddInstance(FTransform(HeadRot, HeadPos, FVector::OneVector), true);
+						++OutStats.SignalHeadCount;
+
+						const EProceduralSignalVisualState InitialPreviewState = (TurnType == ETurnType::LeftTurn)
+							? EProceduralSignalVisualState::RedLeftArrow
+							: EProceduralSignalVisualState::GreenStraightArrow;
+
+						int32 LensIdx = INDEX_NONE;
+						if (InOutSet.SignalLensIndicatorISM)
+						{
+							const FVector LensPos = HeadPos - TravelFwd * 20.0f + FVector(0.0f, 0.0f, -44.0f);
+							LensIdx = InOutSet.SignalLensIndicatorISM->AddInstance(FTransform(LensRot, LensPos, LensScale), true);
+							InOutSet.SignalLensIndicatorISM->SetCustomData(
+								LensIdx,
+								{ static_cast<float>(MapSignalStateToAtlasIndex(InitialPreviewState)), 1.0f, 1.0f, 1.0f },
+								false);
+						}
+
+						FProceduralSignalHeadBinding& Bind = OutSignalBindings.AddDefaulted_GetRef();
+						Bind.IntersectionZoneIndex = Poly.ZoneIndex;
+						Bind.EntryId = Edge.EntryId;
+						Bind.SignalTurnType = TurnType;
+						Bind.HeadInstanceIndex = HeadIdx;
+						Bind.LensIndicatorInstanceIndex = LensIdx;
+						Bind.CurrentVisualState = InitialPreviewState;
+						Bind.WorldTransform = FTransform(HeadRot, HeadPos, FVector::OneVector);
+					};
+
+					const FVector MainHeadPos = PolePos - TravelRight * 280.0f + FVector(0.0f, 0.0f, 585.0f);
+					EmitSignalHeadAndLens(MainHeadPos, ConvertSlotTypeToSignalTurnType(FZoneLaneSlotType::Straight));
+
+					if (bHasLeftPhase)
+					{
+						const FVector LeftHeadPos = PolePos - TravelRight * 430.0f + FVector(0.0f, 0.0f, 585.0f);
+						const FZoneLaneSlotType LeftSlotEnum = GetSlotPresetTypeSafe(Snapshots, Poly.SnapshotIndex, Edge.EntryId, ForwardCount - 1);
+						EmitSignalHeadAndLens(
+							LeftHeadPos,
+							ConvertSlotTypeToSignalTurnType(LeftSlotEnum == FZoneLaneSlotType::RightTurn ? FZoneLaneSlotType::LeftTurn : LeftSlotEnum));
+					}
+				}
+
+				if (InOutSet.SignalAuxPoleISM)
+				{
+					const FVector AuxPos = Edge.CenterPos - TravelRight * (HalfW + 65.0f) - TravelFwd * 120.0f;
+					const FQuat AuxRot = FRotationMatrix::MakeFromXZ(TravelFwd, Up).ToQuat();
+					InOutSet.SignalAuxPoleISM->AddInstance(FTransform(AuxRot, AuxPos, FVector::OneVector), true);
+					++OutStats.SignalPoleCount;
+
+					if (InOutSet.SignalPedHeadISM)
+					{
+						const FQuat PedRot = FRotationMatrix::MakeFromXZ(-TravelRight, Up).ToQuat();
+						InOutSet.SignalPedHeadISM->AddInstance(FTransform(PedRot, AuxPos + FVector(0.0f, 0.0f, 305.0f), FVector::OneVector), true);
+						++OutStats.SignalHeadCount;
+					}
+				}
+			}
+
+			// B) 单行与禁转路侧牌联动
+			if (Layout.bEnableRoadsideSigns && InOutSet.RoadsideSignPoleISM)
+			{
+				int32 SignAtlasIdx = INDEX_NONE;
+				bool bUseRectPlate = false;
+
+				if (ForwardCount == 0 && BackwardCount > 0)
+				{
+					// 0进N出 纯出口单行道：禁止驶入
+					SignAtlasIdx = 2;
+					bUseRectPlate = false;
+				}
+				else if (ForwardCount > 0 && BackwardCount == 0)
+				{
+					// N进0出 纯入口单行道：直行单行道
+					SignAtlasIdx = 8;
+					bUseRectPlate = true;
+				}
+				else if (ForwardCount > 0)
+				{
+					const bool bAllowRight = (CombinedAllowedTurns & static_cast<int32>(EZoneLaneTurnFlags::RightTurn)) != 0;
+					const bool bAllowLeft = (CombinedAllowedTurns & static_cast<int32>(EZoneLaneTurnFlags::LeftTurn)) != 0;
+					if (!bAllowRight && bAllowLeft)
+					{
+						SignAtlasIdx = 3; // 禁止右转
+						bUseRectPlate = false;
+					}
+					else if (!bAllowLeft && bAllowRight)
+					{
+						SignAtlasIdx = 4; // 禁止左转
+						bUseRectPlate = false;
+					}
+				}
+
+				if (SignAtlasIdx != INDEX_NONE)
+				{
+					const FVector SignPolePos = Edge.CenterPos + TravelRight * (HalfW + 52.0f) - TravelFwd * 460.0f;
+					const FQuat SignRot = FRotationMatrix::MakeFromXZ(-TravelFwd, Up).ToQuat();
+					InOutSet.RoadsideSignPoleISM->AddInstance(FTransform(SignRot, SignPolePos, FVector::OneVector), true);
+
+					UInstancedStaticMeshComponent* PlateISM = bUseRectPlate
+						? InOutSet.RoadsideSignRectISM.Get()
+						: InOutSet.RoadsideSignCircleISM.Get();
+					if (PlateISM)
+					{
+						const int32 PlateIdx = PlateISM->AddInstance(
+							FTransform(SignRot, SignPolePos + FVector(0.0f, 0.0f, 240.0f), FVector::OneVector), true);
+						PlateISM->SetCustomData(PlateIdx, { static_cast<float>(SignAtlasIdx), 1.0f, 1.0f, 1.0f }, false);
+						++OutStats.RoadsideSignCount;
+					}
+				}
+			}
+		}
+	}
+}
+
+void FCNRoadFacilityAssembler::ApplySignalHeadVisualState(
+	FCNRoadFacilityISMSet& InOutSet,
+	FProceduralSignalHeadBinding& InOutBinding,
+	const EProceduralSignalVisualState NewState,
+	const bool bMarkRenderStateDirty)
+{
+	InOutBinding.CurrentVisualState = NewState;
+	UInstancedStaticMeshComponent* LensISM = InOutSet.SignalLensIndicatorISM.Get();
+	if (IsValid(LensISM) && InOutBinding.LensIndicatorInstanceIndex != INDEX_NONE
+		&& InOutBinding.LensIndicatorInstanceIndex < LensISM->GetInstanceCount())
+	{
+		const float AtlasCell = static_cast<float>(MapSignalStateToAtlasIndex(NewState));
+		LensISM->SetCustomData(InOutBinding.LensIndicatorInstanceIndex, { AtlasCell, 1.0f, 1.0f, 1.0f }, bMarkRenderStateDirty);
+	}
+}
+
+int32 FCNRoadFacilityAssembler::SyncTrafficLightVisualStates(
+	const UTrafficLightSubsystem* LightSubsystem,
+	FCNRoadFacilityISMSet& InOutSet,
+	TArray<FProceduralSignalHeadBinding>& InOutBindings)
+{
+	int32 UpdatedCount = 0;
+	UInstancedStaticMeshComponent* LensISM = InOutSet.SignalLensIndicatorISM.Get();
+
+	for (int32 i = 0; i < InOutBindings.Num(); ++i)
+	{
+		FProceduralSignalHeadBinding& Binding = InOutBindings[i];
+		EProceduralSignalVisualState NextState = EProceduralSignalVisualState::Off;
+
+		if (LightSubsystem)
+		{
+			FSignalPreviewLampOverride PreviewOverride;
+			if (LightSubsystem->GetIntersectionSignalPreviewOverride(Binding.IntersectionZoneIndex, PreviewOverride))
+			{
+				if (PreviewOverride.bInClearance)
+				{
+					NextState = EProceduralSignalVisualState::YellowFull;
+				}
+				else
+				{
+					const int32 SideMask = PreviewOverride.OpenTurnMaskBySide.FindRef(Binding.EntryId);
+					const int32 BindingTurnFlag = TrafficSignalUtils::TurnTypeToTurnFlags(Binding.SignalTurnType);
+					const bool bTurnOpen = (SideMask & BindingTurnFlag) != 0;
+					switch (Binding.SignalTurnType)
+					{
+					case ETurnType::LeftTurn:
+						NextState = bTurnOpen ? EProceduralSignalVisualState::GreenLeftArrow : EProceduralSignalVisualState::RedLeftArrow;
+						break;
+					case ETurnType::RightTurn:
+						NextState = bTurnOpen ? EProceduralSignalVisualState::GreenRightArrow : EProceduralSignalVisualState::RedFull;
+						break;
+					case ETurnType::Straight:
+					default:
+						NextState = bTurnOpen ? EProceduralSignalVisualState::GreenStraightArrow : EProceduralSignalVisualState::RedStraightArrow;
+						break;
+					}
+				}
+			}
+			else if (const FIntersectionData* IntersectionData = LightSubsystem->IntersectionDatas.Find(Binding.IntersectionZoneIndex))
+			{
+				const FSide* MatchedSide = nullptr;
+				for (const FSide& CandidateSide : IntersectionData->Sides)
+				{
+					if (CandidateSide.EntryIndex.Contains(static_cast<uint8>(Binding.EntryId)))
+					{
+						MatchedSide = &CandidateSide;
+						break;
+					}
+				}
+				if (!MatchedSide && IntersectionData->Sides.IsValidIndex(Binding.EntryId))
+				{
+					MatchedSide = &IntersectionData->Sides[Binding.EntryId];
+				}
+				if (MatchedSide)
+				{
+					const FSide& Side = *MatchedSide;
+					TArray<int32> TurnLanes;
+					Side.TurnTypeToLanes.MultiFind(Binding.SignalTurnType, TurnLanes);
+
+					if (TurnLanes.Num() > 0)
+					{
+						bool bAnyOpen = false;
+						for (const int32 LaneIdx : TurnLanes)
+						{
+							if (IntersectionData->OpenLanes.FindRef(LaneIdx))
+							{
+								bAnyOpen = true;
+								break;
+							}
+						}
+
+						switch (Binding.SignalTurnType)
+						{
+						case ETurnType::LeftTurn:
+							NextState = bAnyOpen ? EProceduralSignalVisualState::GreenLeftArrow : EProceduralSignalVisualState::RedLeftArrow;
+							break;
+						case ETurnType::RightTurn:
+							NextState = bAnyOpen ? EProceduralSignalVisualState::GreenRightArrow : EProceduralSignalVisualState::RedFull;
+							break;
+						case ETurnType::Straight:
+						default:
+							NextState = bAnyOpen ? EProceduralSignalVisualState::GreenStraightArrow : EProceduralSignalVisualState::RedStraightArrow;
+							break;
+						}
+					}
+					else if (Side.Lanes.Num() > 0)
+					{
+						bool bAnySideLaneOpen = false;
+						for (const int32 LaneIdx : Side.Lanes)
+						{
+							if (IntersectionData->OpenLanes.FindRef(LaneIdx))
+							{
+								bAnySideLaneOpen = true;
+								break;
+							}
+						}
+						NextState = bAnySideLaneOpen ? EProceduralSignalVisualState::GreenFull : EProceduralSignalVisualState::RedFull;
+					}
+				}
+			}
+		}
+
+		const bool bIsLast = (i + 1 == InOutBindings.Num());
+		if (Binding.CurrentVisualState != NextState || bIsLast)
+		{
+			ApplySignalHeadVisualState(InOutSet, Binding, NextState, bIsLast);
+			++UpdatedCount;
+		}
+	}
+
+	if (IsValid(LensISM) && UpdatedCount > 0)
+	{
+		LensISM->MarkRenderStateDirty();
+	}
+	return UpdatedCount;
+}

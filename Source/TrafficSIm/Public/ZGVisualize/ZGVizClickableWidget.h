@@ -47,14 +47,31 @@ public:
 	 */
 	void SetFallbackSize(const FVector2D& InSize);
 
+	void SetLaneTurnMask(int32 Mask) { LaneTurnMask = Mask; }
+
 	/** 更新选中状态。外观由 OnSelectedChanged 处理（WBP 可覆盖，否则走 C++ 默认）。 */
 	void SetSelected(bool bInSelected);
+
+	/** 启用/关闭控件外围流动绿青色光边特效（信号相位编辑聚焦入口边时激活）。 */
+	void SetFlowingGlow(bool bInActive);
+	bool IsFlowingGlowActive() const { return bFlowingGlowActive; }
+
+	/** 在任意控件几何外围绘制一圈双相流光呼吸圆角边框（供 3D 入口边标签与面板流向行共用）。 */
+	static void DrawFlowingGlowBorder(
+		const FGeometry& Geometry,
+		FSlateWindowElementList& Elements,
+		int32 Layer,
+		float CornerRadius,
+		float Inset = 1.5f);
 
 	/** 点击出口，绘制 Actor 订阅它。 */
 	FOnZGVizPick OnPicked;
 
 protected:
 	virtual void NativeConstruct() override;
+	virtual void NativeTick(const FGeometry& MyGeometry, float InDeltaTime) override;
+	virtual int32 NativePaint(const FPaintArgs& Args, const FGeometry& Geometry, const FSlateRect& CullingRect,
+		FSlateWindowElementList& Elements, int32 Layer, const FWidgetStyle& Style, bool bParentEnabled) const override;
 	virtual TSharedRef<SWidget> RebuildWidget() override;
 
 	UFUNCTION()
@@ -109,5 +126,10 @@ protected:
 
 private:
 	FZGVisualizePick Pick;
+	int32 LaneTurnMask = INDEX_NONE;
+	UPROPERTY(Transient)
+	FText CachedLabel;
+	bool bHasCachedLabel = false;
 	bool bSelected = false;
+	bool bFlowingGlowActive = false;
 };

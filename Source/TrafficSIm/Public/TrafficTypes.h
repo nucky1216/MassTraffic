@@ -51,7 +51,7 @@ struct TRAFFICSIM_API FSide
 	UPROPERTY(EditAnywhere,Category="Period")
 	TMap<ETrafficSignalType, float> Periods; // Periods for different traffic light phases
 
-	FORCEINLINE void AddSlot(const FZoneGraphStorage* ZoneGraphStorage, int32 LaneIndex);
+	void AddSlot(const FZoneGraphStorage* ZoneGraphStorage, int32 LaneIndex);
 
 
 };
@@ -67,13 +67,13 @@ struct TRAFFICSIM_API FIntersectionData
 	TMap<int32, bool> OpenLanes;
 
 	//TODO::SideTypes
-	FORCEINLINE void SideAddLane(const FZoneGraphStorage* ZoneGraphStorage, int32 LaneIndex);
-	FORCEINLINE void SideSortLanes(const FZoneGraphStorage* ZoneGraphStorage);
-	FORCEINLINE void FindAloneSide(const FZoneGraphStorage* ZoneGraphStorage);
-	FORCEINLINE void SetSideOpenLanes(int32 SideIndex,ETurnType TurnType,bool Reset=false);
-	FORCEINLINE void SetOpenLanes(TArray<int32> LaneIds);
-	FORCEINLINE TArray<int32> GetAllLaneIndex();
-	FORCEINLINE TArray<int32> GetOpenLaneIndex();
+	void SideAddLane(const FZoneGraphStorage* ZoneGraphStorage, int32 LaneIndex);
+	void SideSortLanes(const FZoneGraphStorage* ZoneGraphStorage);
+	void FindAloneSide(const FZoneGraphStorage* ZoneGraphStorage);
+	void SetSideOpenLanes(int32 SideIndex,ETurnType TurnType,bool Reset=false);
+	void SetOpenLanes(TArray<int32> LaneIds);
+	TArray<int32> GetAllLaneIndex();
+	TArray<int32> GetOpenLaneIndex();
 };
 
 USTRUCT()
@@ -350,4 +350,558 @@ struct FTagLaneFillGap
 	GENERATED_BODY()
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TagedFillGaps")
 	TMap<FZoneGraphTag, FRangedFloat> TagedGaps;
+};
+
+namespace TrafficSignalUtils
+{
+	/** 显式语义映射：严禁对 ETurnType 与 FZoneLaneSlotType 做序数强转（两者左右数值相反） */
+	inline int32 TurnTypeToTurnFlags(const ETurnType TurnType)
+	{
+		switch (TurnType)
+		{
+		case ETurnType::Straight:
+			return static_cast<int32>(EZoneLaneTurnFlags::Straight);
+		case ETurnType::LeftTurn:
+			return static_cast<int32>(EZoneLaneTurnFlags::LeftTurn);
+		case ETurnType::RightTurn:
+			return static_cast<int32>(EZoneLaneTurnFlags::RightTurn);
+		default:
+			return 0;
+		}
+	}
+
+	inline int32 SlotTypeToTurnFlags(const FZoneLaneSlotType SlotType)
+	{
+		switch (SlotType)
+		{
+		case FZoneLaneSlotType::Straight:
+			return static_cast<int32>(EZoneLaneTurnFlags::Straight);
+		case FZoneLaneSlotType::LeftTurn:
+			return static_cast<int32>(EZoneLaneTurnFlags::LeftTurn);
+		case FZoneLaneSlotType::RightTurn:
+			return static_cast<int32>(EZoneLaneTurnFlags::RightTurn);
+		case FZoneLaneSlotType::StraightRight:
+			return static_cast<int32>(EZoneLaneTurnFlags::Straight | EZoneLaneTurnFlags::RightTurn);
+		case FZoneLaneSlotType::StraightLeft:
+			return static_cast<int32>(EZoneLaneTurnFlags::Straight | EZoneLaneTurnFlags::LeftTurn);
+		case FZoneLaneSlotType::LeftRight:
+			return static_cast<int32>(EZoneLaneTurnFlags::LeftTurn | EZoneLaneTurnFlags::RightTurn);
+		case FZoneLaneSlotType::StrLeftRight:
+			return static_cast<int32>(EZoneLaneTurnFlags::Straight | EZoneLaneTurnFlags::LeftTurn | EZoneLaneTurnFlags::RightTurn);
+		case FZoneLaneSlotType::TurnAround:
+			return static_cast<int32>(EZoneLaneTurnFlags::TurnAround);
+		case FZoneLaneSlotType::LeftTurnAround:
+			return static_cast<int32>(EZoneLaneTurnFlags::LeftTurn | EZoneLaneTurnFlags::TurnAround);
+		case FZoneLaneSlotType::StrLeftRightRound:
+			return static_cast<int32>(EZoneLaneTurnFlags::Straight | EZoneLaneTurnFlags::LeftTurn | EZoneLaneTurnFlags::RightTurn | EZoneLaneTurnFlags::TurnAround);
+		default:
+			return 0;
+		}
+	}
+
+	inline FString GetSingleTurnFlagDisplayName(const int32 TurnFlag)
+	{
+		if ((TurnFlag & static_cast<int32>(EZoneLaneTurnFlags::Straight)) != 0)
+		{
+			return TEXT("直行");
+		}
+		if ((TurnFlag & static_cast<int32>(EZoneLaneTurnFlags::LeftTurn)) != 0)
+		{
+			return TEXT("左转");
+		}
+		if ((TurnFlag & static_cast<int32>(EZoneLaneTurnFlags::RightTurn)) != 0)
+		{
+			return TEXT("右转");
+		}
+		if ((TurnFlag & static_cast<int32>(EZoneLaneTurnFlags::TurnAround)) != 0)
+		{
+			return TEXT("掉头");
+		}
+		return TEXT("禁行");
+	}
+
+	inline FString FormatTurnMaskSummary(const int32 TurnMask)
+	{
+		if (TurnMask == 0)
+		{
+			return TEXT("全红");
+		}
+		const int32 AllMask = static_cast<int32>(
+			EZoneLaneTurnFlags::Straight | EZoneLaneTurnFlags::LeftTurn | EZoneLaneTurnFlags::RightTurn | EZoneLaneTurnFlags::TurnAround);
+		if ((TurnMask & AllMask) == AllMask)
+		{
+			return TEXT("全向");
+		}
+
+		TArray<FString> Parts;
+		if ((TurnMask & static_cast<int32>(EZoneLaneTurnFlags::Straight)) != 0)
+		{
+			Parts.Add(TEXT("直"));
+		}
+		if ((TurnMask & static_cast<int32>(EZoneLaneTurnFlags::LeftTurn)) != 0)
+		{
+			Parts.Add(TEXT("左"));
+		}
+		if ((TurnMask & static_cast<int32>(EZoneLaneTurnFlags::RightTurn)) != 0)
+		{
+			Parts.Add(TEXT("右"));
+		}
+		if ((TurnMask & static_cast<int32>(EZoneLaneTurnFlags::TurnAround)) != 0)
+		{
+			Parts.Add(TEXT("掉"));
+		}
+		return FString::Join(Parts, TEXT(""));
+	}
+}
+
+/** 信号配时预设方案模板（用于一键打底，之后仍可在各相位自由微调） */
+UENUM(BlueprintType)
+enum class ESignalPlanTemplate : uint8
+{
+	Custom UMETA(DisplayName = "自定义相位"),
+	SymmetricTwoPhase UMETA(DisplayName = "对称两相位"),
+	SymmetricThreePhase_GroupA UMETA(DisplayName = "三相位·组A独立左转"),
+	SymmetricThreePhase_GroupB UMETA(DisplayName = "三相位·组B独立左转"),
+	SymmetricFourPhase UMETA(DisplayName = "对称四相位"),
+	SingleSideRoundRobin UMETA(DisplayName = "单边轮放")
+};
+
+/** 单条相位放行流向规则：以路口边下标 + 转向掩码描述，不直接固化底层 LaneIndex，可跨路网重建稳定迁移 */
+USTRUCT(BlueprintType)
+struct TRAFFICSIM_API FSignalPhaseMovementRule
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficLight|Phase", meta = (DisplayName = "路口边下标"))
+	int32 SideIndex = 0;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficLight|Phase", meta = (DisplayName = "放行转向掩码", Bitmask, BitmaskEnum = "/Script/ZoneGraph.EZoneLaneTurnFlags"))
+	int32 AllowedTurnMask = 0;
+};
+
+/** 单个信号相位配置 */
+USTRUCT(BlueprintType)
+struct TRAFFICSIM_API FSignalPhaseConfig
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficLight|Phase", meta = (DisplayName = "相位标识"))
+	FName PhaseId = NAME_None;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficLight|Phase", meta = (DisplayName = "相位显示名称"))
+	FText DisplayName;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficLight|Phase", meta = (DisplayName = "相位说明"))
+	FText Description;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficLight|Phase", meta = (DisplayName = "允许开关独立相位"))
+	bool bCanToggle = false;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficLight|Phase", meta = (DisplayName = "是否启用"))
+	bool bEnabled = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficLight|Phase", meta = (DisplayName = "绿灯时长(秒)", ClampMin = "4.0", ClampMax = "90.0"))
+	float GreenDuration = 20.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficLight|Phase", meta = (DisplayName = "清空期损耗(秒)", ClampMin = "0.0", ClampMax = "10.0"))
+	float ClearanceDuration = 3.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficLight|Phase", meta = (DisplayName = "放行流向规则"))
+	TArray<FSignalPhaseMovementRule> Movements;
+
+	int32 GetSideAllowedTurnMask(const int32 SideIndex) const
+	{
+		for (const FSignalPhaseMovementRule& Rule : Movements)
+		{
+			if (Rule.SideIndex == SideIndex)
+			{
+				return Rule.AllowedTurnMask;
+			}
+		}
+		return 0;
+	}
+
+	void SetSideAllowedTurnMask(const int32 SideIndex, const int32 NewTurnMask)
+	{
+		if (NewTurnMask == 0)
+		{
+			Movements.RemoveAll([SideIndex](const FSignalPhaseMovementRule& Rule)
+			{
+				return Rule.SideIndex == SideIndex;
+			});
+			return;
+		}
+
+		for (FSignalPhaseMovementRule& Rule : Movements)
+		{
+			if (Rule.SideIndex == SideIndex)
+			{
+				Rule.AllowedTurnMask = NewTurnMask;
+				return;
+			}
+		}
+
+		FSignalPhaseMovementRule NewRule;
+		NewRule.SideIndex = SideIndex;
+		NewRule.AllowedTurnMask = NewTurnMask;
+		Movements.Add(NewRule);
+		Movements.Sort([](const FSignalPhaseMovementRule& A, const FSignalPhaseMovementRule& B)
+		{
+			return A.SideIndex < B.SideIndex;
+		});
+	}
+};
+
+/** 单路口信号灯相位方案（支持模板打底与自由流向编辑，含绿波相位差） */
+USTRUCT(BlueprintType)
+struct TRAFFICSIM_API FIntersectionSignalPlan
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficLight|Phase", meta = (DisplayName = "路口Zone下标"))
+	int32 ZoneIndex = INDEX_NONE;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficLight|Phase", meta = (DisplayName = "相位方案模板"))
+	ESignalPlanTemplate Template = ESignalPlanTemplate::SymmetricThreePhase_GroupA;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficLight|Phase", meta = (DisplayName = "绿波相位差(秒)", ClampMin = "-60.0", ClampMax = "60.0"))
+	float CycleOffset = 0.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficLight|Phase", meta = (DisplayName = "相位序列"))
+	TArray<FSignalPhaseConfig> Phases;
+
+	float GetTotalCycleDuration() const
+	{
+		float Total = 0.0f;
+		for (const FSignalPhaseConfig& Phase : Phases)
+		{
+			if (Phase.bEnabled)
+			{
+				Total += FMath::Max(0.0f, Phase.GreenDuration) + FMath::Max(0.0f, Phase.ClearanceDuration);
+			}
+		}
+		return Total;
+	}
+
+	float GetEffectiveGreenDuration() const
+	{
+		float Total = 0.0f;
+		for (const FSignalPhaseConfig& Phase : Phases)
+		{
+			if (Phase.bEnabled)
+			{
+				Total += FMath::Max(0.0f, Phase.GreenDuration);
+			}
+		}
+		return Total;
+	}
+
+	float GetTotalClearanceDuration() const
+	{
+		float Total = 0.0f;
+		for (const FSignalPhaseConfig& Phase : Phases)
+		{
+			if (Phase.bEnabled)
+			{
+				Total += FMath::Max(0.0f, Phase.ClearanceDuration);
+			}
+		}
+		return Total;
+	}
+
+	int32 GetEnabledPhaseCount() const
+	{
+		int32 Count = 0;
+		for (const FSignalPhaseConfig& Phase : Phases)
+		{
+			if (Phase.bEnabled)
+			{
+				++Count;
+			}
+		}
+		return Count;
+	}
+
+	bool operator==(const FIntersectionSignalPlan& Other) const
+	{
+		if (ZoneIndex != Other.ZoneIndex
+			|| Template != Other.Template
+			|| !FMath::IsNearlyEqual(CycleOffset, Other.CycleOffset, 1e-3f)
+			|| Phases.Num() != Other.Phases.Num())
+		{
+			return false;
+		}
+		for (int32 Index = 0; Index < Phases.Num(); ++Index)
+		{
+			const FSignalPhaseConfig& A = Phases[Index];
+			const FSignalPhaseConfig& B = Other.Phases[Index];
+			if (A.PhaseId != B.PhaseId
+				|| A.bCanToggle != B.bCanToggle
+				|| A.bEnabled != B.bEnabled
+				|| !FMath::IsNearlyEqual(A.GreenDuration, B.GreenDuration, 1e-3f)
+				|| !FMath::IsNearlyEqual(A.ClearanceDuration, B.ClearanceDuration, 1e-3f)
+				|| A.Movements.Num() != B.Movements.Num())
+			{
+				return false;
+			}
+			for (int32 RuleIndex = 0; RuleIndex < A.Movements.Num(); ++RuleIndex)
+			{
+				if (A.Movements[RuleIndex].SideIndex != B.Movements[RuleIndex].SideIndex
+					|| A.Movements[RuleIndex].AllowedTurnMask != B.Movements[RuleIndex].AllowedTurnMask)
+				{
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	bool operator!=(const FIntersectionSignalPlan& Other) const
+	{
+		return !(*this == Other);
+	}
+};
+
+/** 某路口边当前实际配置并连通的有效转向摘要 */
+USTRUCT(BlueprintType)
+struct TRAFFICSIM_API FSignalEdgeAvailableTurns
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "路口边下标"))
+	int32 SideIndex = INDEX_NONE;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "实际连通转向掩码"))
+	int32 AvailableTurnMask = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "进口道数量"))
+	int32 IncomingSlotCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "转向路径数量"))
+	int32 TotalLaneCount = 0;
+};
+
+/** 相位内几何冲突描述（软警告，允许应用） */
+USTRUCT(BlueprintType)
+struct TRAFFICSIM_API FSignalPhaseConflictInfo
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "相位下标"))
+	int32 PhaseIndex = INDEX_NONE;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "冲突边A"))
+	int32 SideA = INDEX_NONE;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "冲突转向A"))
+	int32 TurnFlagA = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "冲突边B"))
+	int32 SideB = INDEX_NONE;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "冲突转向B"))
+	int32 TurnFlagB = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "冲突路径A"))
+	int32 LaneIndexA = INDEX_NONE;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "冲突路径B"))
+	int32 LaneIndexB = INDEX_NONE;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "世界交点位置"))
+	FVector WorldIntersectionPoint = FVector::ZeroVector;
+};
+
+/** 混行进口道部分放行阻塞提醒 */
+USTRUCT(BlueprintType)
+struct TRAFFICSIM_API FSignalSharedLaneWarning
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "相位下标"))
+	int32 PhaseIndex = INDEX_NONE;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "路口边下标"))
+	int32 SideIndex = INDEX_NONE;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "进口道槽位下标"))
+	int32 SourceSlotIndex = INDEX_NONE;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "槽位全转向掩码"))
+	int32 SlotAvailableMask = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "相位放行掩码"))
+	int32 PhaseAllowedMask = 0;
+};
+
+/** 全周期未放行的有效转向提醒 */
+USTRUCT(BlueprintType)
+struct TRAFFICSIM_API FSignalUncoveredTurnWarning
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "路口边下标"))
+	int32 SideIndex = INDEX_NONE;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "未放行转向掩码"))
+	int32 UncoveredTurnMask = 0;
+};
+
+/** 信号相位方案综合诊断结果 */
+USTRUCT(BlueprintType)
+struct TRAFFICSIM_API FSignalPlanDiagnostics
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "各边有效转向"))
+	TArray<FSignalEdgeAvailableTurns> AvailableEdges;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "几何冲突列表"))
+	TArray<FSignalPhaseConflictInfo> Conflicts;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "混行阻塞提醒列表"))
+	TArray<FSignalSharedLaneWarning> SharedLaneWarnings;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "全周期漏放提醒列表"))
+	TArray<FSignalUncoveredTurnWarning> UncoveredTurns;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Diagnostics", meta = (DisplayName = "汇总提示文本"))
+	TArray<FText> WarningMessages;
+
+	bool HasConflicts() const { return !Conflicts.IsEmpty(); }
+
+	bool HasPhaseConflict(const int32 PhaseIndex) const
+	{
+		for (const FSignalPhaseConflictInfo& Info : Conflicts)
+		{
+			if (Info.PhaseIndex == PhaseIndex)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool IsEdgeTurnInConflict(const int32 PhaseIndex, const int32 SideIndex, const int32 TurnFlag) const
+	{
+		for (const FSignalPhaseConflictInfo& Info : Conflicts)
+		{
+			if (Info.PhaseIndex != PhaseIndex)
+			{
+				continue;
+			}
+			if ((Info.SideA == SideIndex && (Info.TurnFlagA & TurnFlag) != 0)
+				|| (Info.SideB == SideIndex && (Info.TurnFlagB & TurnFlag) != 0))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void CollectPhaseConflictPoints(const int32 PhaseIndex, TArray<FVector>& OutPoints) const
+	{
+		OutPoints.Reset();
+		for (const FSignalPhaseConflictInfo& Info : Conflicts)
+		{
+			if (Info.PhaseIndex != PhaseIndex)
+			{
+				continue;
+			}
+			bool bDuplicate = false;
+			for (const FVector& Existing : OutPoints)
+			{
+				if (FVector::DistSquared2D(Existing, Info.WorldIntersectionPoint) < FMath::Square(45.0))
+				{
+					bDuplicate = true;
+					break;
+				}
+			}
+			if (!bDuplicate)
+			{
+				OutPoints.Add(Info.WorldIntersectionPoint);
+			}
+		}
+	}
+
+	void CollectPhaseConflictLanes(const int32 PhaseIndex, TArray<int32>& OutLaneIndices) const
+	{
+		OutLaneIndices.Reset();
+		for (const FSignalPhaseConflictInfo& Info : Conflicts)
+		{
+			if (Info.PhaseIndex != PhaseIndex)
+			{
+				continue;
+			}
+			if (Info.LaneIndexA != INDEX_NONE)
+			{
+				OutLaneIndices.AddUnique(Info.LaneIndexA);
+			}
+			if (Info.LaneIndexB != INDEX_NONE)
+			{
+				OutLaneIndices.AddUnique(Info.LaneIndexB);
+			}
+		}
+	}
+};
+
+/** 编辑态 3D 信号灯面片临时预览覆盖 */
+USTRUCT()
+struct TRAFFICSIM_API FSignalPreviewLampOverride
+{
+	GENERATED_BODY()
+
+	bool bActive = false;
+	bool bInClearance = false;
+	TMap<int32, int32> OpenTurnMaskBySide;
+};
+
+/** 绑定到具体 ZoneGraphStorage 的相位放行路径缓存 */
+USTRUCT(BlueprintType)
+struct TRAFFICSIM_API FResolvedSignalPhase
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Phase")
+	FName PhaseId = NAME_None;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Phase")
+	int32 SourcePhaseIndex = INDEX_NONE;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Phase")
+	float GreenDuration = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Phase")
+	float ClearanceDuration = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Phase")
+	TArray<int32> OpenLaneIndices;
+};
+
+/** 路口当前逻辑时刻的信号灯运行快照 */
+USTRUCT(BlueprintType)
+struct TRAFFICSIM_API FIntersectionSignalRuntimeState
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Runtime")
+	int32 ZoneIndex = INDEX_NONE;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Runtime")
+	int32 ActivePhaseIndex = INDEX_NONE;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Runtime")
+	FName ActivePhaseId = NAME_None;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Runtime")
+	bool bInClearance = false;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Runtime")
+	float RemainingSeconds = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Runtime")
+	float TotalCycleSeconds = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficLight|Runtime")
+	bool bValid = false;
 };

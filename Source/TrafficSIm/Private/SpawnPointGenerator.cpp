@@ -1,4 +1,5 @@
 #include "SpawnPointGenerator.h"
+#include "ZoneGraphData.h"
 #include "ZoneGraphSubsystem.h"
 #include "MassSpawnLocationProcessor.h"
 #include "SpawnPointInitProcessor.h"

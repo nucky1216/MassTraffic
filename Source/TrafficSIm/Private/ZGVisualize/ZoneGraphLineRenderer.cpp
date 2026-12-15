@@ -51,17 +51,7 @@ void FZGVisualizeLineRenderer::RebuildNetwork(const FZoneGraphStorage& Storage, 
 		{
 			const FLinearColor BoundaryColor = ResolveColor(Storage, ZoneEntry.ZoneIndex, INDEX_NONE, Settings, TagInfos);
 
-			// 路口用「入口按车道宽度展开」的画法：多边形顶点不动，但每个入口处
-			// 按该入口车道实际铺出来的宽度展开成左右两个边缘点，和相接路段的左右边缘对齐。
-			// 路段仍用普通折线（它的轮廓本来就是按 profile 宽度挤出的）。
-			if (ZoneEntry.bIsIntersection)
-			{
-				DrawIntersectionBoundary(Storage, ZoneEntry.ZoneIndex, BoundaryColor, Settings.BoundaryThickness, ZoneBatchID, Settings);
-			}
-			else
-			{
-				DrawZoneBoundary(Storage, ZoneEntry.ZoneIndex, BoundaryColor, Settings.BoundaryThickness, ZoneBatchID, Settings);
-			}
+			DrawZoneBoundary(Storage, ZoneEntry.ZoneIndex, BoundaryColor, Settings.BoundaryThickness, ZoneBatchID, Settings);
 		}
 
 		if (!bDrawLanes && !bDrawAnchors)
@@ -99,6 +89,7 @@ void FZGVisualizeLineRenderer::RebuildNetwork(const FZoneGraphStorage& Storage, 
 			}
 		}
 	}
+	RefreshBounds();
 }
 
 void FZGVisualizeLineRenderer::SetEdgeHighlighted(const FZoneGraphStorage& Storage, const FZGVisualizeZoneEntry& Zone, const FZGVisualizeEdgeEntry& Edge, const bool bHighlighted, const FZGVisualizeSettings& Settings, TConstArrayView<FZoneGraphTagInfo> TagInfos)
@@ -120,9 +111,10 @@ void FZGVisualizeLineRenderer::SetEdgeHighlighted(const FZoneGraphStorage& Stora
 	{
 		DrawEdgeLanes(Storage, Zone, Edge, bHighlighted, BatchID, Settings, TagInfos);
 	}
+	RefreshBounds();
 }
 
-void FZGVisualizeLineRenderer::SetZoneBoundaryHighlighted(const FZoneGraphStorage& Storage, const int32 ZoneIndex, const bool bHighlighted, const bool bIsIntersection, const FZGVisualizeSettings& Settings, TConstArrayView<FZoneGraphTagInfo> TagInfos)
+void FZGVisualizeLineRenderer::SetZoneBoundaryHighlighted(const FZoneGraphStorage& Storage, const int32 ZoneIndex, const bool bHighlighted, const bool, const FZGVisualizeSettings& Settings, TConstArrayView<FZoneGraphTagInfo> TagInfos)
 {
 	if (LineBatch == nullptr || !Storage.Zones.IsValidIndex(ZoneIndex) || ZoneIndex > FZGVisualizeBatchID::MaxZoneIndex)
 	{
@@ -132,27 +124,15 @@ void FZGVisualizeLineRenderer::SetZoneBoundaryHighlighted(const FZoneGraphStorag
 	const uint32 BatchID = FZGVisualizeBatchID::ForZone(ZoneIndex);
 	LineBatch->ClearBatch(BatchID);
 
-	// 画法必须和 RebuildNetwork 里保持一致，否则取消高亮时轮廓会换个形状。
-	const auto DrawBoundary = [&](const FLinearColor& Color, const float Thickness)
-	{
-		if (bIsIntersection)
-		{
-			DrawIntersectionBoundary(Storage, ZoneIndex, Color, Thickness, BatchID, Settings);
-		}
-		else
-		{
-			DrawZoneBoundary(Storage, ZoneIndex, Color, Thickness, BatchID, Settings);
-		}
-	};
-
 	if (bHighlighted)
 	{
-		DrawBoundary(Settings.HighlightColor, Settings.SelectionThickness);
+		DrawZoneBoundary(Storage, ZoneIndex, Settings.HighlightColor, Settings.SelectionThickness, BatchID, Settings);
 	}
 	else if (Settings.HasLayer(EZGVisualizeLayer::ZoneBoundary))
 	{
-		DrawBoundary(ResolveColor(Storage, ZoneIndex, INDEX_NONE, Settings, TagInfos), Settings.BoundaryThickness);
+		DrawZoneBoundary(Storage, ZoneIndex, ResolveColor(Storage, ZoneIndex, INDEX_NONE, Settings, TagInfos), Settings.BoundaryThickness, BatchID, Settings);
 	}
+	RefreshBounds();
 }
 
 void FZGVisualizeLineRenderer::DrawEdgeLanes(const FZoneGraphStorage& Storage, const FZGVisualizeZoneEntry& Zone, const FZGVisualizeEdgeEntry& Edge, const bool bHighlighted, const uint32 BatchID, const FZGVisualizeSettings& Settings, TConstArrayView<FZoneGraphTagInfo> TagInfos)
@@ -191,178 +171,6 @@ void FZGVisualizeLineRenderer::DrawZoneBoundary(const FZoneGraphStorage& Storage
 	}
 }
 
-void FZGVisualizeLineRenderer::DrawIntersectionBoundary(const FZoneGraphStorage& Storage, const int32 ZoneIndex, const FLinearColor& Color, const float Thickness, const uint32 BatchID, const FZGVisualizeSettings& Settings)
-{
-	if (!Storage.Zones.IsValidIndex(ZoneIndex))
-	{
-		return;
-	}
-
-	const FZoneData& Zone = Storage.Zones[ZoneIndex];
-	const int32 PointCount = Zone.BoundaryPointsEnd - Zone.BoundaryPointsBegin;
-
-	if (PointCount < 3 || !Storage.BoundaryPoints.IsValidIndex(Zone.BoundaryPointsEnd - 1))
-	{
-		// 退化情况交回普通折线，别在这里重复一遍边界检查。
-		DrawZoneBoundary(Storage, ZoneIndex, Color, Thickness, BatchID, Settings);
-		return;
-	}
-
-	// 每个入口的展开宽度：按 FZoneLaneData::StartEntryId 把车道分到各入口，
-	// 每条车道在入口处横跨 [中心 - 宽/2, 中心 + 宽/2]，同一入口取并集。
-	// 宽度直接取 Storage 里的车道数据，所以重建换成新 profile 后这里自动跟上。
-	struct FLaneSpan
-	{
-		FVector Start = FVector::ZeroVector;
-		FVector Tangent = FVector::ForwardVector;
-		double HalfWidth = 0.0;
-	};
-
-	TMap<int32, TArray<FLaneSpan>> LaneSpansByEntry;
-
-	for (int32 LaneIndex = Zone.LanesBegin; LaneIndex < Zone.LanesEnd; ++LaneIndex)
-	{
-		if (!Storage.Lanes.IsValidIndex(LaneIndex))
-		{
-			break;
-		}
-
-		const FZoneLaneData& Lane = Storage.Lanes[LaneIndex];
-		if (!Storage.LanePoints.IsValidIndex(Lane.PointsBegin))
-		{
-			continue;
-		}
-
-		FLaneSpan LaneSpan;
-		LaneSpan.Start = Storage.LanePoints[Lane.PointsBegin];
-		LaneSpan.HalfWidth = Lane.Width * 0.5;
-
-		// 切线用起点与下一点求差；单点车道就保持默认前向，横向轴照样能算。
-		if (Storage.LanePoints.IsValidIndex(Lane.PointsBegin + 1))
-		{
-			const FVector Delta = Storage.LanePoints[Lane.PointsBegin + 1] - LaneSpan.Start;
-			if (!Delta.IsNearlyZero())
-			{
-				LaneSpan.Tangent = Delta.GetSafeNormal();
-			}
-		}
-
-		LaneSpansByEntry.FindOrAdd(Lane.StartEntryId).Add(LaneSpan);
-	}
-
-	struct FEntrySpan
-	{
-		FVector Center = FVector::ZeroVector;   // 入口中心，用来匹配多边形顶点
-		FVector EdgeA = FVector::ZeroVector;
-		FVector EdgeB = FVector::ZeroVector;
-	};
-
-	TArray<FEntrySpan> Spans;
-	Spans.Reserve(LaneSpansByEntry.Num());
-
-	for (const TPair<int32, TArray<FLaneSpan>>& Pair : LaneSpansByEntry)
-	{
-		const TArray<FLaneSpan>& Lanes = Pair.Value;
-		if (Lanes.Num() == 0)
-		{
-			continue;
-		}
-
-		// 横向轴取第一条车道的走向 —— 同一入口的车道朝向一致，差别只在横移。
-		const FVector Right = FVector::CrossProduct(FVector::UpVector, Lanes[0].Tangent).GetSafeNormal();
-		if (Right.IsNearlyZero())
-		{
-			continue;
-		}
-
-		const FVector Origin = Lanes[0].Start;
-		double MinProj = TNumericLimits<double>::Max();
-		double MaxProj = -TNumericLimits<double>::Max();
-
-		for (const FLaneSpan& Lane : Lanes)
-		{
-			const double Proj = FVector::DotProduct(Lane.Start - Origin, Right);
-			MinProj = FMath::Min(MinProj, Proj - Lane.HalfWidth);
-			MaxProj = FMath::Max(MaxProj, Proj + Lane.HalfWidth);
-		}
-
-		if (MinProj > MaxProj)
-		{
-			continue;
-		}
-
-		FEntrySpan& Span = Spans.AddDefaulted_GetRef();
-		Span.Center = Origin + Right * ((MinProj + MaxProj) * 0.5);
-		Span.EdgeA = Origin + Right * MinProj;
-		Span.EdgeB = Origin + Right * MaxProj;
-	}
-
-	// 沿多边形边界走一遍：命中某个入口的顶点换成它的两个边缘点，其余顶点原样保留。
-	// 展开点的先后按「离上一个输出点更近的先」排，否则轮廓会在入口处绕出去再绕回来。
-	constexpr double MatchTolerance = 50.0;   // cm，多边形顶点与车道起点之间的容差
-
-	TArray<bool> SpanUsed;
-	SpanUsed.Init(false, Spans.Num());
-
-	TArray<FVector> Outline;
-	Outline.Reserve(PointCount + Spans.Num() * 2);
-
-	for (int32 Index = Zone.BoundaryPointsBegin; Index < Zone.BoundaryPointsEnd; ++Index)
-	{
-		const FVector& BoundaryPoint = Storage.BoundaryPoints[Index];
-
-		int32 MatchedSpan = INDEX_NONE;
-		double BestDistSq = FMath::Square(MatchTolerance);
-
-		for (int32 SpanIndex = 0; SpanIndex < Spans.Num(); ++SpanIndex)
-		{
-			if (SpanUsed[SpanIndex])
-			{
-				continue;
-			}
-
-			const double DistSq = FVector::DistSquared(BoundaryPoint, Spans[SpanIndex].Center);
-			if (DistSq < BestDistSq)
-			{
-				BestDistSq = DistSq;
-				MatchedSpan = SpanIndex;
-			}
-		}
-
-		if (MatchedSpan == INDEX_NONE)
-		{
-			Outline.Add(BoundaryPoint);
-			continue;
-		}
-
-		SpanUsed[MatchedSpan] = true;
-
-		const FEntrySpan& Span = Spans[MatchedSpan];
-		// 取拷贝：下面 Add 会让数组重新分配，引用会悬空。
-		const FVector Reference = Outline.Num() > 0 ? Outline.Last() : Span.Center;
-
-		if (FVector::DistSquared(Span.EdgeA, Reference) <= FVector::DistSquared(Span.EdgeB, Reference))
-		{
-			Outline.Add(Span.EdgeA);
-			Outline.Add(Span.EdgeB);
-		}
-		else
-		{
-			Outline.Add(Span.EdgeB);
-			Outline.Add(Span.EdgeA);
-		}
-	}
-
-	if (Outline.Num() < 2)
-	{
-		return;
-	}
-
-	for (int32 Index = 0; Index < Outline.Num(); ++Index)
-	{
-		DrawSegment(Outline[Index], Outline[(Index + 1) % Outline.Num()], Color, Thickness, BatchID, Settings);
-	}
-}
 
 void FZGVisualizeLineRenderer::DrawLanePolyline(const FZoneGraphStorage& Storage, const int32 LaneIndex, const FLinearColor& Color, const float Thickness, const uint32 BatchID, const FZGVisualizeSettings& Settings)
 {
@@ -395,6 +203,106 @@ void FZGVisualizeLineRenderer::DrawLanePolyline(const FZoneGraphStorage& Storage
 		const FVector MidEnd = Storage.LanePoints[Lane.PointsBegin + MidIndex];
 
 		DrawArrowHead(MidEnd, MidEnd - MidStart, Color, Thickness, BatchID, Settings);
+	}
+}
+
+void FZGVisualizeLineRenderer::DrawLanePolylineWithArrows(
+	const FZoneGraphStorage& Storage,
+	const int32 LaneIndex,
+	const FLinearColor& Color,
+	const float Thickness,
+	const uint32 BatchID,
+	const FZGVisualizeSettings& Settings,
+	const bool bDoubleArrows)
+{
+	if (!Storage.Lanes.IsValidIndex(LaneIndex))
+	{
+		return;
+	}
+
+	const FZoneLaneData& Lane = Storage.Lanes[LaneIndex];
+	const int32 Count = Lane.PointsEnd - Lane.PointsBegin;
+	if (Count < 2 || !Storage.LanePoints.IsValidIndex(Lane.PointsEnd - 1))
+	{
+		return;
+	}
+
+	FVector Previous = Storage.LanePoints[Lane.PointsBegin];
+	for (int32 Index = 1; Index < Count; ++Index)
+	{
+		const FVector Current = Storage.LanePoints[Lane.PointsBegin + Index];
+		DrawSegment(Previous, Current, Color, Thickness, BatchID, Settings);
+		Previous = Current;
+	}
+
+	if (Settings.bDrawLaneArrows)
+	{
+		if (bDoubleArrows && Count >= 4)
+		{
+			const int32 Idx1 = FMath::Clamp(Count / 3, 1, Count - 1);
+			const int32 Idx2 = FMath::Clamp((Count * 2) / 3, 1, Count - 1);
+			DrawArrowHead(
+				Storage.LanePoints[Lane.PointsBegin + Idx1],
+				Storage.LanePoints[Lane.PointsBegin + Idx1] - Storage.LanePoints[Lane.PointsBegin + Idx1 - 1],
+				Color, Thickness, BatchID, Settings);
+			if (Idx2 != Idx1)
+			{
+				DrawArrowHead(
+					Storage.LanePoints[Lane.PointsBegin + Idx2],
+					Storage.LanePoints[Lane.PointsBegin + Idx2] - Storage.LanePoints[Lane.PointsBegin + Idx2 - 1],
+					Color, Thickness, BatchID, Settings);
+			}
+		}
+		else
+		{
+			const int32 MidIndex = Count / 2;
+			const FVector MidStart = Storage.LanePoints[Lane.PointsBegin + MidIndex - 1];
+			const FVector MidEnd = Storage.LanePoints[Lane.PointsBegin + MidIndex];
+			DrawArrowHead(MidEnd, MidEnd - MidStart, Color, Thickness, BatchID, Settings);
+		}
+	}
+}
+
+void FZGVisualizeLineRenderer::DrawStopBar(
+	const FVector& Start,
+	const FVector& End,
+	const FLinearColor& Color,
+	const float Thickness,
+	const uint32 BatchID,
+	const FZGVisualizeSettings& Settings)
+{
+	DrawSegment(Start, End, Color, Thickness, BatchID, Settings);
+}
+
+void FZGVisualizeLineRenderer::DrawConflictMarker(
+	const FVector& WorldPos,
+	const float Radius,
+	const FLinearColor& Color,
+	const float Thickness,
+	const uint32 BatchID,
+	const FZGVisualizeSettings& Settings)
+{
+	const float SafeRadius = FMath::Max(Radius, 10.0f);
+	const float CrossExtent = SafeRadius * 0.72f;
+	// 居中 X 叉线
+	DrawSegment(
+		WorldPos + FVector(-CrossExtent, -CrossExtent, 0.0),
+		WorldPos + FVector(CrossExtent, CrossExtent, 0.0),
+		Color, Thickness, BatchID, Settings);
+	DrawSegment(
+		WorldPos + FVector(-CrossExtent, CrossExtent, 0.0),
+		WorldPos + FVector(CrossExtent, -CrossExtent, 0.0),
+		Color, Thickness, BatchID, Settings);
+
+	// 外围八边形警示环
+	constexpr int32 RingSides = 8;
+	for (int32 i = 0; i < RingSides; ++i)
+	{
+		const float Angle0 = (2.0f * PI * i) / RingSides;
+		const float Angle1 = (2.0f * PI * (i + 1)) / RingSides;
+		const FVector P0 = WorldPos + FVector(FMath::Cos(Angle0) * SafeRadius, FMath::Sin(Angle0) * SafeRadius, 0.0);
+		const FVector P1 = WorldPos + FVector(FMath::Cos(Angle1) * SafeRadius, FMath::Sin(Angle1) * SafeRadius, 0.0);
+		DrawSegment(P0, P1, Color, Thickness * 0.75f, BatchID, Settings);
 	}
 }
 
@@ -484,4 +392,14 @@ void FZGVisualizeLineRenderer::ClearIssuedBatches()
 	}
 
 	IssuedBatchIDs.Reset();
+	RefreshBounds();
+}
+
+void FZGVisualizeLineRenderer::RefreshBounds()
+{
+	if (LineBatch != nullptr)
+	{
+		LineBatch->UpdateBounds();
+		LineBatch->MarkRenderTransformDirty();
+	}
 }

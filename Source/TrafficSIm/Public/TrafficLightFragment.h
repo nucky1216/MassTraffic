@@ -7,9 +7,9 @@
 UENUM()
 enum class ETrafficLightState : uint8
 {
-	Red =0,    // ���
-	Green=1,  // �̵�
-	Yellow=2  // �Ƶ�
+	Red =0,    // 红灯
+	Green=1,  // 绿灯
+	Yellow=2  // 黄灯
 };
 /**
  * Fragment to represent traffic light state for vehicles.
@@ -18,11 +18,11 @@ USTRUCT()
 struct TRAFFICSIM_API FTrafficLightFragment : public FMassFragment
 {
 	GENERATED_BODY()
-	/** ��ǰ��ͨ��״̬ */
+	/** 当前交通灯状态 */
 	UPROPERTY(EditAnywhere, Category = "Traffic Light")
 	ETrafficSignalType LightState = ETrafficSignalType::StraightAndRight; // 0: Red, 1: Green, 2: Yellow
 
-	UPROPERTY(EditAnywhere, Category="Traffic Light",meta=(ToolTip="0�̵�ʱ�䣬1�Ƶ�ʱ��"))
+	UPROPERTY(EditAnywhere, Category="Traffic Light",meta=(ToolTip="0绿灯时间，1黄灯时间"))
 	TMap<ETrafficSignalType, float> LightDurations = {
 		{ETrafficSignalType::StraightAndRight,10.f},
 		{ETrafficSignalType::Left,5.f}
@@ -44,4 +44,17 @@ struct TRAFFICSIM_API FTrafficLightFragment : public FMassFragment
 	TArray<FName> CtlRoadIDs;
 	TArray<TTuple<FName, double, double>> PhaseList;
 	FName CurrentPhase=TEXT("None");
+
+	/** 是否使用基于预设合法相位库的确定性周期控制 */
+	bool bUseSignalPlan = false;
+
+	UPROPERTY(EditAnywhere, Category = "Traffic Light")
+	FIntersectionSignalPlan ActiveSignalPlan;
+
+	UPROPERTY(Transient)
+	TArray<FResolvedSignalPhase> ResolvedPhases;
+
+	int32 ActivePlanPhaseIndex = INDEX_NONE;
+	bool bActivePlanInClearance = false;
+	uint64 AppliedPlanRevision = 0;
 };

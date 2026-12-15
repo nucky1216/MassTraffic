@@ -1,0 +1,984 @@
+#include "RoadProceduralGen/RoadProceduralGeneratorActor.h"
+
+#include "Components/SceneComponent.h"
+#include "Components/SplineMeshComponent.h"
+#include "DrawDebugHelpers.h"
+#include "Engine/World.h"
+#include "EngineUtils.h"
+#include "HAL/IConsoleManager.h"
+#include "Misc/ScopeLock.h"
+#include "ProceduralMeshComponent.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
+#include "RoadProceduralGen/RoadGraphTopologyExtractor.h"
+#include "RoadProceduralGen/RoadMarkingCPDDriver.h"
+#include "RoadProceduralGen/RoadProceduralStyleDataAsset.h"
+#include "TrafficLightSubsystem.h"
+#include "ZGVisualize/ZoneGraphDrawActor.h"
+#include "ZoneGraphData.h"
+#if WITH_EDITOR
+#include "ZoneGraphBuilder.h"
+#include "ZoneGraphDelegates.h"
+#include "ZoneGraphSubsystem.h"
+#endif
+
+static TAutoConsoleVariable<int32> CVarRoadProceduralEnable(
+	TEXT("r.Traffic.RoadProcedural.Enable"),
+	1,
+	TEXT("程序化道路生成总开关 (1=启用, 0=禁用)"),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarRoadProceduralDebugAnchors(
+	TEXT("r.Traffic.RoadProcedural.DebugAnchors"),
+	0,
+	TEXT("是否绘制路段槽位与路口边锚点辅助调试标记 (0=关, 1=开)"),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarRoadProceduralHeatmapOverlay(
+	TEXT("r.Traffic.RoadProcedural.HeatmapOverlay"),
+	0,
+	TEXT("观察态等待热力图叠加模式 (0=关闭, 1=开启)"),
+	ECVF_Default);
+
+ARoadProceduralGeneratorActor::ARoadProceduralGeneratorActor()
+{
+	PrimaryActorTick.bCanEverTick = false;
+
+	ProceduralRoot = CreateDefaultSubobject<USceneComponent>(TEXT("ProceduralRoot"));
+	SetRootComponent(ProceduralRoot);
+}
+
+void ARoadProceduralGeneratorActor::BeginPlay()
+{
+	Super::BeginPlay();
+
+	ResolveSceneReferences();
+	BindDrawActorDelegates();
+
+	if (UWorld* World = GetWorld())
+	{
+		if (UTrafficLightSubsystem* LightSub = World->GetSubsystem<UTrafficLightSubsystem>())
+		{
+			if (!SignalStateChangedHandle.IsValid())
+			{
+				SignalStateChangedHandle = LightSub->OnIntersectionSignalStateChanged.AddUObject(
+					this,
+					&ARoadProceduralGeneratorActor::HandleIntersectionSignalStateChanged);
+			}
+		}
+	}
+
+	if (bRebuildOnBeginPlay && CVarRoadProceduralEnable.GetValueOnGameThread() != 0)
+	{
+		RebuildProceduralRoads();
+	}
+}
+
+void ARoadProceduralGeneratorActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	if (SignalStateChangedHandle.IsValid())
+	{
+		if (UWorld* World = GetWorld())
+		{
+			if (UTrafficLightSubsystem* LightSub = World->GetSubsystem<UTrafficLightSubsystem>())
+			{
+				LightSub->OnIntersectionSignalStateChanged.Remove(SignalStateChangedHandle);
+			}
+		}
+		SignalStateChangedHandle.Reset();
+	}
+	UnbindDrawActorDelegates();
+#if WITH_EDITOR
+	UnbindEditorZoneGraphDelegates();
+#endif
+	Super::EndPlay(EndPlayReason);
+}
+
+void ARoadProceduralGeneratorActor::OnConstruction(const FTransform& Transform)
+{
+	Super::OnConstruction(Transform);
+#if WITH_EDITOR
+	RefreshEditorPreviewIfAllowed();
+#endif
+}
+
+void ARoadProceduralGeneratorActor::PostRegisterAllComponents()
+{
+	Super::PostRegisterAllComponents();
+#if WITH_EDITOR
+	BindEditorZoneGraphDelegates();
+	RefreshEditorPreviewIfAllowed();
+#endif
+}
+
+void ARoadProceduralGeneratorActor::BeginDestroy()
+{
+#if WITH_EDITOR
+	UnbindEditorZoneGraphDelegates();
+#endif
+	Super::BeginDestroy();
+}
+
+#if WITH_EDITOR
+void ARoadProceduralGeneratorActor::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
+{
+	Super::PostEditChangeProperty(PropertyChangedEvent);
+	RefreshEditorPreviewIfAllowed();
+}
+
+void ARoadProceduralGeneratorActor::BindEditorZoneGraphDelegates()
+{
+	UWorld* World = GetWorld();
+	if (!World || World->IsGameWorld() || HasAnyFlags(RF_ClassDefaultObject) || IsTemplate())
+	{
+		return;
+	}
+	if (!EditorZoneGraphBuildHandle.IsValid())
+	{
+		EditorZoneGraphBuildHandle = UE::ZoneGraphDelegates::OnZoneGraphDataBuildDone.AddUObject(
+			this,
+			&ARoadProceduralGeneratorActor::HandleEditorZoneGraphBuildDone);
+	}
+}
+
+void ARoadProceduralGeneratorActor::UnbindEditorZoneGraphDelegates()
+{
+	if (EditorZoneGraphBuildHandle.IsValid())
+	{
+		UE::ZoneGraphDelegates::OnZoneGraphDataBuildDone.Remove(EditorZoneGraphBuildHandle);
+		EditorZoneGraphBuildHandle.Reset();
+	}
+}
+
+void ARoadProceduralGeneratorActor::HandleEditorZoneGraphBuildDone(const FZoneGraphBuildData& BuildData)
+{
+	RefreshEditorPreviewIfAllowed();
+}
+
+void ARoadProceduralGeneratorActor::RefreshEditorPreviewIfAllowed()
+{
+	UWorld* World = GetWorld();
+	if (!World || World->IsGameWorld() || HasAnyFlags(RF_ClassDefaultObject) || IsTemplate() || bIsRebuildingProcedural)
+	{
+		return;
+	}
+
+	if (bPreviewInEditor && CVarRoadProceduralEnable.GetValueOnGameThread() != 0)
+	{
+		RebuildProceduralRoads();
+	}
+	else
+	{
+		ClearProceduralRoads();
+	}
+}
+#endif
+
+void ARoadProceduralGeneratorActor::ResolveSceneReferences()
+{
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	if (!StyleDataAsset)
+	{
+		StyleDataAsset = LoadObject<URoadProceduralStyleDataAsset>(
+			nullptr,
+			TEXT("/Game/Blender2UE/RoadProcedural/DA_RoadProceduralStyle_CN.DA_RoadProceduralStyle_CN"));
+	}
+
+	if (!LinkedDrawActor)
+	{
+		for (TActorIterator<AZoneGraphDrawActor> It(World); It; ++It)
+		{
+			LinkedDrawActor = *It;
+			break;
+		}
+	}
+
+	if (!TargetZoneGraphData)
+	{
+		for (TActorIterator<AZoneGraphData> It(World); It; ++It)
+		{
+			TargetZoneGraphData = *It;
+			break;
+		}
+	}
+}
+
+void ARoadProceduralGeneratorActor::BindDrawActorDelegates()
+{
+	if (!bDelegatesBound && LinkedDrawActor)
+	{
+		LinkedDrawActor->OnEditDraftChanged.AddDynamic(this, &ARoadProceduralGeneratorActor::HandleDrawActorDraftChanged);
+		LinkedDrawActor->OnRebuildFinished.AddDynamic(this, &ARoadProceduralGeneratorActor::HandleDrawActorRebuildFinished);
+		LinkedDrawActor->OnSelectionChanged.AddDynamic(this, &ARoadProceduralGeneratorActor::HandleDrawActorSelectionChanged);
+		bDelegatesBound = true;
+	}
+
+	if (!bPhaseDelegateBound && GetWorld())
+	{
+		if (URoadTrafficEditSubsystem* EditSubsystem = GetWorld()->GetSubsystem<URoadTrafficEditSubsystem>())
+		{
+			EditSubsystem->OnPhaseChanged.AddDynamic(this, &ARoadProceduralGeneratorActor::HandleRoadEditPhaseChanged);
+			bPhaseDelegateBound = true;
+		}
+	}
+}
+
+void ARoadProceduralGeneratorActor::UnbindDrawActorDelegates()
+{
+	if (bDelegatesBound && LinkedDrawActor)
+	{
+		LinkedDrawActor->OnEditDraftChanged.RemoveDynamic(this, &ARoadProceduralGeneratorActor::HandleDrawActorDraftChanged);
+		LinkedDrawActor->OnRebuildFinished.RemoveDynamic(this, &ARoadProceduralGeneratorActor::HandleDrawActorRebuildFinished);
+		LinkedDrawActor->OnSelectionChanged.RemoveDynamic(this, &ARoadProceduralGeneratorActor::HandleDrawActorSelectionChanged);
+	}
+	bDelegatesBound = false;
+
+	if (bPhaseDelegateBound && GetWorld())
+	{
+		if (URoadTrafficEditSubsystem* EditSubsystem = GetWorld()->GetSubsystem<URoadTrafficEditSubsystem>())
+		{
+			EditSubsystem->OnPhaseChanged.RemoveDynamic(this, &ARoadProceduralGeneratorActor::HandleRoadEditPhaseChanged);
+		}
+	}
+	bPhaseDelegateBound = false;
+}
+
+bool ARoadProceduralGeneratorActor::RebuildProceduralRoads()
+{
+	if (bIsRebuildingProcedural || CVarRoadProceduralEnable.GetValueOnGameThread() == 0)
+	{
+		return false;
+	}
+	TGuardValue<bool> ReentryGuard(bIsRebuildingProcedural, true);
+
+	ResolveSceneReferences();
+
+	TArray<FZoneShapeSnapshot> SnapshotCopy;
+	if (bPreferDraftSnapshots && LinkedDrawActor && LinkedDrawActor->HasPendingZoneGraphEdits())
+	{
+		TConstArrayView<FZoneShapeSnapshot> DraftView = LinkedDrawActor->GetActiveOrDraftSnapshots(true);
+		SnapshotCopy.Append(DraftView.GetData(), DraftView.Num());
+	}
+	else if (TargetZoneGraphData)
+	{
+#if WITH_EDITOR
+		if (UWorld* World = GetWorld(); World && !World->IsGameWorld())
+		{
+			bool bNeedsEditorBake = false;
+			{
+				FScopeLock Lock(&TargetZoneGraphData->GetStorageLock());
+				bNeedsEditorBake = TargetZoneGraphData->GetShapeSnapshots().IsEmpty();
+			}
+			if (bNeedsEditorBake)
+			{
+				if (UZoneGraphSubsystem* ZGSub = World->GetSubsystem<UZoneGraphSubsystem>())
+				{
+					ZGSub->GetBuilder().BuildAll({ TargetZoneGraphData.Get() }, true);
+				}
+			}
+		}
+#endif
+		// 在局部锁内深拷贝只读快照后立即释锁，严禁跨几何构建阶段持有 StorageLock
+		FScopeLock Lock(&TargetZoneGraphData->GetStorageLock());
+		SnapshotCopy = TargetZoneGraphData->GetShapeSnapshots();
+	}
+	else if (LinkedDrawActor)
+	{
+		TConstArrayView<FZoneShapeSnapshot> ActiveView = LinkedDrawActor->GetActiveOrDraftSnapshots(false);
+		SnapshotCopy.Append(ActiveView.GetData(), ActiveView.Num());
+	}
+
+	if (SnapshotCopy.IsEmpty())
+	{
+		UE_LOG(LogRoadProceduralGen, Warning, TEXT("RebuildProceduralRoads: 未找到可用的 FZoneShapeSnapshot。"));
+		return false;
+	}
+
+	return RebuildFromSnapshots(SnapshotCopy);
+}
+
+bool ARoadProceduralGeneratorActor::RebuildFromSnapshotArray(const TArray<FZoneShapeSnapshot>& Snapshots)
+{
+	return RebuildFromSnapshots(Snapshots);
+}
+
+bool ARoadProceduralGeneratorActor::RebuildFromSnapshots(TConstArrayView<FZoneShapeSnapshot> Snapshots)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(RoadProcedural_BuildBaseGeometry);
+
+	if (CVarRoadProceduralEnable.GetValueOnGameThread() == 0)
+	{
+		return false;
+	}
+
+	if (!StyleDataAsset)
+	{
+		UE_LOG(LogRoadProceduralGen, Error, TEXT("RebuildFromSnapshots: StyleDataAsset 未配置，中止构建。"));
+		return false;
+	}
+
+	ClearProceduralRoads();
+
+	if (Snapshots.GetData() != CachedWorkingSnapshots.GetData())
+	{
+		CachedWorkingSnapshots.Reset(Snapshots.Num());
+		CachedWorkingSnapshots.Append(Snapshots.GetData(), Snapshots.Num());
+	}
+
+	FRoadGraphTopologyExtractor::ExtractTopology(
+		Snapshots,
+		StyleDataAsset->LayoutParams,
+		ExtractedSegments,
+		ExtractedIntersections,
+		LinkGroupRegistry);
+
+	BuiltSegments.Reserve(ExtractedSegments.Num());
+
+	const bool bUseHeatmap = bGlobalWaitHeatmapEnabled || (CVarRoadProceduralHeatmapOverlay.GetValueOnGameThread() != 0);
+	for (const FRoadSegmentTopology& Segment : ExtractedSegments)
+	{
+		FRoadMarkingCPDValues BaseCPD;
+		const FRoadSegmentSpecialMasks* Masks = SegmentSpecialMasks.Find(Segment.SnapshotIndex);
+		const int32 BusBits = Masks ? Masks->BusLaneBits : 0;
+		const int32 VarBits = Masks ? Masks->VariableLaneBits : 0;
+		const float HighlightAlpha = (Segment.SnapshotIndex == ActiveHighlightedSplineSnapIdx) ? 1.0f : 0.0f;
+		const float SegHeat = bUseHeatmap ? FMath::Clamp(SegmentWaitHeatmapValues.FindRef(Segment.SnapshotIndex), 0.0f, 1.0f) : 0.0f;
+		FRoadMarkingCPDDriver::ComputeSegmentCPD(Segment, BusBits, VarBits, HighlightAlpha, SegHeat, BaseCPD);
+
+		const bool* TrussOverridePtr = BridgeTrussOverrideBySplineSnap.Find(Segment.SnapshotIndex);
+		const bool bForceBridgeTruss = (TrussOverridePtr != nullptr) && *TrussOverridePtr;
+
+		FRoadSegmentBuiltComponents& BuiltRec = BuiltSegments.AddDefaulted_GetRef();
+		FRoadBaseMeshBuilder::BuildSegmentBase(
+			this,
+			ProceduralRoot,
+			Segment,
+			StyleDataAsset.Get(),
+			BaseCPD,
+			BuiltRec,
+			GeneratedComponents,
+			LastBaseMeshStats,
+			bForceBridgeTruss);
+
+		SplineSnapToBuiltIndex.Add(Segment.SnapshotIndex, BuiltSegments.Num() - 1);
+	}
+
+	for (const FIntersectionPolygonTopology& Intersection : ExtractedIntersections)
+	{
+		FRoadBaseMeshBuilder::BuildIntersectionDeck(
+			this,
+			ProceduralRoot,
+			Intersection,
+			StyleDataAsset.Get(),
+			GeneratedComponents);
+	}
+
+	// L3a 路面标符 + L3b 中国国标设施装配
+	FRoadSurfaceMarkingISMBuilder::EnsureComponents(this, ProceduralRoot, StyleDataAsset.Get(), MarkingISMSet, GeneratedComponents);
+	FCNRoadFacilityAssembler::EnsureComponents(this, ProceduralRoot, StyleDataAsset.Get(), FacilityISMSet, GeneratedComponents);
+
+	FRoadSurfaceMarkingISMBuilder::RebuildMarkings(
+		Snapshots,
+		ExtractedSegments,
+		ExtractedIntersections,
+		StyleDataAsset.Get(),
+		SegmentSpecialMasks,
+		CurrentVisualMode,
+		SelectedPolyZoneIndex,
+		SelectedEdgeIndex,
+		LinkedDrawActor.Get(),
+		TargetZoneGraphData.Get(),
+		MarkingISMSet,
+		LastMarkingStats);
+
+	FCNRoadFacilityAssembler::RebuildFacilities(
+		Snapshots,
+		ExtractedSegments,
+		ExtractedIntersections,
+		StyleDataAsset.Get(),
+		SegmentSpecialMasks,
+		FacilityISMSet,
+		LastFacilityStats,
+		SignalBindings);
+
+	// L4 两层确定性 Seed 沿路建筑与街景拼装
+	RebuildRoadsideDistrict();
+
+	ApplyDrawActorLineConvergence(StyleDataAsset->LayoutParams.bConvergeDrawActorLines);
+
+	if (CVarRoadProceduralDebugAnchors.GetValueOnGameThread() != 0 && GetWorld())
+	{
+		for (const FIntersectionPolygonTopology& Intersection : ExtractedIntersections)
+		{
+			for (const FIntersectionEdgeAnchor& Edge : Intersection.Edges)
+			{
+				DrawDebugDirectionalArrow(
+					GetWorld(),
+					Edge.CenterPos + FVector(0, 0, 30.0f),
+					Edge.CenterPos + Edge.IntoPolyForward * 260.0f + FVector(0, 0, 30.0f),
+					45.0f,
+					FColor::Cyan,
+					false,
+					10.0f,
+					0,
+					4.0f);
+			}
+		}
+	}
+
+	UE_LOG(LogRoadProceduralGen, Log,
+		TEXT("程序化道路构建完成: %d 路段, %d 路口, 箭头=%d(警示=%d), 斑马线=%d, 护栏=%d, 门架=%d, 信号灯=%d, L4建筑=%d(路灯=%d,树=%d)。"),
+		ExtractedSegments.Num(),
+		ExtractedIntersections.Num(),
+		LastMarkingStats.TurnArrowCount,
+		LastMarkingStats.WarningTurnArrowCount,
+		LastMarkingStats.CrosswalkBarCount,
+		LastFacilityStats.MedianFenceCount,
+		LastFacilityStats.GantryGroupCount,
+		LastFacilityStats.SignalHeadCount,
+		LastDistrictStats.BuildingCount,
+		LastDistrictStats.StreetLampCount,
+		LastDistrictStats.StreetTreeCount);
+
+	return true;
+}
+
+void ARoadProceduralGeneratorActor::RandomizeDistrictSeed()
+{
+	DistrictSeed = FMath::RandRange(100000, 9999999);
+	Modify();
+	if (ExtractedSegments.Num() > 0)
+	{
+		RebuildRoadsideDistrict();
+	}
+	else
+	{
+		RebuildProceduralRoads();
+	}
+}
+
+bool ARoadProceduralGeneratorActor::RebuildRoadsideDistrict()
+{
+	if (!bEnableRoadsideDistrict || !StyleDataAsset || ExtractedSegments.IsEmpty())
+	{
+		DistrictISMSet.ClearAllInstances();
+		LastDistrictStats = FRoadsideDistrictStats();
+		return false;
+	}
+
+	TArray<FRoadExclusionBox> ExclusionBoxes;
+	TArray<FRoadSightlineKeepOutZone> SightlineZones;
+	ExportSpatialExclusionZones(ExclusionBoxes, SightlineZones);
+
+	FRoadsideDistrictBuildConfig Config;
+	Config.DistrictSeed = DistrictSeed;
+	Config.DistrictTheme = DistrictTheme;
+	Config.MaxBuildingFloors = MaxBuildingFloors;
+	Config.LotOverrides = &LotOverrides;
+	Config.bEnableBuildings = true;
+	Config.bEnableStreetFurniture = bEnableDistrictStreetFurniture;
+
+	FRoadsideDistrictAssembler::RebuildDistrict(
+		this,
+		ProceduralRoot,
+		ExtractedSegments,
+		ExtractedIntersections,
+		StyleDataAsset.Get(),
+		SegmentSpecialMasks,
+		ExclusionBoxes,
+		SightlineZones,
+		Config,
+		DistrictISMSet,
+		GeneratedComponents,
+		LastDistrictStats);
+
+	return true;
+}
+
+bool ARoadProceduralGeneratorActor::SyncMarkingsAndFacilitiesFromSnapshots(TConstArrayView<FZoneShapeSnapshot> Snapshots)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(RoadProcedural_SyncAllFromSnapshots);
+
+	if (CVarRoadProceduralEnable.GetValueOnGameThread() == 0 || !StyleDataAsset)
+	{
+		return false;
+	}
+
+	if (ExtractedSegments.Num() == 0)
+	{
+		return RebuildFromSnapshots(Snapshots);
+	}
+
+	if (Snapshots.GetData() != CachedWorkingSnapshots.GetData())
+	{
+		CachedWorkingSnapshots.Reset(Snapshots.Num());
+		CachedWorkingSnapshots.Append(Snapshots.GetData(), Snapshots.Num());
+	}
+
+	// 重算路段 effective lane profile 与路口边投影（不销毁/不重建 L1 SplineMesh 和 ProcMesh）
+	TArray<FRoadSegmentTopology> UpdatedSegments;
+	TArray<FIntersectionPolygonTopology> UpdatedIntersections;
+	FRoadLinkGroupRegistry UpdatedRegistry;
+	FRoadGraphTopologyExtractor::ExtractTopology(
+		Snapshots,
+		StyleDataAsset->LayoutParams,
+		UpdatedSegments,
+		UpdatedIntersections,
+		UpdatedRegistry);
+
+	ExtractedSegments = MoveTemp(UpdatedSegments);
+	ExtractedIntersections = MoveTemp(UpdatedIntersections);
+	LinkGroupRegistry = MoveTemp(UpdatedRegistry);
+
+	const bool bUseHeatmap = bGlobalWaitHeatmapEnabled || (CVarRoadProceduralHeatmapOverlay.GetValueOnGameThread() != 0);
+	for (const FRoadSegmentTopology& Seg : ExtractedSegments)
+	{
+		const float HighlightAlpha = (Seg.SnapshotIndex == ActiveHighlightedSplineSnapIdx) ? 1.0f : 0.0f;
+		const float SegHeat = bUseHeatmap ? FMath::Clamp(SegmentWaitHeatmapValues.FindRef(Seg.SnapshotIndex), 0.0f, 1.0f) : 0.0f;
+		RefreshSegmentCPD(Seg.SnapshotIndex, HighlightAlpha, SegHeat);
+	}
+
+	FRoadSurfaceMarkingISMBuilder::EnsureComponents(this, ProceduralRoot, StyleDataAsset.Get(), MarkingISMSet, GeneratedComponents);
+	FCNRoadFacilityAssembler::EnsureComponents(this, ProceduralRoot, StyleDataAsset.Get(), FacilityISMSet, GeneratedComponents);
+
+	FRoadSurfaceMarkingISMBuilder::RebuildMarkings(
+		Snapshots,
+		ExtractedSegments,
+		ExtractedIntersections,
+		StyleDataAsset.Get(),
+		SegmentSpecialMasks,
+		CurrentVisualMode,
+		SelectedPolyZoneIndex,
+		SelectedEdgeIndex,
+		LinkedDrawActor.Get(),
+		TargetZoneGraphData.Get(),
+		MarkingISMSet,
+		LastMarkingStats);
+
+	FCNRoadFacilityAssembler::RebuildFacilities(
+		Snapshots,
+		ExtractedSegments,
+		ExtractedIntersections,
+		StyleDataAsset.Get(),
+		SegmentSpecialMasks,
+		FacilityISMSet,
+		LastFacilityStats,
+		SignalBindings);
+
+	return true;
+}
+
+void ARoadProceduralGeneratorActor::ClearProceduralRoads()
+{
+	MarkingISMSet.ResetPointers();
+	FacilityISMSet.ResetPointers();
+	DistrictISMSet.ResetPointers();
+
+	for (UActorComponent* Comp : GeneratedComponents)
+	{
+		if (IsValid(Comp))
+		{
+			RemoveInstanceComponent(Comp);
+			Comp->DestroyComponent();
+		}
+	}
+
+	if (IsValid(ProceduralRoot))
+	{
+		TArray<USceneComponent*> ResidualChildren;
+		ProceduralRoot->GetChildrenComponents(true, ResidualChildren);
+		for (USceneComponent* Child : ResidualChildren)
+		{
+			if (IsValid(Child) && Child != ProceduralRoot)
+			{
+				RemoveInstanceComponent(Child);
+				Child->DestroyComponent();
+			}
+		}
+	}
+
+	GeneratedComponents.Reset();
+	BuiltSegments.Reset();
+	SplineSnapToBuiltIndex.Reset();
+	ExtractedSegments.Reset();
+	ExtractedIntersections.Reset();
+	LinkGroupRegistry.Reset();
+	SignalBindings.Reset();
+	CachedWorkingSnapshots.Reset();
+	LastBaseMeshStats = FRoadBaseMeshStats();
+	LastMarkingStats = FRoadSurfaceMarkingStats();
+	LastFacilityStats = FCNRoadFacilityStats();
+	LastDistrictStats = FRoadsideDistrictStats();
+}
+
+bool ARoadProceduralGeneratorActor::RefreshSegmentCPD(
+	const int32 SplineSnapshotIndex,
+	const float DraftHighlightAlpha,
+	const float WaitHeatmapIntensity)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(RoadProcedural_SyncLinkGroupDraft);
+
+	const int32* BuiltIdxPtr = SplineSnapToBuiltIndex.Find(SplineSnapshotIndex);
+	if (!BuiltIdxPtr || !BuiltSegments.IsValidIndex(*BuiltIdxPtr))
+	{
+		return false;
+	}
+
+	const FRoadSegmentTopology* FoundTopology = nullptr;
+	for (const FRoadSegmentTopology& Seg : ExtractedSegments)
+	{
+		if (Seg.SnapshotIndex == SplineSnapshotIndex)
+		{
+			FoundTopology = &Seg;
+			break;
+		}
+	}
+	if (!FoundTopology)
+	{
+		return false;
+	}
+
+	const FRoadSegmentSpecialMasks* Masks = SegmentSpecialMasks.Find(SplineSnapshotIndex);
+	const int32 BusBits = Masks ? Masks->BusLaneBits : 0;
+	const int32 VarBits = Masks ? Masks->VariableLaneBits : 0;
+
+	FRoadMarkingCPDValues BaseCPD;
+	FRoadMarkingCPDDriver::ComputeSegmentCPD(*FoundTopology, BusBits, VarBits, DraftHighlightAlpha, WaitHeatmapIntensity, BaseCPD);
+
+	FRoadSegmentBuiltComponents& BuiltSeg = BuiltSegments[*BuiltIdxPtr];
+	for (int32 i = 0; i < BuiltSeg.AsphaltSplineMeshes.Num(); ++i)
+	{
+		if (USplineMeshComponent* MeshComp = BuiltSeg.AsphaltSplineMeshes[i].Get())
+		{
+			const float StartArc = BuiltSeg.ChunkStartArcsM.IsValidIndex(i) ? BuiltSeg.ChunkStartArcsM[i] : 0.0f;
+			const float ChunkLen = BuiltSeg.ChunkLengthsM.IsValidIndex(i) ? BuiltSeg.ChunkLengthsM[i] : FoundTopology->TotalLengthM;
+			FRoadMarkingCPDDriver::ApplyToSplineMeshChunk(MeshComp, BaseCPD, StartArc, ChunkLen);
+		}
+	}
+
+	return true;
+}
+
+bool ARoadProceduralGeneratorActor::SetSegmentSpecialLaneMasks(
+	const int32 SplineSnapshotIndex,
+	const int32 BusLaneBits,
+	const int32 VariableLaneBits)
+{
+	FRoadSegmentSpecialMasks& Masks = SegmentSpecialMasks.FindOrAdd(SplineSnapshotIndex);
+	Masks.BusLaneBits = BusLaneBits;
+	Masks.VariableLaneBits = VariableLaneBits;
+
+	if (CachedWorkingSnapshots.Num() > 0)
+	{
+		TArray<FZoneShapeSnapshot> SnapshotCopy = CachedWorkingSnapshots;
+		return SyncMarkingsAndFacilitiesFromSnapshots(SnapshotCopy);
+	}
+	return RefreshSegmentCPD(SplineSnapshotIndex, 0.0f, 0.0f);
+}
+
+void ARoadProceduralGeneratorActor::ApplyDrawActorLineConvergence(const bool bConverge)
+{
+	if (IsValid(LinkedDrawActor.Get()))
+	{
+		LinkedDrawActor->SetLayerEnabled(EZGVisualizeLayer::IntersectionOnly, bConverge);
+	}
+}
+
+void ARoadProceduralGeneratorActor::SetVisualMode(const ERoadProceduralVisualMode NewMode)
+{
+	CurrentVisualMode = NewMode;
+	FRoadSurfaceMarkingISMBuilder::UpdateVisualModeVisibility(MarkingISMSet, CurrentVisualMode);
+}
+
+int32 ARoadProceduralGeneratorActor::SyncTrafficLightVisualStates()
+{
+	const UWorld* World = GetWorld();
+	const UTrafficLightSubsystem* LightSub = World ? World->GetSubsystem<UTrafficLightSubsystem>() : nullptr;
+	return FCNRoadFacilityAssembler::SyncTrafficLightVisualStates(LightSub, FacilityISMSet, SignalBindings);
+}
+
+void ARoadProceduralGeneratorActor::HandleIntersectionSignalStateChanged(int32 /*ZoneIndex*/)
+{
+	SyncTrafficLightVisualStates();
+}
+
+void ARoadProceduralGeneratorActor::SetGlobalWaitHeatmapEnabled(const bool bEnabled)
+{
+	bGlobalWaitHeatmapEnabled = bEnabled;
+	const bool bActive = bGlobalWaitHeatmapEnabled || (CVarRoadProceduralHeatmapOverlay.GetValueOnGameThread() != 0);
+	for (const FRoadSegmentTopology& Seg : ExtractedSegments)
+	{
+		const float HighlightAlpha = (Seg.SnapshotIndex == ActiveHighlightedSplineSnapIdx) ? 1.0f : 0.0f;
+		const float SegHeat = bActive ? FMath::Clamp(SegmentWaitHeatmapValues.FindRef(Seg.SnapshotIndex), 0.0f, 1.0f) : 0.0f;
+		RefreshSegmentCPD(Seg.SnapshotIndex, HighlightAlpha, SegHeat);
+	}
+}
+
+void ARoadProceduralGeneratorActor::UpdateSegmentWaitHeatmaps(const TMap<int32, float>& WaitIntensityBySplineSnap)
+{
+	const bool bActive = bGlobalWaitHeatmapEnabled || (CVarRoadProceduralHeatmapOverlay.GetValueOnGameThread() != 0);
+	for (const TPair<int32, float>& Pair : WaitIntensityBySplineSnap)
+	{
+		const float ClampedHeat = FMath::Clamp(Pair.Value, 0.0f, 1.0f);
+		SegmentWaitHeatmapValues.Add(Pair.Key, ClampedHeat);
+		if (bActive)
+		{
+			const float HighlightAlpha = (Pair.Key == ActiveHighlightedSplineSnapIdx) ? 1.0f : 0.0f;
+			RefreshSegmentCPD(Pair.Key, HighlightAlpha, ClampedHeat);
+		}
+	}
+}
+
+bool ARoadProceduralGeneratorActor::SetSegmentBridgeTrussOverride(const int32 SplineSnapshotIndex, const bool bEnableTruss)
+{
+	BridgeTrussOverrideBySplineSnap.Add(SplineSnapshotIndex, bEnableTruss);
+	if (CachedWorkingSnapshots.Num() > 0)
+	{
+		TArray<FZoneShapeSnapshot> SnapshotCopy = CachedWorkingSnapshots;
+		return RebuildFromSnapshots(SnapshotCopy);
+	}
+	return RebuildProceduralRoads();
+}
+
+void ARoadProceduralGeneratorActor::ExportSpatialExclusionZones(
+	TArray<FRoadExclusionBox>& OutExclusionBoxes,
+	TArray<FRoadSightlineKeepOutZone>& OutSightlineZones,
+	const float ExtraSideMarginCm,
+	const float SightlineKeepOutRadiusCm) const
+{
+	OutExclusionBoxes.Reset();
+	OutSightlineZones.Reset();
+
+	const float SidewalkAllowanceCm = StyleDataAsset
+		? (StyleDataAsset->LayoutParams.CurbWidthCm + StyleDataAsset->LayoutParams.SidewalkWidthCm)
+		: 220.0f;
+	const float StopSetbackCm = StyleDataAsset ? StyleDataAsset->LayoutParams.StopLineSetbackCm : 350.0f;
+
+	for (const FRoadSegmentTopology& Seg : ExtractedSegments)
+	{
+		if (Seg.Samples.IsEmpty())
+		{
+			continue;
+		}
+		FBox Bounds(ForceInit);
+		for (const FRoadSplineSample& Sample : Seg.Samples)
+		{
+			Bounds += Sample.WorldPos;
+		}
+		const float PadXY = Seg.TotalWidthCm * 0.5f + ExtraSideMarginCm + (Seg.bIsElevated ? 60.0f : SidewalkAllowanceCm);
+		Bounds = Bounds.ExpandBy(FVector(PadXY, PadXY, 0.0f));
+		Bounds.Min.Z -= 100.0f;
+		Bounds.Max.Z += 700.0f;
+
+		FRoadExclusionBox& Box = OutExclusionBoxes.AddDefaulted_GetRef();
+		Box.SegmentSnapshotIndex = Seg.SnapshotIndex;
+		Box.WorldBounds = Bounds;
+		Box.Center = Bounds.GetCenter();
+		Box.Extent = Bounds.GetExtent();
+		Box.bIsElevated = Seg.bIsElevated;
+	}
+
+	for (const FIntersectionPolygonTopology& Poly : ExtractedIntersections)
+	{
+		FBox PolyBounds(ForceInit);
+		for (const FVector& Pt : Poly.BoundaryPolygonWorld)
+		{
+			PolyBounds += Pt;
+		}
+		if (!PolyBounds.IsValid)
+		{
+			PolyBounds = FBox(Poly.CenterPos - FVector(300.0f), Poly.CenterPos + FVector(300.0f));
+		}
+		PolyBounds = PolyBounds.ExpandBy(FVector(ExtraSideMarginCm, ExtraSideMarginCm, 0.0f));
+		PolyBounds.Min.Z = Poly.BaseZ - 100.0f;
+		PolyBounds.Max.Z = Poly.BaseZ + 700.0f;
+
+		FRoadExclusionBox& PolyBox = OutExclusionBoxes.AddDefaulted_GetRef();
+		PolyBox.IntersectionSnapshotIndex = Poly.SnapshotIndex;
+		PolyBox.WorldBounds = PolyBounds;
+		PolyBox.Center = PolyBounds.GetCenter();
+		PolyBox.Extent = PolyBounds.GetExtent();
+
+		for (const FIntersectionEdgeAnchor& Edge : Poly.Edges)
+		{
+			const FVector StopPos = Edge.CenterPos - Edge.IntoPolyForward * StopSetbackCm;
+			FRoadSightlineKeepOutZone& KeepOut = OutSightlineZones.AddDefaulted_GetRef();
+			KeepOut.IntersectionZoneIndex = Poly.ZoneIndex;
+			KeepOut.EntryId = Edge.EntryId;
+			KeepOut.StopLineCenter = StopPos;
+			KeepOut.LookForward = Edge.IntoPolyForward;
+			KeepOut.KeepOutRadiusCm = SightlineKeepOutRadiusCm;
+			KeepOut.KeepOutBounds = FBox(
+				StopPos - FVector(SightlineKeepOutRadiusCm, SightlineKeepOutRadiusCm, 100.0f),
+				StopPos + FVector(SightlineKeepOutRadiusCm, SightlineKeepOutRadiusCm, 750.0f));
+		}
+	}
+}
+
+bool ARoadProceduralGeneratorActor::IsWorldPointClearForBuilding(const FVector& WorldPoint, const float BuildingRadiusCm) const
+{
+	TArray<FRoadExclusionBox> Boxes;
+	TArray<FRoadSightlineKeepOutZone> SightZones;
+	ExportSpatialExclusionZones(Boxes, SightZones);
+
+	const float ClampedRadius = FMath::Max(0.0f, BuildingRadiusCm);
+	for (const FRoadExclusionBox& Box : Boxes)
+	{
+		const FBox ExpandedXY = Box.WorldBounds.ExpandBy(FVector(ClampedRadius, ClampedRadius, 0.0f));
+		if (ExpandedXY.IsInsideXY(WorldPoint))
+		{
+			return false;
+		}
+	}
+
+	for (const FRoadSightlineKeepOutZone& SightZone : SightZones)
+	{
+		if (FVector::Dist2D(WorldPoint, SightZone.StopLineCenter) < (SightZone.KeepOutRadiusCm + ClampedRadius))
+		{
+			return false;
+		}
+	}
+
+	return true;
+}
+
+int32 ARoadProceduralGeneratorActor::GetBuiltSplineMeshCount() const
+{
+	int32 Count = 0;
+	for (const UActorComponent* Comp : GeneratedComponents)
+	{
+		if (Comp && Comp->IsA<USplineMeshComponent>())
+		{
+			++Count;
+		}
+	}
+	return Count;
+}
+
+int32 ARoadProceduralGeneratorActor::GetBuiltProcMeshCount() const
+{
+	int32 Count = 0;
+	for (const UActorComponent* Comp : GeneratedComponents)
+	{
+		if (Comp && Comp->IsA<UProceduralMeshComponent>())
+		{
+			++Count;
+		}
+	}
+	return Count;
+}
+
+void ARoadProceduralGeneratorActor::HandleDrawActorDraftChanged()
+{
+	if (!LinkedDrawActor || !StyleDataAsset)
+	{
+		return;
+	}
+
+	if (LinkedDrawActor->HasPendingZoneGraphEdits())
+	{
+		CurrentVisualMode = ERoadProceduralVisualMode::DraftEditing;
+		TConstArrayView<FZoneShapeSnapshot> DraftSnapshots = LinkedDrawActor->GetActiveOrDraftSnapshots(true);
+		if (DraftSnapshots.Num() > 0)
+		{
+			SyncMarkingsAndFacilitiesFromSnapshots(DraftSnapshots);
+		}
+	}
+	else
+	{
+		CurrentVisualMode = ERoadProceduralVisualMode::RuntimeReadOnly;
+		TConstArrayView<FZoneShapeSnapshot> ActiveSnapshots = LinkedDrawActor->GetActiveOrDraftSnapshots(false);
+		if (ActiveSnapshots.Num() > 0)
+		{
+			SyncMarkingsAndFacilitiesFromSnapshots(ActiveSnapshots);
+		}
+	}
+}
+
+void ARoadProceduralGeneratorActor::HandleDrawActorRebuildFinished(const bool bSuccess, const FString& Error)
+{
+	if (bSuccess)
+	{
+		ActiveHighlightedSplineSnapIdx = INDEX_NONE;
+		SelectedPolyZoneIndex = INDEX_NONE;
+		SelectedEdgeIndex = INDEX_NONE;
+		CurrentVisualMode = ERoadProceduralVisualMode::RuntimeReadOnly;
+		RebuildProceduralRoads();
+	}
+}
+
+void ARoadProceduralGeneratorActor::HandleDrawActorSelectionChanged(const int32 ZoneIndex, const int32 EdgeIndex)
+{
+	SelectedPolyZoneIndex = ZoneIndex;
+	SelectedEdgeIndex = EdgeIndex;
+
+	const int32 PrevHighlighted = ActiveHighlightedSplineSnapIdx;
+	ActiveHighlightedSplineSnapIdx = INDEX_NONE;
+
+	if (ZoneIndex != INDEX_NONE && EdgeIndex != INDEX_NONE)
+	{
+		for (const FIntersectionPolygonTopology& Poly : ExtractedIntersections)
+		{
+			if (Poly.ZoneIndex == ZoneIndex)
+			{
+				ActiveHighlightedSplineSnapIdx = LinkGroupRegistry.FindSplineForPolygonEdge(Poly.SnapshotIndex, EdgeIndex);
+				break;
+			}
+		}
+	}
+
+	if (PrevHighlighted != INDEX_NONE && PrevHighlighted != ActiveHighlightedSplineSnapIdx)
+	{
+		RefreshSegmentCPD(PrevHighlighted, 0.0f, 0.0f);
+	}
+	if (ActiveHighlightedSplineSnapIdx != INDEX_NONE)
+	{
+		RefreshSegmentCPD(ActiveHighlightedSplineSnapIdx, 1.0f, 0.0f);
+	}
+
+	if (CachedWorkingSnapshots.Num() > 0 && StyleDataAsset)
+	{
+		FRoadSurfaceMarkingISMBuilder::RebuildMarkings(
+			CachedWorkingSnapshots,
+			ExtractedSegments,
+			ExtractedIntersections,
+			StyleDataAsset.Get(),
+			SegmentSpecialMasks,
+			CurrentVisualMode,
+			SelectedPolyZoneIndex,
+			SelectedEdgeIndex,
+			LinkedDrawActor.Get(),
+			TargetZoneGraphData.Get(),
+			MarkingISMSet,
+			LastMarkingStats);
+	}
+}
+
+void ARoadProceduralGeneratorActor::HandleRoadEditPhaseChanged(const ERoadTrafficEditPhase NewPhase, const FString& Error)
+{
+	switch (NewPhase)
+	{
+	case ERoadTrafficEditPhase::DraftEditing:
+	case ERoadTrafficEditPhase::Preparing:
+		SetVisualMode(ERoadProceduralVisualMode::DraftEditing);
+		if (LinkedDrawActor && LinkedDrawActor->HasPendingZoneGraphEdits())
+		{
+			TConstArrayView<FZoneShapeSnapshot> DraftSnaps = LinkedDrawActor->GetActiveOrDraftSnapshots(true);
+			if (DraftSnaps.Num() > 0)
+			{
+				SyncMarkingsAndFacilitiesFromSnapshots(DraftSnaps);
+			}
+		}
+		break;
+
+	case ERoadTrafficEditPhase::Unmanaged:
+	default:
+		SetVisualMode(ERoadProceduralVisualMode::RuntimeReadOnly);
+		SyncTrafficLightVisualStates();
+		break;
+	}
+}

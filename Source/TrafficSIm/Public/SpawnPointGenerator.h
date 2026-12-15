@@ -7,6 +7,8 @@
 #include "MassSpawner.h"
 #include "SpawnPointGenerator.generated.h"
 
+class AZoneGraphData;
+
 /**
  * 
  */
