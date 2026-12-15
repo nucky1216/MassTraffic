@@ -214,6 +214,7 @@ void ARoadProceduralGeneratorActor::BindDrawActorDelegates()
 		LinkedDrawActor->OnEditDraftChanged.AddDynamic(this, &ARoadProceduralGeneratorActor::HandleDrawActorDraftChanged);
 		LinkedDrawActor->OnRebuildFinished.AddDynamic(this, &ARoadProceduralGeneratorActor::HandleDrawActorRebuildFinished);
 		LinkedDrawActor->OnSelectionChanged.AddDynamic(this, &ARoadProceduralGeneratorActor::HandleDrawActorSelectionChanged);
+		LinkedDrawActor->OnSignalFocusedEdgeChanged.AddDynamic(this, &ARoadProceduralGeneratorActor::HandleDrawActorSignalFocusedEdgeChanged);
 		bDelegatesBound = true;
 	}
 
@@ -234,6 +235,7 @@ void ARoadProceduralGeneratorActor::UnbindDrawActorDelegates()
 		LinkedDrawActor->OnEditDraftChanged.RemoveDynamic(this, &ARoadProceduralGeneratorActor::HandleDrawActorDraftChanged);
 		LinkedDrawActor->OnRebuildFinished.RemoveDynamic(this, &ARoadProceduralGeneratorActor::HandleDrawActorRebuildFinished);
 		LinkedDrawActor->OnSelectionChanged.RemoveDynamic(this, &ARoadProceduralGeneratorActor::HandleDrawActorSelectionChanged);
+		LinkedDrawActor->OnSignalFocusedEdgeChanged.RemoveDynamic(this, &ARoadProceduralGeneratorActor::HandleDrawActorSignalFocusedEdgeChanged);
 	}
 	bDelegatesBound = false;
 
@@ -537,7 +539,7 @@ bool ARoadProceduralGeneratorActor::SyncMarkingsAndFacilitiesFromSnapshots(TCons
 	const bool bUseHeatmap = bGlobalWaitHeatmapEnabled || (CVarRoadProceduralHeatmapOverlay.GetValueOnGameThread() != 0);
 	for (const FRoadSegmentTopology& Seg : ExtractedSegments)
 	{
-		const float HighlightAlpha = (Seg.SnapshotIndex == ActiveHighlightedSplineSnapIdx) ? 1.0f : 0.0f;
+		const float HighlightAlpha = ResolveSegmentHighlightMode(Seg.SnapshotIndex);
 		const float SegHeat = bUseHeatmap ? FMath::Clamp(SegmentWaitHeatmapValues.FindRef(Seg.SnapshotIndex), 0.0f, 1.0f) : 0.0f;
 		RefreshSegmentCPD(Seg.SnapshotIndex, HighlightAlpha, SegHeat);
 	}
@@ -604,6 +606,8 @@ void ARoadProceduralGeneratorActor::ClearProceduralRoads()
 	GeneratedComponents.Reset();
 	BuiltSegments.Reset();
 	SplineSnapToBuiltIndex.Reset();
+	SignalFocusedSplineSnapIdx = INDEX_NONE;
+	SignalFocusedHighlightMode = 0.0f;
 	ExtractedSegments.Reset();
 	ExtractedIntersections.Reset();
 	LinkGroupRegistry.Reset();
@@ -712,7 +716,7 @@ void ARoadProceduralGeneratorActor::SetGlobalWaitHeatmapEnabled(const bool bEnab
 	const bool bActive = bGlobalWaitHeatmapEnabled || (CVarRoadProceduralHeatmapOverlay.GetValueOnGameThread() != 0);
 	for (const FRoadSegmentTopology& Seg : ExtractedSegments)
 	{
-		const float HighlightAlpha = (Seg.SnapshotIndex == ActiveHighlightedSplineSnapIdx) ? 1.0f : 0.0f;
+		const float HighlightAlpha = ResolveSegmentHighlightMode(Seg.SnapshotIndex);
 		const float SegHeat = bActive ? FMath::Clamp(SegmentWaitHeatmapValues.FindRef(Seg.SnapshotIndex), 0.0f, 1.0f) : 0.0f;
 		RefreshSegmentCPD(Seg.SnapshotIndex, HighlightAlpha, SegHeat);
 	}
@@ -727,7 +731,7 @@ void ARoadProceduralGeneratorActor::UpdateSegmentWaitHeatmaps(const TMap<int32, 
 		SegmentWaitHeatmapValues.Add(Pair.Key, ClampedHeat);
 		if (bActive)
 		{
-			const float HighlightAlpha = (Pair.Key == ActiveHighlightedSplineSnapIdx) ? 1.0f : 0.0f;
+			const float HighlightAlpha = ResolveSegmentHighlightMode(Pair.Key);
 			RefreshSegmentCPD(Pair.Key, HighlightAlpha, ClampedHeat);
 		}
 	}
@@ -904,11 +908,30 @@ void ARoadProceduralGeneratorActor::HandleDrawActorRebuildFinished(const bool bS
 	if (bSuccess)
 	{
 		ActiveHighlightedSplineSnapIdx = INDEX_NONE;
+		SignalFocusedSplineSnapIdx = INDEX_NONE;
+		SignalFocusedHighlightMode = 0.0f;
 		SelectedPolyZoneIndex = INDEX_NONE;
 		SelectedEdgeIndex = INDEX_NONE;
 		CurrentVisualMode = ERoadProceduralVisualMode::RuntimeReadOnly;
 		RebuildProceduralRoads();
 	}
+}
+
+float ARoadProceduralGeneratorActor::ResolveSegmentHighlightMode(const int32 SplineSnapshotIndex) const
+{
+	if (SplineSnapshotIndex == INDEX_NONE)
+	{
+		return 0.0f;
+	}
+	if (SplineSnapshotIndex == SignalFocusedSplineSnapIdx && SignalFocusedHighlightMode > 1.5f)
+	{
+		return SignalFocusedHighlightMode;
+	}
+	if (SplineSnapshotIndex == ActiveHighlightedSplineSnapIdx)
+	{
+		return 1.0f;
+	}
+	return 0.0f;
 }
 
 void ARoadProceduralGeneratorActor::HandleDrawActorSelectionChanged(const int32 ZoneIndex, const int32 EdgeIndex)
@@ -931,13 +954,16 @@ void ARoadProceduralGeneratorActor::HandleDrawActorSelectionChanged(const int32 
 		}
 	}
 
+	const bool bUseHeatmap = bGlobalWaitHeatmapEnabled || (CVarRoadProceduralHeatmapOverlay.GetValueOnGameThread() != 0);
 	if (PrevHighlighted != INDEX_NONE && PrevHighlighted != ActiveHighlightedSplineSnapIdx)
 	{
-		RefreshSegmentCPD(PrevHighlighted, 0.0f, 0.0f);
+		const float PrevHeat = bUseHeatmap ? FMath::Clamp(SegmentWaitHeatmapValues.FindRef(PrevHighlighted), 0.0f, 1.0f) : 0.0f;
+		RefreshSegmentCPD(PrevHighlighted, ResolveSegmentHighlightMode(PrevHighlighted), PrevHeat);
 	}
 	if (ActiveHighlightedSplineSnapIdx != INDEX_NONE)
 	{
-		RefreshSegmentCPD(ActiveHighlightedSplineSnapIdx, 1.0f, 0.0f);
+		const float CurHeat = bUseHeatmap ? FMath::Clamp(SegmentWaitHeatmapValues.FindRef(ActiveHighlightedSplineSnapIdx), 0.0f, 1.0f) : 0.0f;
+		RefreshSegmentCPD(ActiveHighlightedSplineSnapIdx, ResolveSegmentHighlightMode(ActiveHighlightedSplineSnapIdx), CurHeat);
 	}
 
 	if (CachedWorkingSnapshots.Num() > 0 && StyleDataAsset)
@@ -955,6 +981,57 @@ void ARoadProceduralGeneratorActor::HandleDrawActorSelectionChanged(const int32 
 			TargetZoneGraphData.Get(),
 			MarkingISMSet,
 			LastMarkingStats);
+	}
+}
+
+void ARoadProceduralGeneratorActor::HandleDrawActorSignalFocusedEdgeChanged(const int32 ZoneIndex, const int32 EdgeIndex)
+{
+	const int32 PrevSignalSnap = SignalFocusedSplineSnapIdx;
+	SignalFocusedSplineSnapIdx = INDEX_NONE;
+	SignalFocusedHighlightMode = 0.0f;
+
+	if (ZoneIndex != INDEX_NONE && EdgeIndex != INDEX_NONE)
+	{
+		for (const FIntersectionPolygonTopology& Poly : ExtractedIntersections)
+		{
+			if (Poly.ZoneIndex == ZoneIndex)
+			{
+				const int32 CandidateSplineSnap = LinkGroupRegistry.FindSplineForPolygonEdge(Poly.SnapshotIndex, EdgeIndex);
+				if (CandidateSplineSnap != INDEX_NONE)
+				{
+					for (const FRoadSegmentTopology& Seg : ExtractedSegments)
+					{
+						if (Seg.SnapshotIndex == CandidateSplineSnap)
+						{
+							if (Seg.StartPolygonSnapIdx == Poly.SnapshotIndex && Seg.StartEntryId == EdgeIndex)
+							{
+								SignalFocusedSplineSnapIdx = CandidateSplineSnap;
+								SignalFocusedHighlightMode = 2.0f;
+							}
+							else if (Seg.EndPolygonSnapIdx == Poly.SnapshotIndex && Seg.EndEntryId == EdgeIndex)
+							{
+								SignalFocusedSplineSnapIdx = CandidateSplineSnap;
+								SignalFocusedHighlightMode = 3.0f;
+							}
+							break;
+						}
+					}
+				}
+				break;
+			}
+		}
+	}
+
+	const bool bUseHeatmap = bGlobalWaitHeatmapEnabled || (CVarRoadProceduralHeatmapOverlay.GetValueOnGameThread() != 0);
+	if (PrevSignalSnap != INDEX_NONE && PrevSignalSnap != SignalFocusedSplineSnapIdx)
+	{
+		const float PrevHeat = bUseHeatmap ? FMath::Clamp(SegmentWaitHeatmapValues.FindRef(PrevSignalSnap), 0.0f, 1.0f) : 0.0f;
+		RefreshSegmentCPD(PrevSignalSnap, ResolveSegmentHighlightMode(PrevSignalSnap), PrevHeat);
+	}
+	if (SignalFocusedSplineSnapIdx != INDEX_NONE)
+	{
+		const float CurHeat = bUseHeatmap ? FMath::Clamp(SegmentWaitHeatmapValues.FindRef(SignalFocusedSplineSnapIdx), 0.0f, 1.0f) : 0.0f;
+		RefreshSegmentCPD(SignalFocusedSplineSnapIdx, ResolveSegmentHighlightMode(SignalFocusedSplineSnapIdx), CurHeat);
 	}
 }
 

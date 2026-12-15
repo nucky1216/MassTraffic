@@ -185,6 +185,11 @@ private:
 	void HandleDrawActorSelectionChanged(int32 ZoneIndex, int32 EdgeIndex);
 
 	UFUNCTION()
+	void HandleDrawActorSignalFocusedEdgeChanged(int32 ZoneIndex, int32 EdgeIndex);
+
+	float ResolveSegmentHighlightMode(int32 SplineSnapshotIndex) const;
+
+	UFUNCTION()
 	void HandleRoadEditPhaseChanged(ERoadTrafficEditPhase NewPhase, const FString& Error);
 
 	void HandleIntersectionSignalStateChanged(int32 ZoneIndex);
@@ -217,6 +222,8 @@ private:
 	int32 SelectedPolyZoneIndex = INDEX_NONE;
 	int32 SelectedEdgeIndex = INDEX_NONE;
 	int32 ActiveHighlightedSplineSnapIdx = INDEX_NONE;
+	int32 SignalFocusedSplineSnapIdx = INDEX_NONE;
+	float SignalFocusedHighlightMode = 0.0f;
 	bool bGlobalWaitHeatmapEnabled = false;
 	bool bDelegatesBound = false;
 	bool bPhaseDelegateBound = false;

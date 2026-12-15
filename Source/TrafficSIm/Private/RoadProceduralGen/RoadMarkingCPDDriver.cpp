@@ -186,7 +186,7 @@ void FRoadMarkingCPDDriver::ComputeSegmentCPD(
 	OutCPD.Values[FRoadMarkingCPDValues::CPD_SegmentLengthM] = Segment.TotalLengthM;
 	OutCPD.Values[FRoadMarkingCPDValues::CPD_SolidLaneBoundaryBits] = 0.0f;
 	OutCPD.Values[FRoadMarkingCPDValues::CPD_SpecialBusLaneBits] = static_cast<float>(SpecialBusLaneBits);
-	OutCPD.Values[FRoadMarkingCPDValues::CPD_DraftHighlightAlpha] = FMath::Clamp(DraftHighlightAlpha, 0.0f, 1.0f);
+	OutCPD.Values[FRoadMarkingCPDValues::CPD_DraftHighlightAlpha] = FMath::Clamp(DraftHighlightAlpha, 0.0f, 3.0f);
 	OutCPD.Values[FRoadMarkingCPDValues::CPD_WaitHeatmapIntensity] = FMath::Clamp(WaitHeatmapIntensity, 0.0f, 1.0f);
 	OutCPD.Values[FRoadMarkingCPDValues::CPD_VariableLaneBits] = static_cast<float>(VariableLaneBits);
 	OutCPD.Values[FRoadMarkingCPDValues::CPD_ChunkStartArcM] = 0.0f;

@@ -1704,20 +1704,15 @@ bool AZoneGraphDrawActor::SetSignalPreviewState(
 	PreviewRenderer.Initialize(SignalPreviewLineBatch);
 	const uint32 BatchID = FZGVisualizeBatchID::ForZone(ZoneIndex);
 
-	// 1. 放行通行轨迹（清除了满屏红线，仅画当前相位真正放行的绿色轨迹）
+	// 1. 放行通行轨迹（仅绘制绿色通行轨迹，冲突仅在几何交点显示 3D 警示标，不再叠加红线）
+	(void)ConflictGreenLanes;
 	if (!bInClearance)
 	{
 		FZGVisualizeSettings GreenSettings = DrawSettings;
 		GreenSettings.bDrawLaneArrows = true;
 		GreenSettings.WorldZOffset += 14.0f;
 
-		FZGVisualizeSettings ConflictOverlaySettings = DrawSettings;
-		ConflictOverlaySettings.bDrawLaneArrows = true;
-		ConflictOverlaySettings.WorldZOffset += 18.0f;
-
-		const TSet<int32> ConflictLaneSet(ConflictGreenLanes);
 		const FLinearColor SafeGreenColor(0.06f, 0.89f, 0.50f, 1.0f);
-		const FLinearColor ConflictAccentColor(1.0f, 0.36f, 0.16f, 1.0f);
 
 		for (const int32 LaneIndex : GreenLanes)
 		{
@@ -1726,10 +1721,6 @@ bool AZoneGraphDrawActor::SetSignalPreviewState(
 				continue;
 			}
 			PreviewRenderer.DrawLanePolylineWithArrows(*DrawStorage, LaneIndex, SafeGreenColor, 8.5f, BatchID, GreenSettings, true);
-			if (ConflictLaneSet.Contains(LaneIndex))
-			{
-				PreviewRenderer.DrawLanePolylineWithArrows(*DrawStorage, LaneIndex, ConflictAccentColor, 4.5f, BatchID, ConflictOverlaySettings, false);
-			}
 		}
 
 		// 2. 冲突路径几何交点 3D 警示环 (X 交叉标)
@@ -1819,7 +1810,8 @@ bool AZoneGraphDrawActor::SetSignalFocusedEdge(const int32 ZoneIndex, const int3
 {
 	if (SignalFocusedZoneIndex == ZoneIndex
 		&& SignalFocusedEdgeIndex == EdgeIndex
-		&& ((IsValid(SignalFocusedEdgeGridMesh) && SignalFocusedEdgeGridMesh->GetNumSections() > 0)
+		&& (OnSignalFocusedEdgeChanged.IsBound()
+			|| (IsValid(SignalFocusedEdgeGridMesh) && SignalFocusedEdgeGridMesh->GetNumSections() > 0)
 			|| (IsValid(SignalFocusedEdgeLineBatch) && !SignalFocusedEdgeLineBatch->BatchedLines.IsEmpty())))
 	{
 		return true;
@@ -1830,6 +1822,15 @@ bool AZoneGraphDrawActor::SetSignalFocusedEdge(const int32 ZoneIndex, const int3
 	if (GetWorld() == nullptr || RootComponent == nullptr || ZoneIndex < 0 || EdgeIndex < 0)
 	{
 		return false;
+	}
+
+	if (OnSignalFocusedEdgeChanged.IsBound())
+	{
+		SignalFocusedZoneIndex = ZoneIndex;
+		SignalFocusedEdgeIndex = EdgeIndex;
+		SyncEdgeMarkerSelection();
+		OnSignalFocusedEdgeChanged.Broadcast(ZoneIndex, EdgeIndex);
+		return true;
 	}
 
 	FZoneGraphStorage CandidateStorage;
@@ -1849,7 +1850,7 @@ bool AZoneGraphDrawActor::SetSignalFocusedEdge(const int32 ZoneIndex, const int3
 		return false;
 	}
 
-	// 将全息绿色网格贴合投射到停止线后方的入口车道上（躲开斑马线：-360cm .. -1460cm），Z 抬高 +5.5cm 避免 Z-Fighting
+	// 无程序化道路生成器时的降级路面网格（转换到 Actor 局部坐标避免世界偏移叠加）
 	const FVector ZLift(0.0, 0.0, 5.5);
 	const FVector FrontOffset = -InwardFwd * 360.0 + ZLift;
 	const FVector BackOffset = -InwardFwd * 1460.0 + ZLift;
@@ -1857,6 +1858,7 @@ bool AZoneGraphDrawActor::SetSignalFocusedEdge(const int32 ZoneIndex, const int3
 	const FVector FrontRight = BarEnd + FrontOffset;
 	const FVector BackLeft = BarStart + BackOffset;
 	const FVector BackRight = BarEnd + BackOffset;
+	const FTransform& ActorXform = GetActorTransform();
 
 	bool bBuiltGridMesh = false;
 	if (UMaterialInterface* GridBaseMat = LoadObject<UMaterialInterface>(
@@ -1885,8 +1887,9 @@ bool AZoneGraphDrawActor::SetSignalFocusedEdge(const int32 ZoneIndex, const int3
 			Colors.Reserve((Cols + 1) * (Rows + 1));
 			Tangents.Reserve((Cols + 1) * (Rows + 1));
 
-			const FVector UAxis = (FrontRight - FrontLeft).GetSafeNormal();
-			const FProcMeshTangent ProcTangent(UAxis, false);
+			const FVector UAxisLocal = ActorXform.InverseTransformVectorNoScale((FrontRight - FrontLeft).GetSafeNormal());
+			const FVector UpLocal = ActorXform.InverseTransformVectorNoScale(FVector::UpVector).GetSafeNormal();
+			const FProcMeshTangent ProcTangent(UAxisLocal, false);
 			for (int32 r = 0; r <= Rows; ++r)
 			{
 				const double VFrac = static_cast<double>(r) / static_cast<double>(Rows);
@@ -1895,8 +1898,8 @@ bool AZoneGraphDrawActor::SetSignalFocusedEdge(const int32 ZoneIndex, const int3
 				for (int32 c = 0; c <= Cols; ++c)
 				{
 					const double UFrac = static_cast<double>(c) / static_cast<double>(Cols);
-					Vertices.Add(FMath::Lerp(RowLeft, RowRight, UFrac));
-					Normals.Add(FVector::UpVector);
+					Vertices.Add(ActorXform.InverseTransformPosition(FMath::Lerp(RowLeft, RowRight, UFrac)));
+					Normals.Add(UpLocal);
 					UV0.Add(FVector2D(static_cast<float>(UFrac), static_cast<float>(VFrac)));
 					Colors.Add(FColor::White);
 					Tangents.Add(ProcTangent);
@@ -1924,8 +1927,8 @@ bool AZoneGraphDrawActor::SetSignalFocusedEdge(const int32 ZoneIndex, const int3
 			SignalFocusedEdgeGridMesh->CreateMeshSection(0, Vertices, Triangles, Normals, UV0, Colors, Tangents, false);
 			if (UMaterialInstanceDynamic* GridMID = UMaterialInstanceDynamic::Create(GridBaseMat, SignalFocusedEdgeGridMesh))
 			{
-				GridMID->SetScalarParameterValue(TEXT("GridCellsU"), FMath::Max(2.0f, static_cast<float>(LaneCount * 2)));
-				GridMID->SetScalarParameterValue(TEXT("GridCellsV"), 9.0f);
+				GridMID->SetScalarParameterValue(TEXT("GridCellsU"), FMath::Max(1.0f, static_cast<float>(LaneCount)));
+				GridMID->SetScalarParameterValue(TEXT("GridCellsV"), 5.0f);
 				SignalFocusedEdgeGridMesh->SetMaterial(0, GridMID);
 			}
 			else
@@ -2007,6 +2010,7 @@ bool AZoneGraphDrawActor::SetSignalFocusedEdge(const int32 ZoneIndex, const int3
 	SignalFocusedZoneIndex = ZoneIndex;
 	SignalFocusedEdgeIndex = EdgeIndex;
 	SyncEdgeMarkerSelection();
+	OnSignalFocusedEdgeChanged.Broadcast(ZoneIndex, EdgeIndex);
 	return true;
 }
 
@@ -2033,6 +2037,7 @@ void AZoneGraphDrawActor::ClearSignalFocusedEdge()
 	if (bHadFocus)
 	{
 		SyncEdgeMarkerSelection();
+		OnSignalFocusedEdgeChanged.Broadcast(INDEX_NONE, INDEX_NONE);
 	}
 }
 
@@ -2045,7 +2050,15 @@ int32 AZoneGraphDrawActor::GetSignalFocusedEdgeLineCount() const
 			return Sec->ProcVertexBuffer.Num();
 		}
 	}
-	return IsValid(SignalFocusedEdgeLineBatch) ? SignalFocusedEdgeLineBatch->BatchedLines.Num() : 0;
+	if (IsValid(SignalFocusedEdgeLineBatch) && !SignalFocusedEdgeLineBatch->BatchedLines.IsEmpty())
+	{
+		return SignalFocusedEdgeLineBatch->BatchedLines.Num();
+	}
+	if (SignalFocusedZoneIndex != INDEX_NONE && SignalFocusedEdgeIndex != INDEX_NONE && OnSignalFocusedEdgeChanged.IsBound())
+	{
+		return 1;
+	}
+	return 0;
 }
 
 void AZoneGraphDrawActor::HandleSignalEdgeBlinkTimer()

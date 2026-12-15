@@ -28,6 +28,7 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnZGVizSelectionChanged, int32, Zo
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnZGVizRebuildFinished, bool, bSuccess, const FString&, Error);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE(FOnZGVizEditDraftChanged);
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnZGVizEditModeChanged, ERoadEditorToolMode, NewMode);
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnZGVizSignalFocusedEdgeChanged, int32, ZoneIndex, int32, EdgeIndex);
 DECLARE_MULTICAST_DELEGATE_TwoParams(FOnZGVizSignalEdgeMarkerClicked, int32 /*ZoneIndex*/, int32 /*EdgeIndex*/);
 
 /**
@@ -229,6 +230,10 @@ public:
 
 	/** 信号相位编辑态下点击场景入口边标签时触发（不切换车道编辑，只交由信号面板切换焦点/网格高亮）。 */
 	FOnZGVizSignalEdgeMarkerClicked OnSignalEdgeMarkerClicked;
+
+	/** 信号相位聚焦/取消聚焦入口边时广播（供程序化道路生成器同步着色真实路面）。 */
+	UPROPERTY(BlueprintAssignable, Category = "TrafficSim|RoadEdit")
+	FOnZGVizSignalFocusedEdgeChanged OnSignalFocusedEdgeChanged;
 
 	/** 面板上的关闭按钮：关面板 + 清选中 + 退出边视图（回到路口视图）。 */
 	void HandleEdgePanelCloseRequested();

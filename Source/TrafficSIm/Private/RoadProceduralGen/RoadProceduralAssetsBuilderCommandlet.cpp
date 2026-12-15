@@ -365,7 +365,7 @@ namespace
 			"float endStopVMax = CPD4_7.w;\n"
 			"float segLenM = max(CPD8_11.x, 1.0);\n"
 			"int busBits = (int)round(CPD8_11.z);\n"
-			"float draftAlpha = saturate(CPD8_11.w);\n"
+			"float highlightMode = max(CPD8_11.w, 0.0);\n"
 			"float heatmap = saturate(CPD12_15.x);\n"
 			"float chunkStartArcM = CPD12_15.z;\n"
 			"float chunkLenM = max(CPD12_15.w, 0.01);\n"
@@ -510,7 +510,74 @@ namespace
 			"OutRoughness = lerp(roughness, 0.48, totalPaint);\n"
 			"OutNormal = lerp(surfNormal, float3(0.0, 0.0, 1.0), totalPaint * 0.55);\n"
 			"float pulse = 0.55 + 0.45 * sin(TimeSec * 4.0);\n"
-			"OutEmissive = float3(0.08, 0.62, 0.95) * (draftAlpha * 0.45 * pulse);\n"
+			"float3 highlightEmissive = float3(0.0, 0.0, 0.0);\n"
+			"if (highlightMode > 0.01 && highlightMode <= 1.5)\n"
+			"{\n"
+			"    highlightEmissive = float3(0.08, 0.62, 0.95) * (saturate(highlightMode) * 0.45 * pulse);\n"
+			"}\n"
+			"else if (highlightMode > 1.5)\n"
+			"{\n"
+			"    float isStartSide = (highlightMode < 2.5) ? 1.0 : 0.0;\n"
+			"    float inVMin = lerp(endStopVMin, startStopVMin, isStartSide);\n"
+			"    float inVMax = lerp(endStopVMax, startStopVMax, isStartSide);\n"
+			"    if (inVMin >= 0.0 && inVMax > inVMin + 0.005)\n"
+			"    {\n"
+			"        float distFromStopM = lerp((segLenM - stopSetbackM) - arcM, arcM - stopSetbackM, isStartSide);\n"
+			"        float inVBand = smoothstep(inVMin - 0.002, inVMin + 0.002, v) * (1.0 - smoothstep(inVMax - 0.002, inVMax + 0.002, v));\n"
+			"        float behindStop = smoothstep(-0.04, 0.06, distFromStopM);\n"
+			"        float inApproach = saturate(inVBand * behindStop);\n"
+			"        if (inApproach > 0.001)\n"
+			"        {\n"
+			"            float approachWidthM = max((inVMax - inVMin) * totalWidthCm * 0.01, 1.0);\n"
+			"            float acrossM = (v - inVMin) * totalWidthCm * 0.01;\n"
+			"            float laneWidthM = max((totalWidthCm / (float)slotCount) * 0.01, 1.0);\n"
+			"            float laneCoord = v * (float)slotCount;\n"
+			"            float laneId = floor(laneCoord);\n"
+			"            float laneLocalV = frac(laneCoord);\n"
+			"            float distToLaneEdgeM = min(laneLocalV, 1.0 - laneLocalV) * laneWidthM;\n"
+			"\n"
+			"            // 逐车道规整矩形分块：横向严格 1 格 = 1 车道，纵向约 0.75 倍车道宽\n"
+			"            float cellLenM = max(laneWidthM * 0.75, 2.4);\n"
+			"            float rowCoord = distFromStopM / cellLenM;\n"
+			"            float rowId = floor(rowCoord);\n"
+			"            float rowFrac = frac(rowCoord);\n"
+			"            float distToRowEdgeM = min(rowFrac, 1.0 - rowFrac) * cellLenM;\n"
+			"\n"
+			"            float fwAcrossM = max(fwY * 0.01, 0.008);\n"
+			"            float fwRowM = max(fwArc, 0.01);\n"
+			"            float laneRailLine = 1.0 - smoothstep(0.03, 0.03 + fwAcrossM * 1.6, distToLaneEdgeM);\n"
+			"            float rowGridLine = 1.0 - smoothstep(0.025, 0.025 + fwRowM * 1.6, distToRowEdgeM);\n"
+			"            float outerBorder = saturate((1.0 - smoothstep(0.0, 0.12, acrossM)) + (1.0 - smoothstep(0.0, 0.12, approachWidthM - acrossM)));\n"
+			"            float laneInnerRim = exp(-distToLaneEdgeM * 3.8) * 0.30;\n"
+			"            float cornerNode = saturate(max(laneRailLine, outerBorder) * rowGridLine);\n"
+			"\n"
+			"            // 逐车道独立分块错落亮斑 + 停止线导光框 + 沿车流向前推扫光波\n"
+			"            float cellRand = frac(sin(dot(float2(laneId, rowId), float2(127.1, 311.7))) * 43758.5453);\n"
+			"            float cellPatch = smoothstep(0.45, 0.92, cellRand) * 0.24;\n"
+			"            float stopBarGlow = 1.0 - smoothstep(0.0, 0.20, distFromStopM);\n"
+			"            float wavePosM = frac(1.0 - TimeSec * 0.32) * max(segLenM - stopSetbackM, 12.0);\n"
+			"            float scanWave = exp(-abs(distFromStopM - wavePosM) * 0.38);\n"
+			"            float pulseG = 0.72 + 0.28 * sin(TimeSec * 3.6);\n"
+			"\n"
+			"            // 保护既有白色车道线/停止线与双黄线不被绿膜糊脏\n"
+			"            float paintPreserve = 1.0 - totalPaint * 0.78;\n"
+			"            float washMask = saturate(0.18 + cellPatch + laneInnerRim + 0.22 * scanWave) * inApproach * paintPreserve * pulseG;\n"
+			"            float wireMask = saturate(\n"
+			"                rowGridLine * (0.58 + 0.32 * scanWave) * paintPreserve\n"
+			"                + max(laneRailLine, outerBorder) * (0.40 + 0.25 * scanWave) * (1.0 - totalPaint * 0.45)\n"
+			"                + cornerNode * 0.65\n"
+			"                + stopBarGlow * 0.85) * inApproach;\n"
+			"\n"
+			"            float3 baseGreen = float3(0.02, 0.68, 0.36);\n"
+			"            float3 brightMint = float3(0.24, 1.00, 0.68);\n"
+			"            float3 gridColor = lerp(baseGreen, brightMint, saturate(wireMask * 0.72 + scanWave * 0.40 + cornerNode * 0.45));\n"
+			"\n"
+			"            color = lerp(color, gridColor, saturate(max(washMask * 0.56, wireMask * 0.78)));\n"
+			"            highlightEmissive = gridColor * ((washMask * 0.36 + wireMask * 0.92) * pulseG);\n"
+			"        }\n"
+			"    }\n"
+			"}\n"
+			"OutEmissive = highlightEmissive;\n"
 			"return color;"
 		);
 
@@ -1176,10 +1243,13 @@ namespace
 			"float2 cellFrac = frac(g);\n"
 			"float2 distEdge = min(cellFrac, 1.0 - cellFrac);\n"
 			"float2 fw = max(fwidth(g), float2(0.015, 0.015));\n"
-			"float lineU = 1.0 - smoothstep(0.02, 0.02 + fw.x * 1.4, distEdge.x);\n"
-			"float lineV = 1.0 - smoothstep(0.02, 0.02 + fw.y * 1.4, distEdge.y);\n"
+			"float lineU = 1.0 - smoothstep(0.014, 0.014 + fw.x * 1.4, distEdge.x);\n"
+			"float lineV = 1.0 - smoothstep(0.014, 0.014 + fw.y * 1.4, distEdge.y);\n"
 			"float gridLine = saturate(max(lineU, lineV));\n"
 			"float nodeGlow = saturate(lineU * lineV);\n"
+			"float2 cid = floor(g);\n"
+			"float cellRand = frac(sin(dot(cid, float2(127.1, 311.7))) * 43758.5453);\n"
+			"float cellPatch = smoothstep(0.45, 0.92, cellRand) * 0.14;\n"
 			"\n"
 			"// 呼吸脉冲 + 沿车流向前推扫波\n"
 			"float pulse = 0.62 + 0.38 * sin(TimeSec * PulseSpeed);\n"
@@ -1194,7 +1264,7 @@ namespace
 			"float tailFade = smoothstep(0.0, 0.28, uv.y);\n"
 			"float edgeFade = smoothstep(0.0, 0.04, uv.x) * smoothstep(0.0, 0.04, 1.0 - uv.x);\n"
 			"\n"
-			"float fillAlpha = (0.14 + 0.14 * scanWave) * pulse * tailFade * edgeFade;\n"
+			"float fillAlpha = (0.12 + cellPatch + 0.14 * scanWave) * pulse * tailFade * edgeFade;\n"
 			"float lineAlpha = saturate(gridLine * (0.48 + 0.38 * scanWave) + nodeGlow * 0.25 + frontBar * 0.85 + sideRail * 0.45) * tailFade;\n"
 			"OutOpacity = saturate(max(fillAlpha, lineAlpha) * saturate(OpacityScale));\n"
 			"\n"
@@ -1220,12 +1290,29 @@ int32 URoadProceduralAssetsBuilderCommandlet::Main(const FString& Params)
 	FString BuildErr;
 	if (FParse::Param(*Params, TEXT("OnlySignalGrid")))
 	{
+		TArray<FString> MatErrors;
+		UStaticMesh* SMAsphalt = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/RoadKit/Meshes/SM_Road_AsphaltStrip_1m.SM_Road_AsphaltStrip_1m"), MatErrors);
+		UTexture2D* TexMicroDetail = LoadRequiredAsset<UTexture2D>(TEXT("/Game/Blender2UE/TexturePacks/CoreAtlases/T_Asphalt_MicroDetail.T_Asphalt_MicroDetail"), MatErrors);
+		if (!MatErrors.IsEmpty() || !SMAsphalt || !TexMicroDetail)
+		{
+			for (const FString& Err : MatErrors)
+			{
+				UE_LOG(LogRoadProceduralGen, Error, TEXT("%s"), *Err);
+			}
+			return 1;
+		}
+		const bool bInvertV = FRoadMarkingCPDDriver::DetectAsphaltStripInvertV(SMAsphalt);
+		if (!BuildAsphaltSDFMasterMaterial(TexMicroDetail, bInvertV, BuildErr))
+		{
+			UE_LOG(LogRoadProceduralGen, Error, TEXT("M_Road_Asphalt_Param 更新失败: %s"), *BuildErr);
+			return 1;
+		}
 		if (!BuildSignalEdgeGridOverlayMaterial(BuildErr))
 		{
 			UE_LOG(LogRoadProceduralGen, Error, TEXT("M_Road_SignalEdgeGrid 生成失败: %s"), *BuildErr);
 			return 1;
 		}
-		UE_LOG(LogRoadProceduralGen, Log, TEXT("=== OnlySignalGrid 完成：M_Road_SignalEdgeGrid 已保存 ==="));
+		UE_LOG(LogRoadProceduralGen, Log, TEXT("=== OnlySignalGrid 完成：M_Road_Asphalt_Param 与 M_Road_SignalEdgeGrid 已保存 ==="));
 		return 0;
 	}
 
