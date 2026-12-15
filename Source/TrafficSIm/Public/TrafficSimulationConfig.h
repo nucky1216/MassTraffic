@@ -126,6 +126,18 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Behavior", meta = (DisplayName = "默认交叉口礼让概率", ClampMin = "0.0", ClampMax = "1.0"))
 	float DefaultConflictYieldProbability = 0.8f;
 
+	/** 是否启用路口交叉冲突礼让避让（开启后高礼让概率车辆将在冲突点前主动让行） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Behavior", meta = (DisplayName = "启用交叉口冲突礼让"))
+	bool bEnableIntersectionConflictYield = true;
+
+	/** 是否启用路口内 2D OBB 碰撞事故检测（冲突相位导致两车重叠时触发锁停与事故上报） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Behavior", meta = (DisplayName = "启用路口碰撞事故检测"))
+	bool bEnableIntersectionCollisionDetection = true;
+
+	/** 事故车辆原地停留后自动清场时间（秒；0 表示永久原地阻断，适配解谜故障提示） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Behavior", meta = (DisplayName = "事故车辆自动清场时长(秒, 0=永久阻断)", ClampMin = "0.0", Units = "s"))
+	float AccidentClearDurationSeconds = 0.0f;
+
 	/** 确定性仿真随机种子（相同配置与种子保证可复现发车与选路序列） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Determinism", meta = (DisplayName = "确定性随机种子"))
 	int32 RandomSeed = 1337;

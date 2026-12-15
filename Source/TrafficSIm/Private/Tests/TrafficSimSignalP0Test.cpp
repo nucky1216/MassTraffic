@@ -1,15 +1,19 @@
 #include "Misc/AutomationTest.h"
+#include "CollectLaneVehiclesProcessor.h"
 #include "Engine/World.h"
 #include "HAL/IConsoleManager.h"
 #include "InstancedStruct.h"
+#include "IntersectionConflictSolver.h"
 #include "MassAssortedFragmentsTrait.h"
 #include "MassCommonFragments.h"
 #include "MassEntityConfigAsset.h"
 #include "MassEntitySubsystem.h"
 #include "MassExecutionContext.h"
+#include "MassExecutor.h"
 #include "MassSimulationSubsystem.h"
 #include "MassVehicleMovementFragment.h"
 #include "RoadNetworkRebuilder.h"
+#include "RoadProceduralGen/CNRoadFacilityAssembler.h"
 #include "RoadTrafficEditSubsystem.h"
 #include "SpawnPointGenerator.h"
 #include "SpeedControlProcessor.h"
@@ -778,6 +782,311 @@ bool FTrafficSimManagedSpawnClearanceTest::RunTest(const FString& Parameters)
 		NewestSpeed >= 0.0f && NewestSpeed <= 25.0f);
 
 	Fixture.Traffic->StopManagedSimulation(true);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTrafficSimConflictTableAndOBBTest,
+	"TrafficSim.SignalPerceptionP0.IntersectionConflictTableAndOBB",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FTrafficSimConflictTableAndOBBTest::RunTest(const FString& Parameters)
+{
+	FZoneGraphStorage Storage;
+	FZoneData& IntersectionZone = Storage.Zones.AddDefaulted_GetRef();
+	IntersectionZone.LanesBegin = 0;
+	IntersectionZone.LanesEnd = 2;
+
+	// Lane 0: X 轴 -1000 -> +1000（直行），Lane 1: Y 轴 -1000 -> +1000（交叉）
+	AddSimpleTestLane(Storage, 0, FVector(-1000.0, 0.0, 0.0), FVector(1000.0, 0.0, 0.0), 0, 2);
+	AddSimpleTestLane(Storage, 0, FVector(0.0, -1000.0, 0.0), FVector(0.0, 1000.0, 0.0), 1, 3);
+	Storage.Lanes[0].TurnType = FZoneLaneSlotType::Straight;
+	Storage.Lanes[1].TurnType = FZoneLaneSlotType::LeftTurn;
+
+	TArray<FZoneShapeSnapshot> FakePolygonSnap;
+	FZoneShapeSnapshot& Poly = FakePolygonSnap.AddDefaulted_GetRef();
+	Poly.ShapeType = FZoneShapeType::Polygon;
+	Poly.ZoneIndex = 0;
+
+	TArray<FIntersectionConflictPair> Conflicts;
+	TMap<int32, TArray<int32>> LaneMap;
+	const int32 Count = FIntersectionConflictSolver::BuildConflictTable(Storage, Conflicts, LaneMap, &FakePolygonSnap);
+
+	TestEqual(TEXT("Cross lanes produce 1 intersection conflict pair"), Count, 1);
+	if (Count == 1)
+	{
+		TestTrue(TEXT("Intersection DistOnA is near 1000cm midpoint"), FMath::IsNearlyEqual(Conflicts[0].DistOnA, 1000.0f, 5.0f));
+		TestTrue(TEXT("Intersection DistOnB is near 1000cm midpoint"), FMath::IsNearlyEqual(Conflicts[0].DistOnB, 1000.0f, 5.0f));
+		TestEqual(TEXT("Straight priority = 3"), Conflicts[0].PriorityA, 3);
+		TestEqual(TEXT("LeftTurn priority = 1"), Conflicts[0].PriorityB, 1);
+	}
+
+	// 2D OBB 碰撞检测验证
+	TestTrue(TEXT("Perpendicular intersecting cars overlap in 2D OBB"),
+		FIntersectionConflictSolver::Check2DOBBOverlap(
+			FVector(0.0, 0.0, 0.0), FVector(1.0, 0.0, 0.0), 210.0f, 95.0f,
+			FVector(120.0, 60.0, 0.0), FVector(0.0, 1.0, 0.0), 210.0f, 95.0f, -10.0f));
+	TestFalse(TEXT("Separated perpendicular cars do not overlap in 2D OBB"),
+		FIntersectionConflictSolver::Check2DOBBOverlap(
+			FVector(0.0, 0.0, 0.0), FVector(1.0, 0.0, 0.0), 210.0f, 95.0f,
+			FVector(0.0, 450.0, 0.0), FVector(0.0, 1.0, 0.0), 210.0f, 95.0f, -10.0f));
+
+	// 礼让概率确定性验证
+	TestTrue(TEXT("YieldProbability 1.0 always yields"),
+		FIntersectionConflictSolver::ShouldVehicleYieldDeterministic(1337, 1, 2, 0, 1.0f));
+	TestFalse(TEXT("YieldProbability 0.0 never yields"),
+		FIntersectionConflictSolver::ShouldVehicleYieldDeterministic(1337, 1, 2, 0, 0.0f));
+	const bool R1 = FIntersectionConflictSolver::ShouldVehicleYieldDeterministic(1337, 10, 20, 3, 0.5f);
+	const bool R2 = FIntersectionConflictSolver::ShouldVehicleYieldDeterministic(1337, 10, 20, 3, 0.5f);
+	TestEqual(TEXT("Deterministic hash gives identical decision across calls"), R1, R2);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTrafficSimConflictYieldTest,
+	"TrafficSim.SignalPerceptionP0.ConflictYieldPreventsCollisionWhenYieldIsOne",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FTrafficSimConflictYieldTest::RunTest(const FString& Parameters)
+{
+	// 直行高优先级车 (Priority=3) 与 左转低优先级车 (Priority=1) 同时距交点 1100cm，左转车开启 100% 礼让
+	FIntersectionConflictEvalInput StraightInput;
+	StraightInput.ConflictId = 0;
+	StraightInput.SelfLaneIndex = 0;
+	StraightInput.OtherLaneIndex = 1;
+	StraightInput.SelfSerial = 1;
+	StraightInput.OtherSerial = 2;
+	StraightInput.SelfPriority = 3;
+	StraightInput.OtherPriority = 1;
+	StraightInput.SelfDistToConflictCm = 1100.0f;
+	StraightInput.OtherDistToConflictCm = 1100.0f;
+	StraightInput.SelfSpeedCmPerSec = 1100.0f;
+	StraightInput.OtherSpeedCmPerSec = 1100.0f;
+	StraightInput.SelfYieldProbability = 1.0f;
+
+	const FIntersectionConflictEvalResult StraightOut = FIntersectionConflictSolver::EvaluateSingleConflictYield(StraightInput);
+	TestFalse(TEXT("Higher priority straight vehicle does not yield to left-turn"), StraightOut.bShouldYield);
+
+	FIntersectionConflictEvalInput LeftTurnInput = StraightInput;
+	LeftTurnInput.SelfLaneIndex = 1;
+	LeftTurnInput.OtherLaneIndex = 0;
+	LeftTurnInput.SelfSerial = 2;
+	LeftTurnInput.OtherSerial = 1;
+	LeftTurnInput.SelfPriority = 1;
+	LeftTurnInput.OtherPriority = 3;
+
+	const FIntersectionConflictEvalResult LeftTurnOut = FIntersectionConflictSolver::EvaluateSingleConflictYield(LeftTurnInput);
+	TestTrue(TEXT("Lower priority left-turn yields when YieldProbability is 1.0"), LeftTurnOut.bShouldYield);
+	TestTrue(TEXT("Yield virtual stop gap stays safely ahead of conflict point"), LeftTurnOut.VirtualStopGapCm > 100.0f && LeftTurnOut.VirtualStopGapCm < 1100.0f);
+
+	// 推进左转车 180 步，确认在交点前停稳且不触发死锁 FreezeTime
+	FSpeedControlEvalInput SpeedIn;
+	SpeedIn.DeltaTime = 1.0f / 60.0f;
+	SpeedIn.CurrentSpeedKmh = 40.0f;
+	SpeedIn.CruiseSpeedKmh = 40.0f;
+	SpeedIn.MaxSpeedKmh = 60.0f;
+	SpeedIn.VehicleLengthCm = 400.0f;
+	SpeedIn.LeftDistanceCm = 2000.0f;
+	SpeedIn.NextLaneSignal = ELaneSignalState::Green;
+	SpeedIn.bHasConflictYield = true;
+	SpeedIn.ConflictYieldGapCm = LeftTurnOut.VirtualStopGapCm;
+
+	constexpr float KmhToCmPerSec = 100000.0f / 3600.0f;
+	for (int32 Step = 0; Step < 180; ++Step)
+	{
+		const FSpeedControlEvalOutput Out = USpeedControlProcessor::EvaluateVehicleSpeedControl(SpeedIn);
+		SpeedIn.ConflictYieldGapCm -= Out.NewSpeedKmh * KmhToCmPerSec * SpeedIn.DeltaTime;
+		SpeedIn.CurrentSpeedKmh = Out.NewSpeedKmh;
+		SpeedIn.CurrentSignalWaitTime = Out.NewSignalWaitTime;
+		SpeedIn.CurrentFreezeTime = Out.NewFreezeTime;
+	}
+	TestTrue(TEXT("Yielding vehicle stops cleanly before conflict point"), SpeedIn.CurrentSpeedKmh < 0.5f && SpeedIn.ConflictYieldGapCm >= 0.0f);
+	TestEqual(TEXT("Yielding wait does not accumulate FreezeTime"), SpeedIn.CurrentFreezeTime, 0.0f);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTrafficSimConflictCollisionTriggerTest,
+	"TrafficSim.SignalPerceptionP0.ConflictAggressiveVehiclesTriggerOBBCollision",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FTrafficSimConflictCollisionTriggerTest::RunTest(const FString& Parameters)
+{
+	UWorld* World = UWorld::CreateWorld(EWorldType::Game, false);
+	if (!TestNotNull(TEXT("Transient game world created"), World))
+	{
+		return false;
+	}
+	ON_SCOPE_EXIT
+	{
+		World->DestroyWorld(false);
+	};
+
+	AZoneGraphData* Data = World->SpawnActor<AZoneGraphData>();
+	UTrafficSimSubsystem* Traffic = World->GetSubsystem<UTrafficSimSubsystem>();
+	UTrafficLightSubsystem* Lights = World->GetSubsystem<UTrafficLightSubsystem>();
+	UMassEntitySubsystem* Entities = World->GetSubsystem<UMassEntitySubsystem>();
+	if (!TestNotNull(TEXT("Data created"), Data)
+		|| !TestNotNull(TEXT("TrafficSim created"), Traffic)
+		|| !TestNotNull(TEXT("Lights created"), Lights)
+		|| !TestNotNull(TEXT("Entities created"), Entities))
+	{
+		return false;
+	}
+
+	// 手工写入两条在原点垂直相交的路口内转向路径（Zone 0 为 Polygon 快照）
+	FZoneGraphStorage& Storage = Data->GetStorageMutable();
+	FZoneData& IntersectionZone = Storage.Zones.AddDefaulted_GetRef();
+	IntersectionZone.LanesBegin = 0;
+	IntersectionZone.LanesEnd = 2;
+	AddSimpleTestLane(Storage, 0, FVector(-1000.0, 0.0, 0.0), FVector(1000.0, 0.0, 0.0), 0, 2);
+	AddSimpleTestLane(Storage, 0, FVector(0.0, -1000.0, 0.0), FVector(0.0, 1000.0, 0.0), 1, 3);
+	Storage.Lanes[0].TurnType = FZoneLaneSlotType::Straight;
+	Storage.Lanes[1].TurnType = FZoneLaneSlotType::Straight;
+
+	FZoneShapeSnapshot& PolySnap = Data->GetShapeSnapshotsMutable().AddDefaulted_GetRef();
+	PolySnap.ShapeType = FZoneShapeType::Polygon;
+	PolySnap.ZoneIndex = 0;
+
+	Traffic->ZoneGraphData = Data;
+	Traffic->ZoneGraphStorage = &Data->GetStorage();
+	Traffic->World = World;
+	Traffic->InitializeLaneToEntitiesMap();
+	const int32 ConflictCount = Traffic->RebuildIntersectionConflictTable();
+	TestEqual(TEXT("Conflict table built 1 pair"), ConflictCount, 1);
+
+	UMassEntityConfigAsset* VehAsset = NewObject<UMassEntityConfigAsset>(GetTransientPackage());
+	UMassAssortedFragmentsTrait* Trait = NewObject<UMassAssortedFragmentsTrait>(VehAsset);
+	const FArrayProperty* Prop = FindFProperty<FArrayProperty>(UMassAssortedFragmentsTrait::StaticClass(), TEXT("Fragments"));
+	TArray<FInstancedStruct>* Fragments = Prop->ContainerPtrToValuePtr<TArray<FInstancedStruct>>(Trait);
+	Fragments->Add(FInstancedStruct::Make<FTransformFragment>());
+	Fragments->Add(FInstancedStruct::Make<FMassVehicleMovementFragment>());
+	VehAsset->GetMutableConfig().AddTrait(*Trait);
+
+	UTrafficSimulationConfig* SimConfig = NewObject<UTrafficSimulationConfig>(GetTransientPackage());
+	FMassSpawnedEntityType TypeEntry;
+	TypeEntry.EntityConfig = VehAsset;
+	TypeEntry.Proportion = 1.0f;
+	SimConfig->VehicleTypes.Add(TypeEntry);
+	SimConfig->bAutoCalibrateVehicleLengthFromMeshBounds = false;
+	SimConfig->bEnableIntersectionCollisionDetection = true;
+
+	FString InitErr;
+	TestTrue(TEXT("InitializeSimulationRuntime succeeds"), Traffic->InitializeSimulationRuntime(SimConfig, InitErr));
+
+	// 在交点 (0,0) 重叠位置直接生成两辆交叉行驶的激进车（YieldProb=0）
+	FManagedVehicleSpawnSpec SpecA;
+	SpecA.LaneIndex = 0;
+	SpecA.DistanceAlongLane = 980.0f;
+	SpecA.OverrideCruiseSpeed = 40.0f;
+	SpecA.InitialSpeedRatio = 1.0f;
+	SpecA.ConflictYieldProbability = 0.0f;
+	SpecA.VehID = TEXT("CarA");
+
+	FManagedVehicleSpawnSpec SpecB;
+	SpecB.LaneIndex = 1;
+	SpecB.DistanceAlongLane = 990.0f;
+	SpecB.OverrideCruiseSpeed = 40.0f;
+	SpecB.InitialSpeedRatio = 1.0f;
+	SpecB.ConflictYieldProbability = 0.0f;
+	SpecB.VehID = TEXT("CarB");
+
+	TArray<FMassEntityHandle> SpawnedHandles;
+	TestTrue(TEXT("Spawn two intersecting cars"), Traffic->SpawnVehiclesBatch({ SpecA, SpecB }, &SpawnedHandles));
+	TestEqual(TEXT("Two handles returned"), SpawnedHandles.Num(), 2);
+
+	int32 EventReceivedCount = 0;
+	FMassEntityManager& EM = Entities->GetMutableEntityManager();
+
+	UCollectLaneVehiclesProcessor* CollectProc = NewObject<UCollectLaneVehiclesProcessor>(World);
+	CollectProc->Initialize(*World);
+	USpeedControlProcessor* SpeedProc = NewObject<USpeedControlProcessor>(World);
+	SpeedProc->Initialize(*World);
+
+	FMassProcessingContext ProcContext(EM, 1.0f / 60.0f);
+	UE::Mass::Executor::Run(*CollectProc, ProcContext);
+	UE::Mass::Executor::Run(*SpeedProc, ProcContext);
+
+	const FMassVehicleMovementFragment& FragA = EM.GetFragmentDataChecked<FMassVehicleMovementFragment>(SpawnedHandles[0]);
+	const FMassVehicleMovementFragment& FragB = EM.GetFragmentDataChecked<FMassVehicleMovementFragment>(SpawnedHandles[1]);
+	TestTrue(TEXT("CarA marked collided"), FragA.bHasCollided);
+	TestTrue(TEXT("CarB marked collided"), FragB.bHasCollided);
+	TestEqual(TEXT("CarA stops immediately"), FragA.Speed, 0.0f);
+	TestEqual(TEXT("CarB stops immediately"), FragB.Speed, 0.0f);
+	TestEqual(TEXT("TrafficSim recorded exactly 1 collision event"), Traffic->GetRecordedCollisionCount(), 1);
+	if (Traffic->RecordedCollisions.Num() == 1)
+	{
+		EventReceivedCount = 1;
+		TestEqual(TEXT("Collision zone index matches"), Traffic->RecordedCollisions[0].ZoneIndex, 0);
+	}
+	TestEqual(TEXT("Collision event payload populated"), EventReceivedCount, 1);
+
+	Traffic->StopManagedSimulation(true);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTrafficSimProceduralYellowLampTest,
+	"TrafficSim.SignalPerceptionP0.ProceduralSignalHeadReflectsYellowClearance",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FTrafficSimProceduralYellowLampTest::RunTest(const FString& Parameters)
+{
+	UTrafficLightSubsystem* LightSub = NewObject<UTrafficLightSubsystem>();
+	if (!TestNotNull(TEXT("TrafficLightSubsystem created"), LightSub))
+	{
+		return false;
+	}
+
+	FZoneGraphStorage Storage;
+	FZoneData& RoadZone = Storage.Zones.AddDefaulted_GetRef();
+	RoadZone.LanesBegin = 0;
+	RoadZone.LanesEnd = 1;
+	FZoneData& IntZone = Storage.Zones.AddDefaulted_GetRef();
+	IntZone.LanesBegin = 1;
+	IntZone.LanesEnd = 3;
+
+	AddSimpleTestLane(Storage, 0, FVector(-2000.0, 0.0, 0.0), FVector(0.0, 0.0, 0.0), 0, 1);
+	AddSimpleTestLane(Storage, 1, FVector(0.0, 0.0, 0.0), FVector(1000.0, 0.0, 0.0), 0, 2);
+	AddSimpleTestLane(Storage, 1, FVector(500.0, -500.0, 0.0), FVector(500.0, 500.0, 0.0), 1, 3);
+
+	FIntersectionData& IntData = LightSub->IntersectionDatas.Add(1);
+	FSide Side0;
+	Side0.EntryIndex.Add(0);
+	Side0.Lanes.Add(1);
+	Side0.TurnTypeToLanes.Add(ETurnType::Straight, 1);
+	FSide Side1;
+	Side1.EntryIndex.Add(1);
+	Side1.Lanes.Add(2);
+	Side1.TurnTypeToLanes.Add(ETurnType::Straight, 2);
+	IntData.Sides.Add(Side0);
+	IntData.Sides.Add(Side1);
+	IntData.OpenLanes.Add(1, false);
+	IntData.OpenLanes.Add(2, false);
+
+	LightSub->SetZoneGraphStorageForTesting(&Storage);
+	LightSub->RebuildSignalSnapshotTable(&Storage);
+
+	FCNRoadFacilityISMSet EmptySet;
+	TArray<FProceduralSignalHeadBinding> Bindings;
+	FProceduralSignalHeadBinding& B0 = Bindings.AddDefaulted_GetRef();
+	B0.IntersectionZoneIndex = 1;
+	B0.EntryId = 0;
+	B0.SignalTurnType = ETurnType::Straight;
+	FProceduralSignalHeadBinding& B1 = Bindings.AddDefaulted_GetRef();
+	B1.IntersectionZoneIndex = 1;
+	B1.EntryId = 1;
+	B1.SignalTurnType = ETurnType::Straight;
+
+	LightSub->SetPhaseLanesOpenedWithState(1, { 1 }, false);
+	FCNRoadFacilityAssembler::SyncTrafficLightVisualStates(LightSub, EmptySet, Bindings);
+	TestEqual(TEXT("Green state syncs side 0 straight lamp to GreenStraightArrow"),
+		Bindings[0].CurrentVisualState, EProceduralSignalVisualState::GreenStraightArrow);
+	TestEqual(TEXT("Red state syncs side 1 straight lamp to RedStraightArrow"),
+		Bindings[1].CurrentVisualState, EProceduralSignalVisualState::RedStraightArrow);
+
+	LightSub->SetPhaseLanesOpenedWithState(1, {}, true);
+	FCNRoadFacilityAssembler::SyncTrafficLightVisualStates(LightSub, EmptySet, Bindings);
+	TestEqual(TEXT("Yellow clearance syncs side 0 lamp to YellowFull"),
+		Bindings[0].CurrentVisualState, EProceduralSignalVisualState::YellowFull);
+	TestEqual(TEXT("Yellow clearance syncs side 1 lamp to YellowFull"),
+		Bindings[1].CurrentVisualState, EProceduralSignalVisualState::YellowFull);
 	return true;
 }
 

@@ -104,6 +104,11 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 					MeshInfo.AddBatchedCustomData(Custom, LODSignificance);
 				}
 
+				if (VehicleMovementFragment.bHasCollided)
+				{
+					continue;
+				}
+
 				if (VehicleMovementFragment.FreezeTime >= VehicleMovementFragment.MaxFreezeTime)
 				{
 					DestroyedEntities.Add(Context.GetEntity(EntityIndex));

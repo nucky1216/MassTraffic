@@ -699,47 +699,79 @@ int32 FCNRoadFacilityAssembler::SyncTrafficLightVisualStates(
 				if (MatchedSide)
 				{
 					const FSide& Side = *MatchedSide;
+					auto EvaluateLanesSignal = [LightSubsystem, IntersectionData](const TArray<int32>& Lanes, bool& bOutGreen, bool& bOutYellow, bool& bOutHasSnapshot)
+					{
+						bOutGreen = false;
+						bOutYellow = false;
+						bOutHasSnapshot = false;
+						for (const int32 LaneIdx : Lanes)
+						{
+							const ELaneSignalState FastState = LightSubsystem->QueryLaneSignalStateFast(LaneIdx);
+							if (FastState != ELaneSignalState::Uncontrolled)
+							{
+								bOutHasSnapshot = true;
+								if (FastState == ELaneSignalState::Green)
+								{
+									bOutGreen = true;
+									return;
+								}
+								if (FastState == ELaneSignalState::Yellow)
+								{
+									bOutYellow = true;
+								}
+							}
+							else if (IntersectionData->OpenLanes.FindRef(LaneIdx))
+							{
+								bOutGreen = true;
+							}
+						}
+					};
+
 					TArray<int32> TurnLanes;
 					Side.TurnTypeToLanes.MultiFind(Binding.SignalTurnType, TurnLanes);
 
 					if (TurnLanes.Num() > 0)
 					{
-						bool bAnyOpen = false;
-						for (const int32 LaneIdx : TurnLanes)
+						bool bAnyGreen = false;
+						bool bAnyYellow = false;
+						bool bHasSnapshot = false;
+						EvaluateLanesSignal(TurnLanes, bAnyGreen, bAnyYellow, bHasSnapshot);
+
+						if (!bAnyGreen && bHasSnapshot && bAnyYellow)
 						{
-							if (IntersectionData->OpenLanes.FindRef(LaneIdx))
+							NextState = EProceduralSignalVisualState::YellowFull;
+						}
+						else
+						{
+							switch (Binding.SignalTurnType)
 							{
-								bAnyOpen = true;
+							case ETurnType::LeftTurn:
+								NextState = bAnyGreen ? EProceduralSignalVisualState::GreenLeftArrow : EProceduralSignalVisualState::RedLeftArrow;
+								break;
+							case ETurnType::RightTurn:
+								NextState = bAnyGreen ? EProceduralSignalVisualState::GreenRightArrow : EProceduralSignalVisualState::RedFull;
+								break;
+							case ETurnType::Straight:
+							default:
+								NextState = bAnyGreen ? EProceduralSignalVisualState::GreenStraightArrow : EProceduralSignalVisualState::RedStraightArrow;
 								break;
 							}
-						}
-
-						switch (Binding.SignalTurnType)
-						{
-						case ETurnType::LeftTurn:
-							NextState = bAnyOpen ? EProceduralSignalVisualState::GreenLeftArrow : EProceduralSignalVisualState::RedLeftArrow;
-							break;
-						case ETurnType::RightTurn:
-							NextState = bAnyOpen ? EProceduralSignalVisualState::GreenRightArrow : EProceduralSignalVisualState::RedFull;
-							break;
-						case ETurnType::Straight:
-						default:
-							NextState = bAnyOpen ? EProceduralSignalVisualState::GreenStraightArrow : EProceduralSignalVisualState::RedStraightArrow;
-							break;
 						}
 					}
 					else if (Side.Lanes.Num() > 0)
 					{
-						bool bAnySideLaneOpen = false;
-						for (const int32 LaneIdx : Side.Lanes)
+						bool bAnyGreen = false;
+						bool bAnyYellow = false;
+						bool bHasSnapshot = false;
+						EvaluateLanesSignal(Side.Lanes, bAnyGreen, bAnyYellow, bHasSnapshot);
+						if (!bAnyGreen && bHasSnapshot && bAnyYellow)
 						{
-							if (IntersectionData->OpenLanes.FindRef(LaneIdx))
-							{
-								bAnySideLaneOpen = true;
-								break;
-							}
+							NextState = EProceduralSignalVisualState::YellowFull;
 						}
-						NextState = bAnySideLaneOpen ? EProceduralSignalVisualState::GreenFull : EProceduralSignalVisualState::RedFull;
+						else
+						{
+							NextState = bAnyGreen ? EProceduralSignalVisualState::GreenFull : EProceduralSignalVisualState::RedFull;
+						}
 					}
 				}
 			}

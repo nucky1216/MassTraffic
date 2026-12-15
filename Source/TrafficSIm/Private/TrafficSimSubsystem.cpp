@@ -27,6 +27,7 @@
 #include "MassRepresentationTypes.h"
 #include "MassRepresentationFragments.h"
 #include "MassVisualizationTrait.h"
+#include "IntersectionConflictSolver.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "RoadTrafficEditSubsystem.h"
 
@@ -136,6 +137,11 @@ void UTrafficSimSubsystem::Deinitialize()
 	ManagedSpawnSources.Empty();
 	OwnedVehicleConfigTypes.Empty();
 	CachedVehicleLengths.Empty();
+	CachedVehicleWidths.Empty();
+	IntersectionConflicts.Empty();
+	LaneToConflictIndices.Empty();
+	RecordedCollisions.Empty();
+	ReportedCollisionEntityPairs.Empty();
 	EntityTemplates.Empty();
 	ActiveSimulationConfig = nullptr;
 	FWorldDelegates::OnWorldInitializedActors.RemoveAll(this);
@@ -1472,11 +1478,14 @@ void UTrafficSimSubsystem::InitOnPostLoadMap(const UWorld::FActorsInitializedPar
 
 	for (TActorIterator<AZoneGraphData> It(World); It; ++It)
 	{
-		const AZoneGraphData* ZoneGraphDataTemp = *It;
+		AZoneGraphData* ZoneGraphDataTemp = *It;
 		if (ZoneGraphDataTemp && ZoneGraphDataTemp->IsValidLowLevel())
 		{
+			ZoneGraphData = ZoneGraphDataTemp;
 			ZoneGraphStorage = &ZoneGraphDataTemp->GetStorage();
+			mutableZoneGraphSotrage = &ZoneGraphDataTemp->GetStorageMutable();
 			InitializeLaneToEntitiesMap();
+			RebuildIntersectionConflictTable();
 			return;
 		}
 	}
@@ -1580,6 +1589,7 @@ void UTrafficSimSubsystem::ClearRemovedTrafficState(const TArray<FName>& Removed
 		Lane.Value.Reset();
 	}
 	VehIDToEntityMap.Reset();
+	ClearRecordedCollisions();
 	BroadcastEntityDestoryEvent(RemovedVehicleIds);
 }
 
@@ -1889,6 +1899,7 @@ bool UTrafficSimSubsystem::InitializeSimulationRuntime(const UTrafficSimulationC
 	OwnedVehicleConfigTypes.Reset();
 	EntityTemplates.Reset();
 	CachedVehicleLengths.Reset();
+	CachedVehicleWidths.Reset();
 	UMassRepresentationSubsystem* RepSubsystem = UWorld::GetSubsystem<UMassRepresentationSubsystem>(OwnerWorld);
 	for (const FMassSpawnedEntityType& Type : Config->VehicleTypes)
 	{
@@ -1906,6 +1917,7 @@ bool UTrafficSimSubsystem::InitializeSimulationRuntime(const UTrafficSimulationC
 		}
 
 		float ManualLength = 400.0f;
+		float ManualWidth = 190.0f;
 		int32 StaticMeshDescIdx = INDEX_NONE;
 		for (const FInstancedStruct& Frag : Template.GetInitialFragmentValues())
 		{
@@ -1914,6 +1926,7 @@ bool UTrafficSimSubsystem::InitializeSimulationRuntime(const UTrafficSimulationC
 				if (const FMassVehicleMovementFragment* InitMove = Frag.GetPtr<FMassVehicleMovementFragment>())
 				{
 					ManualLength = FMath::Max(200.0f, InitMove->VehicleLength);
+					ManualWidth = FMath::Clamp(InitMove->VehicleWidth, 120.0f, 340.0f);
 				}
 			}
 			else if (Frag.GetScriptStruct() == FMassRepresentationFragment::StaticStruct())
@@ -1925,9 +1938,10 @@ bool UTrafficSimSubsystem::InitializeSimulationRuntime(const UTrafficSimulationC
 			}
 		}
 
-		auto MeasureVisualDescXLength = [](const FStaticMeshInstanceVisualizationDesc& Desc) -> float
+		auto MeasureVisualDescDimensions = [](const FStaticMeshInstanceVisualizationDesc& Desc, float& OutLenX, float& OutWidthY)
 		{
-			float MaxLen = 0.0f;
+			OutLenX = 0.0f;
+			OutWidthY = 0.0f;
 			for (const FMassStaticMeshInstanceVisualizationMeshDesc& MeshDesc : Desc.Meshes)
 			{
 				if (IsValid(MeshDesc.Mesh))
@@ -1941,52 +1955,70 @@ bool UTrafficSimSubsystem::InitializeSimulationRuntime(const UTrafficSimulationC
 						}
 						const float MeshSpanX = static_cast<float>(Box.Max.X - Box.Min.X);
 						const float SymmetricSpanX = static_cast<float>(2.0 * FMath::Max(FMath::Max(0.0, Box.Max.X), FMath::Max(0.0, -Box.Min.X)));
-						const float CandidateLength = FMath::Max(MeshSpanX, SymmetricSpanX);
-						if (CandidateLength > 100.0f && CandidateLength < 3000.0f)
+						const float CandidateLen = FMath::Max(MeshSpanX, SymmetricSpanX);
+						if (CandidateLen > 100.0f && CandidateLen < 3000.0f)
 						{
-							MaxLen = FMath::Max(MaxLen, CandidateLength);
+							OutLenX = FMath::Max(OutLenX, CandidateLen);
+						}
+						const float MeshSpanY = static_cast<float>(Box.Max.Y - Box.Min.Y);
+						if (MeshSpanY > 100.0f && MeshSpanY < 450.0f)
+						{
+							OutWidthY = FMath::Max(OutWidthY, MeshSpanY);
 						}
 					}
 				}
 			}
-			return MaxLen;
 		};
 
 		float ResolvedLength = ManualLength;
+		float ResolvedWidth = ManualWidth;
 		bool bCalibratedFromMesh = false;
 		const bool bAllowMeshCalibration = Config->bAutoCalibrateVehicleLengthFromMeshBounds
 			&& (CVarTrafficAutoCalibrateVehicleLength.GetValueOnGameThread() != 0);
 		if (bAllowMeshCalibration)
 		{
 			float MaxMeshLength = 0.0f;
+			float MaxMeshWidth = 0.0f;
 			for (const UMassEntityTraitBase* Trait : EntityConfig->GetConfig().GetTraits())
 			{
 				if (const UMassVisualizationTrait* VisTrait = Cast<UMassVisualizationTrait>(Trait))
 				{
-					MaxMeshLength = FMath::Max(MaxMeshLength, MeasureVisualDescXLength(VisTrait->StaticMeshInstanceDesc));
+					float LenX = 0.0f, WidthY = 0.0f;
+					MeasureVisualDescDimensions(VisTrait->StaticMeshInstanceDesc, LenX, WidthY);
+					MaxMeshLength = FMath::Max(MaxMeshLength, LenX);
+					MaxMeshWidth = FMath::Max(MaxMeshWidth, WidthY);
 				}
 			}
 			if (MaxMeshLength <= 100.0f && RepSubsystem && StaticMeshDescIdx >= 0)
 			{
 				FMassInstancedStaticMeshInfoArrayView MeshInfos = RepSubsystem->GetMutableInstancedStaticMeshInfos();
-				MaxMeshLength = FMath::Max(MaxMeshLength, MeasureVisualDescXLength(MeshInfos[StaticMeshDescIdx].GetDesc()));
+				float LenX = 0.0f, WidthY = 0.0f;
+				MeasureVisualDescDimensions(MeshInfos[StaticMeshDescIdx].GetDesc(), LenX, WidthY);
+				MaxMeshLength = FMath::Max(MaxMeshLength, LenX);
+				MaxMeshWidth = FMath::Max(MaxMeshWidth, WidthY);
 			}
 			if (MaxMeshLength > 100.0f)
 			{
 				ResolvedLength = MaxMeshLength;
 				bCalibratedFromMesh = true;
 			}
+			if (MaxMeshWidth > 100.0f)
+			{
+				ResolvedWidth = FMath::Clamp(MaxMeshWidth, 140.0f, 320.0f);
+			}
 		}
 
 		OwnedVehicleConfigTypes.Add(Type);
 		EntityTemplates.Add(&Template);
 		CachedVehicleLengths.Add(FMath::Max(200.0f, ResolvedLength));
-		UE_LOG(LogTrafficSim, Log, TEXT("InitializeSimulationRuntime: 车型[%d] %s 车长=%s (手填=%.1f -> 生效=%.1f cm)"),
+		CachedVehicleWidths.Add(ResolvedWidth);
+		UE_LOG(LogTrafficSim, Log, TEXT("InitializeSimulationRuntime: 车型[%d] %s 车长=%s (手填=%.1f -> 生效=%.1f cm, 宽=%.1f cm)"),
 			EntityTemplates.Num() - 1,
 			*EntityConfig->GetName(),
 			bCalibratedFromMesh ? TEXT("SM Bounds自动校准") : TEXT("手填配置"),
 			ManualLength,
-			CachedVehicleLengths.Last());
+			CachedVehicleLengths.Last(),
+			CachedVehicleWidths.Last());
 	}
 
 	if (EntityTemplates.IsEmpty())
@@ -2006,6 +2038,7 @@ bool UTrafficSimSubsystem::InitializeSimulationRuntime(const UTrafficSimulationC
 
 	InitializeLaneToEntitiesMap();
 	RebuildManagedSpawnSources();
+	RebuildIntersectionConflictTable();
 
 	if (UTrafficLightSubsystem* Lights = OwnerWorld->GetSubsystem<UTrafficLightSubsystem>())
 	{
@@ -2156,6 +2189,7 @@ void UTrafficSimSubsystem::RefreshManagedSpawnSourcesAfterGraphRebuild()
 		}
 	}
 	RebuildManagedSpawnSources();
+	RebuildIntersectionConflictTable();
 }
 
 bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnSpec>& Specs, TArray<FMassEntityHandle>* OutSpawned)
@@ -2196,6 +2230,7 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 		float CruiseSpeed = 50.0f;
 		float InitialSpeed = 35.0f;
 		float VehicleLength = 400.0f;
+		float VehicleWidth = 190.0f;
 		float ConflictYieldProb = 0.8f;
 		int32 NextLane = INDEX_NONE;
 		FName VehID = NAME_None;
@@ -2237,6 +2272,7 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 			Item.InitialSpeed = FMath::Min(Item.InitialSpeed, Spec.MaxInitialSpeedKmh);
 		}
 		Item.VehicleLength = GetCachedVehicleLengthForType(SafeTypeIndex);
+		Item.VehicleWidth = CachedVehicleWidths.IsValidIndex(SafeTypeIndex) ? CachedVehicleWidths[SafeTypeIndex] : 190.0f;
 		Item.ConflictYieldProb = FMath::Clamp(Spec.ConflictYieldProbability, 0.0f, 1.0f);
 		TArray<int32> NextLanes;
 		Item.NextLane = ChooseNextLaneDeterministic(Spec.LaneIndex, NextLanes);
@@ -2312,6 +2348,7 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 						MoveFrag->TargetSpeed = Item.CruiseSpeed;
 						MoveFrag->Speed = Item.InitialSpeed;
 						MoveFrag->VehicleLength = Item.VehicleLength;
+						MoveFrag->VehicleWidth = Item.VehicleWidth;
 						MoveFrag->NextLane = Item.NextLane;
 						MoveFrag->VehicleHandle = Entity;
 						MoveFrag->VehID = Item.VehID;
@@ -2319,6 +2356,9 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 						MoveFrag->FreezeTime = 0.0f;
 						MoveFrag->SignalWaitTime = 0.0f;
 						MoveFrag->bWaitingForSignal = false;
+						MoveFrag->bHasCollided = false;
+						MoveFrag->CollisionTimer = 0.0f;
+						MoveFrag->bYieldingAtConflict = false;
 					}
 
 					LiveSim->RegisterVehPlateID(Item.VehID, Entity);
@@ -2498,9 +2538,11 @@ bool UTrafficSimSubsystem::StartManagedSimulation(FString& OutError)
 	}
 
 	ResumeTrafficSpawning();
+	ClearRecordedCollisions();
 	ManagedRandomStream.Initialize(ActiveSimulationConfig->RandomSeed);
 	NextManagedVehicleSerial = 1;
 	InitializeLaneToEntitiesMap();
+	RebuildIntersectionConflictTable();
 	if (RebuildManagedSpawnSources() <= 0)
 	{
 		OutError = TEXT("当前路网未检测到任何可用的外围入口车道（可能全部存在 Incoming 连接或长度不足 3m）。");
@@ -2645,6 +2687,73 @@ void UTrafficSimSubsystem::TickManagedSpawning(const float DeltaSeconds, FMassEn
 	{
 		SpawnVehiclesBatch(Specs);
 	}
+}
+
+int32 UTrafficSimSubsystem::RebuildIntersectionConflictTable()
+{
+	if (!ZoneGraphStorage)
+	{
+		IntersectionConflicts.Reset();
+		LaneToConflictIndices.Reset();
+		return 0;
+	}
+	const TArray<FZoneShapeSnapshot>* Snapshots = IsValid(ZoneGraphData) ? &ZoneGraphData->GetShapeSnapshots() : nullptr;
+	return FIntersectionConflictSolver::BuildConflictTable(
+		*ZoneGraphStorage,
+		IntersectionConflicts,
+		LaneToConflictIndices,
+		Snapshots);
+}
+
+const TArray<int32>* UTrafficSimSubsystem::GetConflictIndicesForLane(const int32 LaneIndex) const
+{
+	return LaneToConflictIndices.Find(LaneIndex);
+}
+
+void UTrafficSimSubsystem::ReportTrafficCollision(const FTrafficCollisionEvent& Event, const uint64 EntityPairKey)
+{
+	if (ReportedCollisionEntityPairs.Contains(EntityPairKey))
+	{
+		return;
+	}
+	ReportedCollisionEntityPairs.Add(EntityPairKey);
+	RecordedCollisions.Add(Event);
+	UE_LOG(LogTrafficSim, Warning,
+		TEXT("路口碰撞事故: Zone=%d, 路径(%d vs %d), 车辆(%s vs %s), 坐标=(%.0f, %.0f)"),
+		Event.ZoneIndex,
+		Event.LaneIndexA,
+		Event.LaneIndexB,
+		*Event.VehicleIdA.ToString(),
+		*Event.VehicleIdB.ToString(),
+		Event.ImpactLocation.X,
+		Event.ImpactLocation.Y);
+	OnTrafficCollisionOccurred.Broadcast(Event);
+}
+
+void UTrafficSimSubsystem::ClearRecordedCollisions()
+{
+	RecordedCollisions.Reset();
+	ReportedCollisionEntityPairs.Reset();
+}
+
+int32 UTrafficSimSubsystem::GetActiveRandomSeed() const
+{
+	return IsValid(ActiveSimulationConfig) ? ActiveSimulationConfig->RandomSeed : 1337;
+}
+
+bool UTrafficSimSubsystem::IsIntersectionConflictYieldEnabled() const
+{
+	return !IsValid(ActiveSimulationConfig) || ActiveSimulationConfig->bEnableIntersectionConflictYield;
+}
+
+bool UTrafficSimSubsystem::IsIntersectionCollisionDetectionEnabled() const
+{
+	return !IsValid(ActiveSimulationConfig) || ActiveSimulationConfig->bEnableIntersectionCollisionDetection;
+}
+
+float UTrafficSimSubsystem::GetAccidentClearDurationSeconds() const
+{
+	return IsValid(ActiveSimulationConfig) ? FMath::Max(0.0f, ActiveSimulationConfig->AccidentClearDurationSeconds) : 0.0f;
 }
 
 

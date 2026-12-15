@@ -2,10 +2,13 @@
 
 
 #include "SpeedControlProcessor.h"
+#include "DrawDebugHelpers.h"
 #include "HAL/IConsoleManager.h"
+#include "IntersectionConflictSolver.h"
 #include "MassCommonFragments.h"
 #include "MassExecutionContext.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
+#include "TrafficTypes.h"
 
 namespace
 {
@@ -27,6 +30,24 @@ namespace
 		TEXT("TrafficSim.SpeedControl.MaxBrakeDecelCm"),
 		650.0f,
 		TEXT("车辆极限紧急制动减速度 (cm/s^2)"),
+		ECVF_Default);
+
+	static TAutoConsoleVariable<int32> CVarTrafficConflictEnableYield(
+		TEXT("TrafficSim.Conflict.EnableYield"),
+		1,
+		TEXT("是否启用路口交叉冲突确定性礼让避让 (1=启用, 0=关闭)"),
+		ECVF_Default);
+
+	static TAutoConsoleVariable<int32> CVarTrafficCollisionEnableOBB(
+		TEXT("TrafficSim.Collision.EnableIntersectionOBB"),
+		1,
+		TEXT("是否启用路口内 2D OBB 碰撞事故检测 (1=启用, 0=关闭)"),
+		ECVF_Default);
+
+	static TAutoConsoleVariable<int32> CVarTrafficCollisionDrawDebugMarker(
+		TEXT("TrafficSim.Collision.DrawDebugMarker"),
+		1,
+		TEXT("是否在碰撞事故车辆上方绘制红色圆形警示标记 (1=启用, 0=关闭)"),
 		ECVF_Default);
 }
 
@@ -116,26 +137,51 @@ FSpeedControlEvalOutput USpeedControlProcessor::EvaluateVehicleSpeedControl(cons
 		}
 	}
 
-	// 2. 在真实前车与虚拟停止线之间选择更近的有效约束（不限制 bIsFirst）
-	bool bUseFrontConstraint = false;
+	// 2. 在真实前车、虚拟停止线与交叉冲突礼让线之间选择最近的有效约束
+	enum class EConstraintKind : uint8
+	{
+		None,
+		StopLine,
+		RealFront,
+		ConflictYield
+	};
+
+	EConstraintKind ActiveKind = EConstraintKind::None;
 	float EffectiveGapCm = FLT_MAX;
 	float EffectiveFrontVCm = 0.0f;
 
-	if (bShouldStopAtLine && (!Input.bHasRealFront || DistToStopLineCm <= Input.RealFrontGapCm))
+	auto TryPickConstraint = [&ActiveKind, &EffectiveGapCm, &EffectiveFrontVCm](
+		const EConstraintKind Kind,
+		const float RawGapCm,
+		const float FrontVCm)
 	{
-		bUseFrontConstraint = true;
-		Out.bStopLineConstrained = true;
-		EffectiveGapCm = FMath::Max(1.0f, DistToStopLineCm - StopLineMarginCm);
-		EffectiveFrontVCm = 0.0f;
+		const float ClampedGap = FMath::Max(1.0f, RawGapCm);
+		if (ActiveKind == EConstraintKind::None || ClampedGap < EffectiveGapCm)
+		{
+			ActiveKind = Kind;
+			EffectiveGapCm = ClampedGap;
+			EffectiveFrontVCm = FMath::Max(0.0f, FrontVCm);
+		}
+	};
+
+	if (bShouldStopAtLine)
+	{
+		TryPickConstraint(EConstraintKind::StopLine, DistToStopLineCm - StopLineMarginCm, 0.0f);
 	}
-	else if (Input.bHasRealFront)
+	if (Input.bHasRealFront)
 	{
-		bUseFrontConstraint = true;
-		EffectiveGapCm = FMath::Max(1.0f, Input.RealFrontGapCm);
-		EffectiveFrontVCm = FMath::Max(0.0f, Input.RealFrontSpeedKmh) * KmhToCmPerSec;
+		TryPickConstraint(EConstraintKind::RealFront, Input.RealFrontGapCm, Input.RealFrontSpeedKmh * KmhToCmPerSec);
+	}
+	if (Input.bHasConflictYield)
+	{
+		TryPickConstraint(EConstraintKind::ConflictYield, Input.ConflictYieldGapCm, 0.0f);
 	}
 
-	// 3. 统一 cm/s 量纲 IDM 控速 + 防越线紧急制动
+	const bool bUseFrontConstraint = (ActiveKind != EConstraintKind::None);
+	Out.bStopLineConstrained = (ActiveKind == EConstraintKind::StopLine);
+	Out.bYieldingAtConflict = (ActiveKind == EConstraintKind::ConflictYield);
+
+	// 3. 统一 cm/s 量纲 IDM 控速 + 防穿透/防越线紧急制动护栏
 	float AccelCm = aMaxCm * (1.0f - FMath::Pow(vCm / v0Cm, Delta));
 	if (bUseFrontConstraint)
 	{
@@ -151,7 +197,7 @@ FSpeedControlEvalOutput USpeedControlProcessor::EvaluateVehicleSpeedControl(cons
 
 	float TargetVCm = FMath::Clamp(vCm + AccelCm * Input.DeltaTime, 0.0f, MaxVCm);
 
-	if (Out.bStopLineConstrained)
+	if (ActiveKind == EConstraintKind::StopLine)
 	{
 		const float MinEmergencyStopDistCm = (vCm * vCm) / (2.0f * bMaxBrakeCm) + StopLineMarginCm;
 		if (DistToStopLineCm <= MinEmergencyStopDistCm)
@@ -164,10 +210,11 @@ FSpeedControlEvalOutput USpeedControlProcessor::EvaluateVehicleSpeedControl(cons
 			TargetVCm = FMath::Min(TargetVCm, SafeMaxStepVCm);
 		}
 	}
-	else if (Input.bHasRealFront)
+	else if (ActiveKind == EConstraintKind::RealFront || ActiveKind == EConstraintKind::ConflictYield)
 	{
-		constexpr float MinSafeBumperGapCm = 120.0f;
-		if (Input.RealFrontGapCm <= MinSafeBumperGapCm)
+		const float MinSafeGapCm = (ActiveKind == EConstraintKind::RealFront) ? 120.0f : 20.0f;
+		const float RawGapCm = (ActiveKind == EConstraintKind::RealFront) ? Input.RealFrontGapCm : Input.ConflictYieldGapCm;
+		if (RawGapCm <= MinSafeGapCm)
 		{
 			TargetVCm = (EffectiveFrontVCm <= 5.0f) ? 0.0f : FMath::Min(TargetVCm, EffectiveFrontVCm);
 		}
@@ -175,14 +222,14 @@ FSpeedControlEvalOutput USpeedControlProcessor::EvaluateVehicleSpeedControl(cons
 		{
 			const float ExcessVCm = FMath::Max(0.0f, vCm - EffectiveFrontVCm);
 			const float EmergencyDistCm = (ExcessVCm > 0.0f)
-				? ((vCm * vCm - EffectiveFrontVCm * EffectiveFrontVCm) / (2.0f * bMaxBrakeCm) + MinSafeBumperGapCm)
-				: MinSafeBumperGapCm;
-			if (Input.RealFrontGapCm <= EmergencyDistCm)
+				? ((vCm * vCm - EffectiveFrontVCm * EffectiveFrontVCm) / (2.0f * bMaxBrakeCm) + MinSafeGapCm)
+				: MinSafeGapCm;
+			if (RawGapCm <= EmergencyDistCm)
 			{
 				const float EmergencyBrakeVCm = FMath::Max(EffectiveFrontVCm, vCm - bMaxBrakeCm * Input.DeltaTime);
 				TargetVCm = FMath::Min(TargetVCm, EmergencyBrakeVCm);
 			}
-			const float AllowedAdvanceCm = FMath::Max(0.0f, Input.RealFrontGapCm - MinSafeBumperGapCm) + EffectiveFrontVCm * Input.DeltaTime;
+			const float AllowedAdvanceCm = FMath::Max(0.0f, RawGapCm - MinSafeGapCm) + EffectiveFrontVCm * Input.DeltaTime;
 			const float SafeFollowStepVCm = AllowedAdvanceCm / Input.DeltaTime;
 			if (TargetVCm * Input.DeltaTime > AllowedAdvanceCm)
 			{
@@ -200,10 +247,11 @@ FSpeedControlEvalOutput USpeedControlProcessor::EvaluateVehicleSpeedControl(cons
 	Out.NewTargetSpeedKmh = NewVCm / KmhToCmPerSec;
 	Out.NewSpeedKmh = NewVCm / KmhToCmPerSec;
 
-	// 4. 合法等灯计时与死锁滞留计时完全分离
+	// 4. 合法等灯/礼让计时与死锁滞留计时完全分离
 	const bool bStopped = (NewVCm <= 10.0f);
 	const bool bSignalWait = bStopped && (
 		Out.bStopLineConstrained
+		|| Out.bYieldingAtConflict
 		|| (Input.bHasRealFront && !Out.bStopLineConstrained && Input.bRealFrontWaitingForSignal && Input.RealFrontGapCm <= s0Cm + 300.0f));
 
 	if (bSignalWait)
@@ -237,9 +285,111 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 
 	const float DeltaTime = Context.GetDeltaTimeSeconds();
 	const bool bUseSnapshot = (CVarTrafficSpeedUseSnapshotSignal.GetValueOnGameThread() != 0);
+	const bool bEnableYield = TrafficSimSubsystem->IsIntersectionConflictYieldEnabled()
+		&& (CVarTrafficConflictEnableYield.GetValueOnGameThread() != 0);
+	const bool bEnableCollision = TrafficSimSubsystem->IsIntersectionCollisionDetectionEnabled()
+		&& (CVarTrafficCollisionEnableOBB.GetValueOnGameThread() != 0);
+	const float AccidentClearDuration = TrafficSimSubsystem->GetAccidentClearDurationSeconds();
+	const int32 ActiveRandomSeed = TrafficSimSubsystem->GetActiveRandomSeed();
+	const bool bDrawCollisionMarker = (CVarTrafficCollisionDrawDebugMarker.GetValueOnGameThread() != 0);
+	UWorld* OwnerWorld = GetWorld();
 
+	// 1. 收集本帧实体可写 Fragment 指针，用于 O(1) 路口 2D OBB 碰撞标记
+	TMap<FMassEntityHandle, FMassVehicleMovementFragment*> LiveVehiclesByHandle;
+	if (bEnableCollision && !TrafficSimSubsystem->IntersectionConflicts.IsEmpty())
+	{
+		EntityQuery.ForEachEntityChunk(EntityManager, Context,
+			[&LiveVehiclesByHandle](FMassExecutionContext& ExecContext)
+			{
+				TArrayView<FMassVehicleMovementFragment> List = ExecContext.GetMutableFragmentView<FMassVehicleMovementFragment>();
+				const int32 Num = ExecContext.GetNumEntities();
+				for (int32 i = 0; i < Num; ++i)
+				{
+					LiveVehiclesByHandle.Add(ExecContext.GetEntity(i), &List[i]);
+				}
+			});
+
+		for (const FIntersectionConflictPair& Conflict : TrafficSimSubsystem->IntersectionConflicts)
+		{
+			const TArray<FLaneVehicle>* LaneAVehs = TrafficSimSubsystem->LaneToEntitiesMap.Find(Conflict.LaneA);
+			const TArray<FLaneVehicle>* LaneBVehs = TrafficSimSubsystem->LaneToEntitiesMap.Find(Conflict.LaneB);
+			if (!LaneAVehs || LaneAVehs->IsEmpty() || !LaneBVehs || LaneBVehs->IsEmpty())
+			{
+				continue;
+			}
+
+			for (const FLaneVehicle& VehA : *LaneAVehs)
+			{
+				FMassVehicleMovementFragment* FragA = LiveVehiclesByHandle.FindRef(VehA.EntityHandle);
+				if (!FragA)
+				{
+					continue;
+				}
+				const float WindowA = FragA->VehicleLength * 0.5f + 260.0f;
+				if (FMath::Abs(FragA->LaneLocation.DistanceAlongLane - Conflict.DistOnA) > WindowA)
+				{
+					continue;
+				}
+
+				for (const FLaneVehicle& VehB : *LaneBVehs)
+				{
+					if (VehA.EntityHandle == VehB.EntityHandle)
+					{
+						continue;
+					}
+					FMassVehicleMovementFragment* FragB = LiveVehiclesByHandle.FindRef(VehB.EntityHandle);
+					if (!FragB)
+					{
+						continue;
+					}
+					const float WindowB = FragB->VehicleLength * 0.5f + 260.0f;
+					if (FMath::Abs(FragB->LaneLocation.DistanceAlongLane - Conflict.DistOnB) > WindowB)
+					{
+						continue;
+					}
+
+					if (FIntersectionConflictSolver::Check2DOBBOverlap(
+						FragA->LaneLocation.Position,
+						FragA->LaneLocation.Direction,
+						FragA->VehicleLength * 0.5f,
+						FragA->VehicleWidth * 0.5f,
+						FragB->LaneLocation.Position,
+						FragB->LaneLocation.Direction,
+						FragB->VehicleLength * 0.5f,
+						FragB->VehicleWidth * 0.5f,
+						-10.0f))
+					{
+						FragA->bHasCollided = true;
+						FragA->Speed = 0.0f;
+						FragA->TargetSpeed = 0.0f;
+						FragB->bHasCollided = true;
+						FragB->Speed = 0.0f;
+						FragB->TargetSpeed = 0.0f;
+
+						const uint32 IdxA = static_cast<uint32>(VehA.EntityHandle.Index);
+						const uint32 IdxB = static_cast<uint32>(VehB.EntityHandle.Index);
+						const uint32 LoIdx = FMath::Min(IdxA, IdxB);
+						const uint32 HiIdx = FMath::Max(IdxA, IdxB);
+						const uint64 PairKey = (static_cast<uint64>(LoIdx) << 32) | static_cast<uint64>(HiIdx);
+
+						FTrafficCollisionEvent Event;
+						Event.ZoneIndex = Conflict.ZoneIndex;
+						Event.LaneIndexA = Conflict.LaneA;
+						Event.LaneIndexB = Conflict.LaneB;
+						Event.VehicleIdA = FragA->VehID;
+						Event.VehicleIdB = FragB->VehID;
+						Event.ImpactLocation = (FragA->LaneLocation.Position + FragB->LaneLocation.Position) * 0.5;
+						Event.SimTimeSeconds = TrafficLightSubsystem->GetSignalSimTimeSeconds();
+						TrafficSimSubsystem->ReportTrafficCollision(Event, PairKey);
+					}
+				}
+			}
+		}
+	}
+
+	// 2. 逐车速度控制与冲突礼让求解
 	EntityQuery.ForEachEntityChunk(EntityManager, Context,
-		[this, DeltaTime, bUseSnapshot](FMassExecutionContext& ExecContext)
+		[this, DeltaTime, bUseSnapshot, bEnableYield, AccidentClearDuration, ActiveRandomSeed, bDrawCollisionMarker, OwnerWorld, &LiveVehiclesByHandle, &EntityManager](FMassExecutionContext& ExecContext)
 		{
 			const int32 NumEntities = ExecContext.GetNumEntities();
 			TArrayView<FMassVehicleMovementFragment> VehicleMovementList =
@@ -248,6 +398,34 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 			for (int32 i = 0; i < NumEntities; ++i)
 			{
 				FMassVehicleMovementFragment& VM = VehicleMovementList[i];
+				if (VM.bHasCollided)
+				{
+					VM.Speed = 0.0f;
+					VM.TargetSpeed = 0.0f;
+					VM.FreezeTime = 0.0f;
+					VM.CollisionTimer += DeltaTime;
+					if (bDrawCollisionMarker && OwnerWorld && OwnerWorld->IsGameWorld())
+					{
+						DrawDebugCircle(
+							OwnerWorld,
+							VM.LaneLocation.Position + FVector(0.0, 0.0, 220.0),
+							180.0f,
+							16,
+							FColor::Red,
+							false,
+							0.0f,
+							0,
+							8.0f,
+							FVector(1.0f, 0.0f, 0.0f),
+							FVector(0.0f, 1.0f, 0.0f),
+							false);
+					}
+					if (AccidentClearDuration > 0.0f && VM.CollisionTimer >= AccidentClearDuration)
+					{
+						EntityManager.Defer().AddTag<FVehicleDeleteTag>(ExecContext.GetEntity(i));
+					}
+					continue;
+				}
 
 				const FMassVehicleMovementFragment* RealFront = nullptr;
 				TrafficSimSubsystem->FindFrontVehicle(
@@ -295,6 +473,93 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 					RealFrontGapCm = ForwardGapCm;
 				}
 
+				bool bHasConflictYield = false;
+				float MinConflictYieldGapCm = FLT_MAX;
+				bool bBlockedByAccident = false;
+				if (bEnableYield && !TrafficSimSubsystem->IntersectionConflicts.IsEmpty())
+				{
+					const FMassEntityHandle SelfHandle = ExecContext.GetEntity(i);
+					const uint64 SelfSerial = static_cast<uint64>(static_cast<uint32>(SelfHandle.Index));
+					const int32 CurLaneIdx = VM.LaneLocation.LaneHandle.Index;
+
+					auto EvalConflictsOnPath = [&](const int32 PathLaneIdx, const bool bIsCurrentLane)
+					{
+						const TArray<int32>* ConflictIndices = TrafficSimSubsystem->GetConflictIndicesForLane(PathLaneIdx);
+						if (!ConflictIndices)
+						{
+							return;
+						}
+						for (const int32 ConflictIdx : *ConflictIndices)
+						{
+							if (!TrafficSimSubsystem->IntersectionConflicts.IsValidIndex(ConflictIdx))
+							{
+								continue;
+							}
+							const FIntersectionConflictPair& Pair = TrafficSimSubsystem->IntersectionConflicts[ConflictIdx];
+							const bool bSelfIsA = (Pair.LaneA == PathLaneIdx);
+							const int32 OtherLaneIdx = bSelfIsA ? Pair.LaneB : Pair.LaneA;
+							const float SelfConflictArc = bSelfIsA ? Pair.DistOnA : Pair.DistOnB;
+							const float OtherConflictArc = bSelfIsA ? Pair.DistOnB : Pair.DistOnA;
+							const int32 SelfPrio = bSelfIsA ? Pair.PriorityA : Pair.PriorityB;
+							const int32 OtherPrio = bSelfIsA ? Pair.PriorityB : Pair.PriorityA;
+							const float SelfDistToConflict = bIsCurrentLane
+								? (SelfConflictArc - VM.LaneLocation.DistanceAlongLane)
+								: (VM.LeftDistance + SelfConflictArc);
+
+							const TArray<FLaneVehicle>* OtherVehs = TrafficSimSubsystem->LaneToEntitiesMap.Find(OtherLaneIdx);
+							if (!OtherVehs || OtherVehs->IsEmpty())
+							{
+								continue;
+							}
+
+							for (const FLaneVehicle& OtherVeh : *OtherVehs)
+							{
+								if (OtherVeh.EntityHandle == SelfHandle)
+								{
+									continue;
+								}
+								const FMassVehicleMovementFragment* LiveOther = LiveVehiclesByHandle.FindRef(OtherVeh.EntityHandle);
+								const FMassVehicleMovementFragment& OtherFrag = LiveOther ? *LiveOther : OtherVeh.VehicleMovementFragment;
+
+								FIntersectionConflictEvalInput CInput;
+								CInput.ConflictId = ConflictIdx;
+								CInput.SelfLaneIndex = PathLaneIdx;
+								CInput.OtherLaneIndex = OtherLaneIdx;
+								CInput.SelfSerial = SelfSerial;
+								CInput.OtherSerial = static_cast<uint64>(static_cast<uint32>(OtherVeh.EntityHandle.Index));
+								CInput.SelfPriority = SelfPrio;
+								CInput.OtherPriority = OtherPrio;
+								CInput.SelfDistToConflictCm = SelfDistToConflict;
+								CInput.OtherDistToConflictCm = OtherConflictArc - OtherFrag.LaneLocation.DistanceAlongLane;
+								CInput.SelfSpeedCmPerSec = FMath::Max(0.0f, VM.Speed) * KmhToCmPerSec;
+								CInput.OtherSpeedCmPerSec = FMath::Max(0.0f, OtherFrag.Speed) * KmhToCmPerSec;
+								CInput.SelfHalfLengthCm = VM.VehicleLength * 0.5f;
+								CInput.OtherHalfLengthCm = OtherFrag.VehicleLength * 0.5f;
+								CInput.OtherHalfWidthCm = OtherFrag.VehicleWidth * 0.5f;
+								CInput.SelfYieldProbability = VM.ConflictYieldProbability;
+								CInput.bOtherCollided = OtherFrag.bHasCollided;
+								CInput.RandomSeed = ActiveRandomSeed;
+
+								const FIntersectionConflictEvalResult COut = FIntersectionConflictSolver::EvaluateSingleConflictYield(CInput);
+								if (COut.bShouldYield && COut.VirtualStopGapCm < MinConflictYieldGapCm)
+								{
+									bHasConflictYield = true;
+									MinConflictYieldGapCm = COut.VirtualStopGapCm;
+									bBlockedByAccident = bBlockedByAccident || COut.bBlockedByAccident;
+								}
+							}
+						}
+					};
+
+					EvalConflictsOnPath(CurLaneIdx, true);
+					if (VM.NextLane != INDEX_NONE
+						&& VM.LeftDistance < 2600.0f
+						&& (NextSignal == ELaneSignalState::Green || NextSignal == ELaneSignalState::Uncontrolled))
+					{
+						EvalConflictsOnPath(VM.NextLane, false);
+					}
+				}
+
 				FSpeedControlEvalInput EvalInput;
 				EvalInput.DeltaTime = DeltaTime;
 				EvalInput.CurrentSpeedKmh = VM.Speed;
@@ -306,7 +571,10 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 				EvalInput.bHasRealFront = (RealFront != nullptr);
 				EvalInput.RealFrontGapCm = RealFrontGapCm;
 				EvalInput.RealFrontSpeedKmh = RealFront ? RealFront->Speed : 0.0f;
-				EvalInput.bRealFrontWaitingForSignal = RealFront ? RealFront->bWaitingForSignal : false;
+				EvalInput.bRealFrontWaitingForSignal = RealFront ? (RealFront->bWaitingForSignal || RealFront->bHasCollided) : false;
+				EvalInput.bHasConflictYield = bHasConflictYield;
+				EvalInput.ConflictYieldGapCm = MinConflictYieldGapCm;
+				EvalInput.bConflictBlockedByAccident = bBlockedByAccident;
 				EvalInput.CurrentSignalWaitTime = VM.SignalWaitTime;
 				EvalInput.CurrentFreezeTime = VM.FreezeTime;
 
@@ -316,6 +584,7 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 				VM.SignalWaitTime = EvalOut.NewSignalWaitTime;
 				VM.FreezeTime = EvalOut.NewFreezeTime;
 				VM.bWaitingForSignal = EvalOut.bWaitingForSignal;
+				VM.bYieldingAtConflict = EvalOut.bYieldingAtConflict;
 			}
 		});
 }

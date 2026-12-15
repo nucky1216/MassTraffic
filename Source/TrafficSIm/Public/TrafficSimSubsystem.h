@@ -13,6 +13,7 @@
 #include "Engine/DataTable.h"
 #include "TrafficTypes.h"
 #include "TrafficSimulationConfig.h"
+#include "IntersectionConflictTypes.h"
 #include "TimerManager.h"
 #include "Templates/Atomic.h"
 
@@ -36,6 +37,9 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnEntityDestroy,
 
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnManagedSimulationStateChanged,
 	bool, bIsRunning);
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnTrafficCollisionOccurred,
+	const FTrafficCollisionEvent&, CollisionEvent);
 
 DECLARE_DYNAMIC_DELEGATE_OneParam(FEntityActorReady, AActor*, VeActor);
 
@@ -72,9 +76,13 @@ struct FLaneVehicle
 		VehicleMovementFragment.TargetSpeed = InFrag.TargetSpeed;
 		VehicleMovementFragment.VehicleHandle = InFrag.VehicleHandle;
 		VehicleMovementFragment.VehicleLength = InFrag.VehicleLength;
+		VehicleMovementFragment.VehicleWidth = InFrag.VehicleWidth;
 		VehicleMovementFragment.bWaitingForSignal = InFrag.bWaitingForSignal;
 		VehicleMovementFragment.SignalWaitTime = InFrag.SignalWaitTime;
 		VehicleMovementFragment.FreezeTime = InFrag.FreezeTime;
+		VehicleMovementFragment.bHasCollided = InFrag.bHasCollided;
+		VehicleMovementFragment.CollisionTimer = InFrag.CollisionTimer;
+		VehicleMovementFragment.bYieldingAtConflict = InFrag.bYieldingAtConflict;
 		VehicleMovementFragment.ConflictYieldProbability = InFrag.ConflictYieldProbability;
 		VehicleMovementFragment.VehID = InFrag.VehID;
 	}
@@ -99,6 +107,30 @@ public:
 
 	UPROPERTY(BlueprintAssignable, Category = "TrafficSim|Runtime")
 	FOnManagedSimulationStateChanged OnManagedSimulationStateChanged;
+
+	UPROPERTY(BlueprintAssignable, Category = "TrafficSim|Runtime")
+	FOnTrafficCollisionOccurred OnTrafficCollisionOccurred;
+
+	/** 重建路口内部交叉/合流冲突静态索引表 */
+	int32 RebuildIntersectionConflictTable();
+
+	/** 查询某条转向路径在静态冲突表中的关联冲突索引 */
+	const TArray<int32>* GetConflictIndicesForLane(int32 LaneIndex) const;
+
+	/** 去重登记并广播路口碰撞事故 */
+	void ReportTrafficCollision(const FTrafficCollisionEvent& Event, uint64 EntityPairKey);
+
+	/** 清空本轮运行记录的碰撞事故 */
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|Runtime", meta = (DisplayName = "清空碰撞事故记录"))
+	void ClearRecordedCollisions();
+
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|Runtime", meta = (DisplayName = "获取已记录碰撞事故数"))
+	int32 GetRecordedCollisionCount() const { return RecordedCollisions.Num(); }
+
+	int32 GetActiveRandomSeed() const;
+	bool IsIntersectionConflictYieldEnabled() const;
+	bool IsIntersectionCollisionDetectionEnabled() const;
+	float GetAccidentClearDurationSeconds() const;
 
 	/** 统一初始化交通仿真运行时（零 AMassSpawner 模式入口） */
 	UFUNCTION(BlueprintCallable, Category = "TrafficSim|Runtime", meta = (DisplayName = "初始化统一交通仿真运行时"))
@@ -235,6 +267,9 @@ public:
 
 	TMap<int32, TArray<int32>> AdjMergeLanes;
 	TMap<int32, TArray<FLaneVehicle>> LaneToEntitiesMap;
+	TArray<FIntersectionConflictPair> IntersectionConflicts;
+	TMap<int32, TArray<int32>> LaneToConflictIndices;
+	TArray<FTrafficCollisionEvent> RecordedCollisions;
 	TConstArrayView<FMassSpawnedEntityType> VehicleConfigTypes;
 	TArray<const FMassEntityTemplate*> EntityTemplates;
 	FZoneGraphTag ConnectorTag;
@@ -258,6 +293,8 @@ private:
 	uint64 NextManagedVehicleSerial = 1;
 	FRandomStream ManagedRandomStream;
 	TArray<float> CachedVehicleLengths;
+	TArray<float> CachedVehicleWidths;
+	TSet<uint64> ReportedCollisionEntityPairs;
 
 	UPROPERTY(Transient)
 	TObjectPtr<UTrafficSimulationConfig> ActiveSimulationConfig = nullptr;

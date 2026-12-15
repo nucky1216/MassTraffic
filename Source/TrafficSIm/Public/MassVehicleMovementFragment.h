@@ -53,6 +53,9 @@ struct TRAFFICSIM_API FMassVehicleMovementFragment : public FMassFragment
     UPROPERTY(EditAnywhere, Category = "Initialize")
     float VehicleLength = 400.f;
 
+    UPROPERTY(EditAnywhere, Category = "Initialize", meta = (DisplayName = "车宽(cm)"))
+    float VehicleWidth = 190.f;
+
 
     UPROPERTY(EditAnywhere, Category = "Initialize")
 	float CrossStopDistance = 800.f;
@@ -67,6 +70,9 @@ struct TRAFFICSIM_API FMassVehicleMovementFragment : public FMassFragment
     float FreezeTime = 0.0f;
 	float SignalWaitTime = 0.0f;
 	bool bWaitingForSignal = false;
+	bool bHasCollided = false;
+	float CollisionTimer = 0.0f;
+	bool bYieldingAtConflict = false;
 	FMassEntityHandle VehicleHandle;
 	float LeftDistance = 0.f;
     FZoneGraphTag LaneSpeedTag;
