@@ -267,6 +267,7 @@ void AZoneGraphDrawActor::NotifyDraftChanged()
 	ClearSignalPreview();
 	HideSignalPanel();
 	LastDraftValidation = FZGVizDraftValidationResult();
+	RefreshEdgeMarkerLabels();
 	UpdatePanelPreviewStatus();
 	OnEditDraftChanged.Broadcast();
 }
@@ -596,6 +597,7 @@ bool AZoneGraphDrawActor::DiscardZoneGraphEditDraft()
 	ResetEditDraft();
 	bPanelProfileRefreshPending |= bProfilePanelNeedsRefresh;
 	ReleaseRoadEditorSessionIfUnused();
+	RefreshEdgeMarkerLabels();
 	SchedulePanelRefresh();
 	OnEditDraftChanged.Broadcast();
 	return true;
@@ -1054,7 +1056,7 @@ void AZoneGraphDrawActor::SyncMarkerSelection()
 bool AZoneGraphDrawActor::ShowEdgeMarkers(const int32 ZoneIndex)
 {
 	TArray<FZGVisualizeEdgeEntry> Edges;
-	if (!GetZoneEdges(ZoneIndex, Edges) || Edges.Num() == 0)
+	if (!GetEditingZoneEdges(ZoneIndex, Edges) || Edges.Num() == 0)
 	{
 		// 没有边就没什么可展开的，停在原地别把路口图标收掉。
 		return false;
@@ -1156,6 +1158,46 @@ bool AZoneGraphDrawActor::ShowEdgeMarkers(const int32 ZoneIndex)
 	UE_LOG(LogTemp, Verbose, TEXT("AZoneGraphDrawActor: edge view opened for zone %d with %d edge marker(s)."), ZoneIndex, EdgeMarkerComponents.Num());
 
 	return EdgeMarkerComponents.Num() > 0;
+}
+
+void AZoneGraphDrawActor::RefreshEdgeMarkerLabels()
+{
+	if (EdgeMarkerZoneIndex == INDEX_NONE || EdgeMarkerComponents.IsEmpty())
+	{
+		return;
+	}
+
+	TArray<FZGVisualizeEdgeEntry> Edges;
+	if (!GetEditingZoneEdges(EdgeMarkerZoneIndex, Edges))
+	{
+		return;
+	}
+
+	for (const FZGVisualizeEdgeEntry& Edge : Edges)
+	{
+		const TObjectPtr<UWidgetComponent>* CompPtr = EdgeMarkerComponents.Find(Edge.EdgeIndex);
+		UWidgetComponent* Component = CompPtr ? CompPtr->Get() : nullptr;
+		UZGVizClickableWidget* Marker = Component ? Cast<UZGVizClickableWidget>(Component->GetUserWidgetObject()) : nullptr;
+		if (!Marker)
+		{
+			continue;
+		}
+
+		const bool bUsingCustomEdgeMarkerWidget = Marker->GetClass() != UZGVizClickableWidget::StaticClass();
+		const FString Label = bUsingCustomEdgeMarkerWidget
+			? FString::Printf(TEXT("%d 进"), Edge.Slots.Num())
+			: FString::Printf(TEXT("Edge %d - %d path(s)"), Edge.EdgeIndex, Edge.Lanes.Num());
+		const FString ToolTip = bUsingCustomEdgeMarkerWidget
+			? FString::Printf(TEXT("路口边 %d · %d 条进口道 / %d 条转向路径"), Edge.EdgeIndex, Edge.Slots.Num(), Edge.Lanes.Num())
+			: Label;
+
+		FZGVisualizePick Pick;
+		Pick.Kind = EZGVisualizePickKind::Edge;
+		Pick.ZoneIndex = EdgeMarkerZoneIndex;
+		Pick.EdgeIndex = Edge.EdgeIndex;
+		Marker->Configure(Pick, FText::FromString(ToolTip));
+		Marker->SetLabel(FText::FromString(Label));
+	}
 }
 
 void AZoneGraphDrawActor::HideEdgeMarkers()
@@ -2760,9 +2802,11 @@ bool AZoneGraphDrawActor::SetEdgeLaneProfile(const int32 ZoneIndex, const int32 
 		return false;
 	}
 
-	// 要改的目标集合：{快照下标, 入口下标}，用 TSet 去重。
+	// 要改的目标集合：{快照下标, 入口下标}，用 TSet 去重，并记录整组联动所需的有效反向标志。
 	TSet<TPair<int32, int32>> Targets;
+	TMap<TPair<int32, int32>, bool> TargetEffectiveReverse;
 	Targets.Add(TPair<int32, int32>(StartSnapshotIndex, EdgeIndex));
+	TargetEffectiveReverse.Add(TPair<int32, int32>(StartSnapshotIndex, EdgeIndex), false);
 
 	// 相邻形状靠**几何端点重合**来找，不走 Storage.LaneLinks。
 	//
@@ -2837,7 +2881,11 @@ bool AZoneGraphDrawActor::SetEdgeLaneProfile(const int32 ZoneIndex, const int32 
 
 			// 路段只有一份 profile；路口按匹配到的那个入口改。
 			const int32 EntryId = (Other.ShapeType == FZoneShapeType::Spline) ? 0 : PointIndex;
-			Targets.Add(TPair<int32, int32>(OtherIndex, EntryId));
+			const TPair<int32, int32> TargetKey(OtherIndex, EntryId);
+			Targets.Add(TargetKey);
+			// Spline 起点(0)背离起始路口时 Forward 与起始边相反需反转，终点接起始路口时同向不反转；相邻路口边则需互补反转。
+			const bool bOtherReverse = (Other.ShapeType == FZoneShapeType::Spline) ? (PointIndex == 0) : true;
+			TargetEffectiveReverse.Add(TargetKey, bOtherReverse);
 			Reached.Add({OtherIndex, PointIndex});
 			break;
 		}
@@ -2881,7 +2929,9 @@ bool AZoneGraphDrawActor::SetEdgeLaneProfile(const int32 ZoneIndex, const int32 
 				}
 
 				const int32 EntryId = (Other.ShapeType == FZoneShapeType::Spline) ? 0 : PointIndex;
-				Targets.Add(TPair<int32, int32>(OtherIndex, EntryId));
+				const TPair<int32, int32> FarKey(OtherIndex, EntryId);
+				Targets.Add(FarKey);
+				TargetEffectiveReverse.Add(FarKey, true);
 				break;
 			}
 		}
@@ -2906,6 +2956,23 @@ bool AZoneGraphDrawActor::SetEdgeLaneProfile(const int32 ZoneIndex, const int32 
 			UE_LOG(LogTemp, Warning, TEXT("AZoneGraphDrawActor: cannot update snapshot %d entry %d; no profiles were changed."),
 				Target.Key, Target.Value);
 			return false;
+		}
+		if (const bool* DesiredReverse = TargetEffectiveReverse.Find(Target))
+		{
+			if (Updated->ShapeType == FZoneShapeType::Spline)
+			{
+				Updated->bReverseLaneProfile = *DesiredReverse;
+			}
+			else if (Updated->ShapeType == FZoneShapeType::Polygon
+				&& Updated->Points.IsValidIndex(Target.Value)
+				&& Updated->AdjustedPoints.IsValidIndex(Target.Value))
+			{
+				const bool bInheritFlip = (Updated->Points[Target.Value].LaneProfile == FZoneShapePoint::InheritLaneProfile)
+					&& Updated->bReverseLaneProfile;
+				const bool bPointReverse = (*DesiredReverse) ^ bInheritFlip;
+				Updated->Points[Target.Value].bReverseLaneProfile = bPointReverse;
+				Updated->AdjustedPoints[Target.Value].bReverseLaneProfile = bPointReverse;
+			}
 		}
 		if (const int32* HighestSlot = HighestEditedSlotByEntry.Find(Target))
 		{
@@ -3078,6 +3145,7 @@ bool AZoneGraphDrawActor::CommitZoneGraph(const bool bFromEditor)
 		RebuildModel();
 		RedrawLines();
 	}
+	RefreshEdgeMarkerLabels();
 	RefreshSelectedEdgePanel();
 	OnEditDraftChanged.Broadcast();
 	OnRebuildFinished.Broadcast(bSuccess, LastRebuildError);

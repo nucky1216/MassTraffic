@@ -59,6 +59,14 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "ZGVisualize")
 	float PanelWidth = 240.0f;
 
+	/** 编辑边车道配比时是否仅显示与当前路段总宽一致的机动车道预设。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "ZGVisualize", meta = (DisplayName = "仅显示同总宽车道预设"))
+	bool bFilterProfilesByCurrentWidth = true;
+
+	/** 固定总宽预设匹配容差（cm）。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "ZGVisualize", meta = (DisplayName = "总宽匹配容差(cm)"))
+	float WidthMatchToleranceCm = 25.0f;
+
 protected:
 	virtual TSharedRef<SWidget> RebuildWidget() override;
 	virtual void NativeConstruct() override;

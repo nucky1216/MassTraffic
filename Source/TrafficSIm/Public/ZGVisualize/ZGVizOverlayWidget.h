@@ -126,4 +126,5 @@ private:
 	FText FeedbackMessage;
 	bool bSupportsCollapsedToolbar = false;
 	bool bEditToolsExpanded = false;
+	bool bPendingAutoPublish = false;
 };

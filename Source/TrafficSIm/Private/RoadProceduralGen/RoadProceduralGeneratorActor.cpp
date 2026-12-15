@@ -16,6 +16,7 @@
 #include "RoadProceduralGen/RoadProceduralStyleDataAsset.h"
 #include "RoadProceduralGen/TrafficSignalEdgeHUDWidget.h"
 #include "TrafficLightSubsystem.h"
+#include "TrafficSimSubsystem.h"
 #include "ZGVisualize/ZoneGraphDrawActor.h"
 #include "ZoneGraphData.h"
 #if WITH_EDITOR
@@ -238,6 +239,7 @@ void ARoadProceduralGeneratorActor::BindDrawActorDelegates()
 		LinkedDrawActor->OnRebuildFinished.AddDynamic(this, &ARoadProceduralGeneratorActor::HandleDrawActorRebuildFinished);
 		LinkedDrawActor->OnSelectionChanged.AddDynamic(this, &ARoadProceduralGeneratorActor::HandleDrawActorSelectionChanged);
 		LinkedDrawActor->OnSignalFocusedEdgeChanged.AddDynamic(this, &ARoadProceduralGeneratorActor::HandleDrawActorSignalFocusedEdgeChanged);
+		LinkedDrawActor->OnEditModeChanged.AddDynamic(this, &ARoadProceduralGeneratorActor::HandleDrawActorEditModeChanged);
 		bDelegatesBound = true;
 	}
 
@@ -247,6 +249,15 @@ void ARoadProceduralGeneratorActor::BindDrawActorDelegates()
 		{
 			EditSubsystem->OnPhaseChanged.AddDynamic(this, &ARoadProceduralGeneratorActor::HandleRoadEditPhaseChanged);
 			bPhaseDelegateBound = true;
+		}
+	}
+
+	if (!bSimStateDelegateBound && GetWorld())
+	{
+		if (UTrafficSimSubsystem* SimSubsystem = GetWorld()->GetSubsystem<UTrafficSimSubsystem>())
+		{
+			SimSubsystem->OnManagedSimulationStateChanged.AddDynamic(this, &ARoadProceduralGeneratorActor::HandleManagedSimulationStateChanged);
+			bSimStateDelegateBound = true;
 		}
 	}
 }
@@ -259,6 +270,7 @@ void ARoadProceduralGeneratorActor::UnbindDrawActorDelegates()
 		LinkedDrawActor->OnRebuildFinished.RemoveDynamic(this, &ARoadProceduralGeneratorActor::HandleDrawActorRebuildFinished);
 		LinkedDrawActor->OnSelectionChanged.RemoveDynamic(this, &ARoadProceduralGeneratorActor::HandleDrawActorSelectionChanged);
 		LinkedDrawActor->OnSignalFocusedEdgeChanged.RemoveDynamic(this, &ARoadProceduralGeneratorActor::HandleDrawActorSignalFocusedEdgeChanged);
+		LinkedDrawActor->OnEditModeChanged.RemoveDynamic(this, &ARoadProceduralGeneratorActor::HandleDrawActorEditModeChanged);
 	}
 	bDelegatesBound = false;
 
@@ -270,6 +282,15 @@ void ARoadProceduralGeneratorActor::UnbindDrawActorDelegates()
 		}
 	}
 	bPhaseDelegateBound = false;
+
+	if (bSimStateDelegateBound && GetWorld())
+	{
+		if (UTrafficSimSubsystem* SimSubsystem = GetWorld()->GetSubsystem<UTrafficSimSubsystem>())
+		{
+			SimSubsystem->OnManagedSimulationStateChanged.RemoveDynamic(this, &ARoadProceduralGeneratorActor::HandleManagedSimulationStateChanged);
+		}
+	}
+	bSimStateDelegateBound = false;
 }
 
 bool ARoadProceduralGeneratorActor::RebuildProceduralRoads()
@@ -547,13 +568,7 @@ bool ARoadProceduralGeneratorActor::SyncMarkingsAndFacilitiesFromSnapshots(TCons
 		return RebuildFromSnapshots(Snapshots);
 	}
 
-	if (Snapshots.GetData() != CachedWorkingSnapshots.GetData())
-	{
-		CachedWorkingSnapshots.Reset(Snapshots.Num());
-		CachedWorkingSnapshots.Append(Snapshots.GetData(), Snapshots.Num());
-	}
-
-	// 重算路段 effective lane profile 与路口边投影（不销毁/不重建 L1 SplineMesh 和 ProcMesh）
+	// 重算路段 effective lane profile 与路口边投影；若发现任意路段总宽变化 (>1cm) 或拓扑数量改变，立即回退整组 L1 路基重建
 	TArray<FRoadSegmentTopology> UpdatedSegments;
 	TArray<FIntersectionPolygonTopology> UpdatedIntersections;
 	FRoadLinkGroupRegistry UpdatedRegistry;
@@ -563,6 +578,33 @@ bool ARoadProceduralGeneratorActor::SyncMarkingsAndFacilitiesFromSnapshots(TCons
 		UpdatedSegments,
 		UpdatedIntersections,
 		UpdatedRegistry);
+
+	bool bRequiresFullBaseRebuild = (UpdatedSegments.Num() != ExtractedSegments.Num())
+		|| (UpdatedIntersections.Num() != ExtractedIntersections.Num());
+	if (!bRequiresFullBaseRebuild)
+	{
+		for (const FRoadSegmentTopology& NewSeg : UpdatedSegments)
+		{
+			const FRoadSegmentTopology* OldSeg = ExtractedSegments.FindByPredicate(
+				[SnapIdx = NewSeg.SnapshotIndex](const FRoadSegmentTopology& S) { return S.SnapshotIndex == SnapIdx; });
+			if (!OldSeg || !FMath::IsNearlyEqual(OldSeg->TotalWidthCm, NewSeg.TotalWidthCm, 1.0f))
+			{
+				bRequiresFullBaseRebuild = true;
+				break;
+			}
+		}
+	}
+	if (bRequiresFullBaseRebuild)
+	{
+		TArray<FZoneShapeSnapshot> SnapshotCopy(Snapshots.GetData(), Snapshots.Num());
+		return RebuildFromSnapshots(SnapshotCopy);
+	}
+
+	if (Snapshots.GetData() != CachedWorkingSnapshots.GetData())
+	{
+		CachedWorkingSnapshots.Reset(Snapshots.Num());
+		CachedWorkingSnapshots.Append(Snapshots.GetData(), Snapshots.Num());
+	}
 
 	ExtractedSegments = MoveTemp(UpdatedSegments);
 	ExtractedIntersections = MoveTemp(UpdatedIntersections);
@@ -867,30 +909,43 @@ void ARoadProceduralGeneratorActor::SyncCountdownAndHUDStates()
 	UpdateEdgeSignalHUDVisibility();
 }
 
-void ARoadProceduralGeneratorActor::UpdateEdgeSignalHUDVisibility()
+bool ARoadProceduralGeneratorActor::ShouldShowEdgeSignalHUD() const
 {
 	const UWorld* World = GetWorld();
-	const UTrafficLightSubsystem* LightSub = World ? World->GetSubsystem<UTrafficLightSubsystem>() : nullptr;
-	bool bHasAnyPreviewOverride = false;
-	if (LightSub)
+	if (!World || !World->IsGameWorld() || !bShowScreenSignalHUD || CVarScreenSignalHUD.GetValueOnGameThread() == 0)
 	{
-		FSignalPreviewLampOverride DummyOverride;
-		for (const FProceduralSignalCountdownBinding& Bind : CountdownBindings)
+		return false;
+	}
+
+	const UTrafficSimSubsystem* SimSub = World->GetSubsystem<UTrafficSimSubsystem>();
+	if (!SimSub || !SimSub->IsManagedSimulationRunning())
+	{
+		return false;
+	}
+
+	if (CurrentVisualMode == ERoadProceduralVisualMode::DraftEditing)
+	{
+		return false;
+	}
+
+	if (const AZoneGraphDrawActor* DrawActorPtr = LinkedDrawActor.Get())
+	{
+		if (DrawActorPtr->IsEdgeViewActive()
+			|| DrawActorPtr->IsEdgePanelVisible()
+			|| DrawActorPtr->IsSignalPanelVisible()
+			|| DrawActorPtr->ActiveEditMode == ERoadEditorToolMode::SignalPhase
+			|| DrawActorPtr->HasPendingZoneGraphEdits())
 		{
-			if (LightSub->GetIntersectionSignalPreviewOverride(Bind.IntersectionZoneIndex, DummyOverride))
-			{
-				bHasAnyPreviewOverride = true;
-				break;
-			}
+			return false;
 		}
 	}
 
-	const bool bIsGame = World && World->IsGameWorld();
-	const bool bShouldShow = bIsGame
-		&& bShowScreenSignalHUD
-		&& (CVarScreenSignalHUD.GetValueOnGameThread() != 0)
-		&& (CurrentVisualMode != ERoadProceduralVisualMode::DraftEditing || bHasAnyPreviewOverride);
+	return true;
+}
 
+void ARoadProceduralGeneratorActor::UpdateEdgeSignalHUDVisibility()
+{
+	const bool bShouldShow = ShouldShowEdgeSignalHUD();
 	for (UWidgetComponent* Comp : EdgeSignalHUDComponents)
 	{
 		if (IsValid(Comp))
@@ -1092,6 +1147,7 @@ void ARoadProceduralGeneratorActor::HandleDrawActorDraftChanged()
 			SyncMarkingsAndFacilitiesFromSnapshots(ActiveSnapshots);
 		}
 	}
+	UpdateEdgeSignalHUDVisibility();
 }
 
 void ARoadProceduralGeneratorActor::HandleDrawActorRebuildFinished(const bool bSuccess, const FString& Error)
@@ -1172,6 +1228,24 @@ void ARoadProceduralGeneratorActor::HandleDrawActorSelectionChanged(const int32 
 			TargetZoneGraphData.Get(),
 			MarkingISMSet,
 			LastMarkingStats);
+	}
+	UpdateEdgeSignalHUDVisibility();
+}
+
+void ARoadProceduralGeneratorActor::HandleDrawActorEditModeChanged(ERoadEditorToolMode /*NewMode*/)
+{
+	UpdateEdgeSignalHUDVisibility();
+}
+
+void ARoadProceduralGeneratorActor::HandleManagedSimulationStateChanged(const bool bIsRunning)
+{
+	if (bIsRunning)
+	{
+		SyncTrafficLightVisualStates();
+	}
+	else
+	{
+		UpdateEdgeSignalHUDVisibility();
 	}
 }
 

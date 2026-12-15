@@ -8,6 +8,7 @@
 #include "RoadProceduralGen/RoadSurfaceMarkingISMBuilder.h"
 #include "RoadProceduralGen/RoadsideDistrictAssembler.h"
 #include "RoadTrafficEditSubsystem.h"
+#include "ZGVisualize/ZGVisualizeTypes.h"
 #include "RoadProceduralGeneratorActor.generated.h"
 
 class AZoneGraphData;
@@ -113,6 +114,9 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadProcedural|HUD", meta = (DisplayName = "切换俯视角入口边相位倒计时HUD可见性"))
 	void SetScreenSignalHUDVisible(bool bVisible);
 
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|RoadProcedural|HUD")
+	bool ShouldShowEdgeSignalHUD() const;
+
 	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadProcedural", meta = (DisplayName = "全局开关等待热力图"))
 	void SetGlobalWaitHeatmapEnabled(bool bEnabled);
 
@@ -202,10 +206,16 @@ private:
 	UFUNCTION()
 	void HandleDrawActorSignalFocusedEdgeChanged(int32 ZoneIndex, int32 EdgeIndex);
 
+	UFUNCTION()
+	void HandleDrawActorEditModeChanged(ERoadEditorToolMode NewMode);
+
 	float ResolveSegmentHighlightMode(int32 SplineSnapshotIndex) const;
 
 	UFUNCTION()
 	void HandleRoadEditPhaseChanged(ERoadTrafficEditPhase NewPhase, const FString& Error);
+
+	UFUNCTION()
+	void HandleManagedSimulationStateChanged(bool bIsRunning);
 
 	void HandleIntersectionSignalStateChanged(int32 ZoneIndex);
 	void HandleSignalCountdownSecondChanged(int32 ZoneIndex);
@@ -250,6 +260,7 @@ private:
 	bool bGlobalWaitHeatmapEnabled = false;
 	bool bDelegatesBound = false;
 	bool bPhaseDelegateBound = false;
+	bool bSimStateDelegateBound = false;
 	bool bIsRebuildingProcedural = false;
 	FDelegateHandle SignalStateChangedHandle;
 	FDelegateHandle SignalCountdownSecondHandle;

@@ -471,6 +471,16 @@ bool FZoneGraphEditConnectedProfileConflictTest::RunTest(const FString& Paramete
 		}
 	}
 	TestTrue(TEXT("The combined candidate validates"), Fixture.Actor->ValidateZoneGraphEditDraft());
+	{
+		TConstArrayView<FZoneShapeSnapshot> DraftSnaps = Fixture.Actor->GetActiveOrDraftSnapshots(true);
+		TestEqual(TEXT("Draft keeps 3 shapes"), DraftSnaps.Num(), 3);
+		if (DraftSnaps.Num() == 3)
+		{
+			TestFalse(TEXT("Start intersection entry aligns to forward (false)"), DraftSnaps[0].Points[0].bReverseLaneProfile);
+			TestTrue(TEXT("Connected road spline starting at origin aligns to reverse (true)"), DraftSnaps[1].bReverseLaneProfile);
+			TestTrue(TEXT("Far intersection entry aligns to complementary reverse (true)"), DraftSnaps[2].Points[2].bReverseLaneProfile);
+		}
+	}
 	TestTrue(TEXT("The first active intersection is unchanged"), SameSnapshot(FirstIntersection, Fixture.Data->GetShapeSnapshots()[0]));
 	TestTrue(TEXT("The far active intersection is unchanged"), SameSnapshot(FarIntersection, Fixture.Data->GetShapeSnapshots()[2]));
 	return true;
@@ -650,6 +660,7 @@ bool FZoneGraphEditPanelMixedEditTest::RunTest(const FString& Parameters)
 		return false;
 	}
 	const TSharedRef<SWidget> SlateWidget = Panel->TakeWidget();
+	Panel->bFilterProfilesByCurrentWidth = false;
 	if (!TestTrue(TEXT("The panel can be populated"), Fixture.Actor->SelectEdge(0, 0)))
 	{
 		return false;
@@ -1045,6 +1056,7 @@ bool FZoneGraphRoadEditorProfileTest::RunTest(const FString& Parameters)
 	}
 	const TSharedRef<SWidget> EditorSlate = Editor->TakeWidget();
 	const TSharedRef<SWidget> PanelSlate = Panel->TakeWidget();
+	Panel->bFilterProfilesByCurrentWidth = false;
 	Fixture.Actor->SelectEdge(0, 0);
 	UComboBoxString* ProfileCombo = Cast<UComboBoxString>(Panel->GetWidgetFromName(TEXT("ProfileCombo")));
 	UVerticalBox* Content = Cast<UVerticalBox>(Panel->GetWidgetFromName(TEXT("ContentBox")));
@@ -1770,6 +1782,7 @@ bool FZoneGraphOutgoingOnlyProfileEditorTest::RunTest(const FString& Parameters)
 		return false;
 	}
 	const TSharedRef<SWidget> PanelSlate = Panel->TakeWidget();
+	Panel->bFilterProfilesByCurrentWidth = false;
 	Fixture.Actor->SelectEdge(0, 0);
 	UComboBoxString* ProfileCombo = Cast<UComboBoxString>(Panel->GetWidgetFromName(TEXT("ProfileCombo")));
 	UVerticalBox* Content = Cast<UVerticalBox>(Panel->GetWidgetFromName(TEXT("ContentBox")));

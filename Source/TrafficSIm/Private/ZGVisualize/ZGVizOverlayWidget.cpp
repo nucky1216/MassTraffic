@@ -156,6 +156,16 @@ void UZGVizOverlayWidget::HandleRoadModeClicked()
 {
 	if (AZoneGraphDrawActor* Actor = DrawActor.Get())
 	{
+		if (UWorld* World = GetWorld())
+		{
+			if (URoadTrafficEditSubsystem* TrafficControl = World->GetSubsystem<URoadTrafficEditSubsystem>())
+			{
+				if (TrafficControl->Phase == ERoadTrafficEditPhase::Unmanaged && Actor->IsRoadEditorDataSetCurrent())
+				{
+					TrafficControl->RequestEnterDraftEditing();
+				}
+			}
+		}
 		Actor->SetEditMode(ERoadEditorToolMode::RoadLane);
 	}
 }
@@ -198,6 +208,16 @@ void UZGVizOverlayWidget::HandleScanClicked()
 			Actor->ShowIntersectionMarkers();
 		}
 		bEditToolsExpanded = true;
+		if (UWorld* World = GetWorld())
+		{
+			if (URoadTrafficEditSubsystem* TrafficControl = World->GetSubsystem<URoadTrafficEditSubsystem>())
+			{
+				if (TrafficControl->Phase == ERoadTrafficEditPhase::Unmanaged)
+				{
+					TrafficControl->RequestEnterDraftEditing();
+				}
+			}
+		}
 		SetFeedback(Actor->VisibleIntersectionZones.IsEmpty()
 			? FText::FromString(TEXT("没有扫描到路口，请检查相机视野和路口标签。"))
 			: FText::GetEmpty());
@@ -206,11 +226,34 @@ void UZGVizOverlayWidget::HandleScanClicked()
 
 void UZGVizOverlayWidget::HandlePublishClicked()
 {
-	if (AZoneGraphDrawActor* Actor = DrawActor.Get())
+	AZoneGraphDrawActor* Actor = DrawActor.Get();
+	if (!Actor)
 	{
-		SetFeedback(FText::FromString(Actor->ApplyRoadEditorDraft()
-			? FString(TEXT("车道连接已应用，车流保持暂停。")) : Actor->LastRebuildError));
+		return;
 	}
+
+	UWorld* World = GetWorld();
+	URoadTrafficEditSubsystem* TrafficControl = World ? World->GetSubsystem<URoadTrafficEditSubsystem>() : nullptr;
+	if (bSupportsCollapsedToolbar && TrafficControl && TrafficControl->Phase == ERoadTrafficEditPhase::Unmanaged)
+	{
+		if (!TrafficControl->RequestEnterDraftEditing())
+		{
+			bPendingAutoPublish = false;
+			SetFeedback(FText::FromString(TrafficControl->LastError.IsEmpty() ? TEXT("无法进入草稿编辑清理车流。") : TrafficControl->LastError));
+			return;
+		}
+		if (TrafficControl->Phase == ERoadTrafficEditPhase::Preparing)
+		{
+			bPendingAutoPublish = true;
+			SetFeedback(FText::FromString(TEXT("正在清理车流并应用修改…")));
+			RefreshStatus();
+			return;
+		}
+	}
+
+	bPendingAutoPublish = false;
+	SetFeedback(FText::FromString(Actor->ApplyRoadEditorDraft()
+		? FString(TEXT("车道连接已应用，车流保持暂停。")) : Actor->LastRebuildError));
 }
 
 void UZGVizOverlayWidget::HandleValidateClicked()
@@ -254,11 +297,30 @@ void UZGVizOverlayWidget::HandleTrafficPhaseChanged(ERoadTrafficEditPhase Phase,
 	{
 		if (!Error.IsEmpty())
 		{
+			bPendingAutoPublish = false;
 			FeedbackMessage = FText::FromString(Error);
 		}
 		else if (Phase == ERoadTrafficEditPhase::DraftEditing)
 		{
-			FeedbackMessage = FText::FromString(TEXT("TrafficSim 车辆和生成点已清理。"));
+			if (bPendingAutoPublish)
+			{
+				bPendingAutoPublish = false;
+				if (AZoneGraphDrawActor* Actor = DrawActor.Get(); Actor && Actor->HasPendingZoneGraphEdits())
+				{
+					const bool bApplied = Actor->ApplyRoadEditorDraft();
+					FeedbackMessage = FText::FromString(bApplied
+						? FString(TEXT("车道连接已应用，车流保持暂停。"))
+						: Actor->LastRebuildError);
+				}
+			}
+			else
+			{
+				FeedbackMessage = FText::FromString(TEXT("TrafficSim 车辆和生成点已清理。"));
+			}
+		}
+		else if (Phase == ERoadTrafficEditPhase::Blocked)
+		{
+			bPendingAutoPublish = false;
 		}
 	}
 	RefreshStatus();
@@ -266,6 +328,7 @@ void UZGVizOverlayWidget::HandleTrafficPhaseChanged(ERoadTrafficEditPhase Phase,
 
 void UZGVizOverlayWidget::HandleDiscardClicked()
 {
+	bPendingAutoPublish = false;
 	if (AZoneGraphDrawActor* Actor = DrawActor.Get())
 	{
 		Actor->DiscardZoneGraphEditDraft();
@@ -278,11 +341,23 @@ void UZGVizOverlayWidget::HandleCloseClicked()
 	{
 		if (bSupportsCollapsedToolbar)
 		{
+			bPendingAutoPublish = false;
 			Actor->ClearSelection();
 			Actor->HideSignalPanel();
 			Actor->HideEdgeMarkers();
 			Actor->HideIntersectionMarkers();
 			Actor->SetIdleHideNetworkLines(true);
+			if (UWorld* World = GetWorld())
+			{
+				if (URoadTrafficEditSubsystem* TrafficControl = World->GetSubsystem<URoadTrafficEditSubsystem>())
+				{
+					if (!Actor->HasPendingZoneGraphEdits() && TrafficControl->Phase == ERoadTrafficEditPhase::DraftEditing)
+					{
+						FString DummyExitError;
+						TrafficControl->ExitDraftEditingForSimulation(DummyExitError);
+					}
+				}
+			}
 			bEditToolsExpanded = false;
 			FeedbackMessage = FText::GetEmpty();
 			RefreshStatus();
@@ -427,8 +502,13 @@ void UZGVizOverlayWidget::RefreshStatus()
 		&& TrafficControl->Phase != ERoadTrafficEditPhase::Preparing && TrafficControl->Phase != ERoadTrafficEditPhase::DraftEditing);
 	if (DiscardButton != nullptr) DiscardButton->SetIsEnabled(Actor != nullptr && Actor->HasPendingZoneGraphEdits());
 	if (CloseButton != nullptr) CloseButton->SetIsEnabled(Actor != nullptr);
-	if (PublishButton != nullptr) PublishButton->SetIsEnabled(Actor && Actor->HasPendingZoneGraphEdits()
-		&& TrafficControl && TrafficControl->Phase == ERoadTrafficEditPhase::DraftEditing);
+	if (PublishButton != nullptr)
+	{
+		const bool bPhaseAllowsPublish = TrafficControl != nullptr
+			&& (TrafficControl->Phase == ERoadTrafficEditPhase::DraftEditing
+				|| (bSupportsCollapsedToolbar && TrafficControl->Phase == ERoadTrafficEditPhase::Unmanaged));
+		PublishButton->SetIsEnabled(Actor && Actor->HasPendingZoneGraphEdits() && bPhaseAllowsPublish);
+	}
 	if (StartButton != nullptr)
 	{
 		const bool bCanToggleRun = (Actor != nullptr && Actor->CanToggleManagedSimulation())

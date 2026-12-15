@@ -84,10 +84,73 @@ void UZGVizEdgeListWidget::SetEdge(const int32 InZoneIndex, const FZGVisualizeEd
 
 		if (const UZoneGraphSettings* Settings = GetDefault<UZoneGraphSettings>())
 		{
+			auto IsPedestrianProfile = [](const FZoneLaneProfile& Profile) -> bool
+			{
+				if (Profile.Name.ToString().StartsWith(TEXT("Ped"), ESearchCase::IgnoreCase))
+				{
+					return true;
+				}
+				if (Profile.Lanes.IsEmpty())
+				{
+					return false;
+				}
+				const FZoneGraphTagMask PedMask = FZoneGraphTagMask(FZoneGraphTag(10));
+				for (const FZoneLaneDesc& Lane : Profile.Lanes)
+				{
+					if (!Lane.Tags.ContainsAll(PedMask))
+					{
+						return false;
+					}
+				}
+				return true;
+			};
+
+			const FZoneLaneProfile* CurrentProfile = InEdge.CurrentProfileID.IsValid()
+				? Settings->GetLaneProfileByID(InEdge.CurrentProfileID)
+				: nullptr;
+			const float CurrentTotalWidth = CurrentProfile ? CurrentProfile->GetLanesTotalWidth() : 0.0f;
+			const bool bCurrentIsPed = CurrentProfile ? IsPedestrianProfile(*CurrentProfile) : false;
+			const bool bApplyWidthFilter = bFilterProfilesByCurrentWidth
+				&& CurrentProfile != nullptr
+				&& CurrentTotalWidth > KINDA_SMALL_NUMBER;
+
+			TArray<FGuid> WidthFilteredIDs;
+			TArray<FString> WidthFilteredLabels;
+			TArray<FGuid> UnfilteredVehicleIDs;
+			TArray<FString> UnfilteredVehicleLabels;
+
 			for (const FZoneLaneProfile& Profile : Settings->GetLaneProfiles())
 			{
-				OptionIDs.Add(Profile.ID);
-				Labels.Add(FString::Printf(TEXT("%s (%.2f m)"), *Profile.Name.ToString(), Profile.GetLanesTotalWidth() / 100.0f));
+				const FString Label = FString::Printf(TEXT("%s (%.2f m)"), *Profile.Name.ToString(), Profile.GetLanesTotalWidth() / 100.0f);
+				UnfilteredVehicleIDs.Add(Profile.ID);
+				UnfilteredVehicleLabels.Add(Label);
+
+				if (bApplyWidthFilter)
+				{
+					const bool bIsPed = IsPedestrianProfile(Profile);
+					if (CurrentProfile != nullptr && !bCurrentIsPed && bIsPed && Profile.ID != InEdge.CurrentProfileID)
+					{
+						continue;
+					}
+					const float DeltaWidth = FMath::Abs(Profile.GetLanesTotalWidth() - CurrentTotalWidth);
+					if (Profile.ID == InEdge.CurrentProfileID || DeltaWidth <= WidthMatchToleranceCm)
+					{
+						WidthFilteredIDs.Add(Profile.ID);
+						WidthFilteredLabels.Add(Label);
+					}
+				}
+			}
+
+			// 仅当筛选后至少存在 1 条除当前之外的可切换同宽预设时才启用宽度过滤；否则兜底显示全部可用预设
+			if (bApplyWidthFilter && WidthFilteredIDs.Num() >= 2)
+			{
+				OptionIDs = MoveTemp(WidthFilteredIDs);
+				Labels = MoveTemp(WidthFilteredLabels);
+			}
+			else
+			{
+				OptionIDs = MoveTemp(UnfilteredVehicleIDs);
+				Labels = MoveTemp(UnfilteredVehicleLabels);
 			}
 		}
 		bool bOptionsMatch = ProfileIDs == OptionIDs && ProfileCombo->GetOptionCount() == Labels.Num();

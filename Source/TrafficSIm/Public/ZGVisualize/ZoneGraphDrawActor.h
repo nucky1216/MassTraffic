@@ -522,6 +522,9 @@ private:
 	/** 把当前选中的边刷到每个边图标，让图标的选中态跟上。 */
 	void SyncEdgeMarkerSelection();
 
+	/** 按当前活动/草稿快照刷新已展开边图标上的进口道数与提示。 */
+	void RefreshEdgeMarkerLabels();
+
 	void BeginEditDraftLocked();
 	void RecordEditedSlot(int32 SnapshotIndex, int32 EntryId, int32 SlotIndex);
 	void ResetEditDraft();

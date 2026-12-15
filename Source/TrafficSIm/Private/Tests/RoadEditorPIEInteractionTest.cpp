@@ -104,7 +104,7 @@ namespace
 		UVerticalBox* Content = Panel ? Cast<UVerticalBox>(Panel->GetWidgetFromName(TEXT("ContentBox"))) : nullptr;
 		if (!Test.TestNotNull(TEXT("The PIE profile selector exists"), Combo) || !Test.TestNotNull(TEXT("The PIE lane rows exist"), Content)) return true;
 		const FString OriginalLabel = TEXT("3↑+3↓ (22.00 m)");
-		const FString WiderLabel = TEXT("4↑+4↓ (28.00 m)");
+		const FString WiderLabel = TEXT("4↑+2↓ 22m (22.00 m)");
 		if (State.Stage == 3)
 		{
 			if (!Test.TestEqual(TEXT("The selector starts at the three-lane profile"), Combo->GetSelectedOption(), OriginalLabel)
@@ -142,7 +142,7 @@ namespace
 				|| !Test.TestEqual(TEXT("The chosen profile survives the refresh"), Combo->GetSelectedOption(), WiderLabel)
 				|| !Test.TestEqual(TEXT("The actual panel grows from three to four lanes"), Content->GetChildrenCount(), 4)) return true;
 			const auto* Profile = GetDefault<UZoneGraphSettings>()->GetLaneProfiles().FindByPredicate(
-				[](const FZoneLaneProfile& Entry) { return Entry.Name == TEXT("4↑+4↓"); });
+				[](const FZoneLaneProfile& Entry) { return Entry.Name == TEXT("4↑+2↓ 22m"); });
 			TArray<FZGVisualizeEdgeEntry> Edges;
 			if (!Test.TestNotNull(TEXT("The four-lane profile is configured"), Profile)
 				|| !Test.TestTrue(TEXT("The draft junction is readable after selection"), Actor->GetEditingZoneEdges(0, Edges))) return true;

@@ -790,6 +790,7 @@ bool FRoadProceduralSignalStateAndHeatmapSyncTest::RunTest(const FString& Parame
 				TestEqual(TEXT("HUD 应采用 EWidgetSpace::Screen"), HUDComp->GetWidgetSpace(), EWidgetSpace::Screen);
 			}
 		}
+		TestFalse(TEXT("未启动托管车流仿真时屏幕相位HUD应保持隐藏"), GenActor->ShouldShowEdgeSignalHUD());
 		GenActor->SetScreenSignalHUDVisible(false);
 		for (const UWidgetComponent* HUDComp : GenActor->GetEdgeSignalHUDComponents())
 		{
@@ -798,7 +799,7 @@ bool FRoadProceduralSignalStateAndHeatmapSyncTest::RunTest(const FString& Parame
 		GenActor->SetScreenSignalHUDVisible(true);
 		for (const UWidgetComponent* HUDComp : GenActor->GetEdgeSignalHUDComponents())
 		{
-			TestTrue(TEXT("重新开启屏幕相位HUD开关后应可见"), HUDComp && HUDComp->IsVisible() && !HUDComp->bHiddenInGame);
+			TestFalse(TEXT("仅开启开关但未启动运行仿真时仍应保持隐藏"), HUDComp && HUDComp->IsVisible());
 		}
 	}
 
@@ -1136,6 +1137,11 @@ bool FRoadProceduralSignalStateAndHeatmapSyncTest::RunTest(const FString& Parame
 			TestTrue(TEXT("黄灯清空期应显示黄色实心圆"), TestHUD->IsShowingBlockedCircle());
 			TestEqual(TEXT("黄灯主状态应为 Yellow"), TestHUD->GetCachedPrimaryState(), ELaneSignalState::Yellow);
 		}
+
+		TestFalse(TEXT("非仿真运行态 ShouldShowEdgeSignalHUD 必须返回 false"), GenActor->ShouldShowEdgeSignalHUD());
+		GenActor->SetVisualMode(ERoadProceduralVisualMode::DraftEditing);
+		TestFalse(TEXT("草稿编辑态 ShouldShowEdgeSignalHUD 必须返回 false"), GenActor->ShouldShowEdgeSignalHUD());
+		GenActor->SetVisualMode(ERoadProceduralVisualMode::RuntimeReadOnly);
 	}
 
 	// 2. 等待热力图 CPD[12] 实时开关与强度刷新验证
