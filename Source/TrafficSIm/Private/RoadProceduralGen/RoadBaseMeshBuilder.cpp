@@ -584,17 +584,40 @@ UProceduralMeshComponent* FRoadBaseMeshBuilder::BuildTransitionDeck(
 	const bool bInvertV = Style->BaseMesh.AsphaltStrip_1m
 		? FRoadMarkingCPDDriver::DetectAsphaltStripInvertV(Style->BaseMesh.AsphaltStrip_1m.Get())
 		: false;
-	const float VRight = bInvertV ? 1.0f : 0.0f;
-	const float VLeft = bInvertV ? 0.0f : 1.0f;
+	const auto EncodeV = [bInvertV](const float LogicalV) -> float
+	{
+		return bInvertV ? (1.0f - LogicalV) : LogicalV;
+	};
+	const float VRight = EncodeV(0.0f);
+	const float VLeft = EncodeV(1.0f);
 
 	const bool bHasDivider = (Transition.StartDividerVMin >= 0.0f) && (Transition.EndDividerVMin >= 0.0f);
 	const float StartDivV = bHasDivider ? 0.5f * (Transition.StartDividerVMin + Transition.StartDividerVMax) : 0.5f;
 	const float EndDivV = bHasDivider ? 0.5f * (Transition.EndDividerVMin + Transition.EndDividerVMax) : 0.5f;
+	const float StartHalfSpanCm = bHasDivider
+		? FMath::Max(11.0f, 0.5f * (Transition.StartDividerVMax - Transition.StartDividerVMin) * Transition.TotalWidthCm)
+		: 11.0f;
+	const float EndHalfSpanCm = bHasDivider
+		? FMath::Max(11.0f, 0.5f * (Transition.EndDividerVMax - Transition.EndDividerVMin) * Transition.TotalWidthCm)
+		: 11.0f;
 
 	const float HalfWidthCm = Transition.TotalWidthCm * 0.5f;
 	const FTransform ActorInv = Owner->GetActorTransform().Inverse();
 	const int32 NumSamples = Transition.Samples.Num();
 
+	// 统一条带绕序：每行 [Right(Base+0), Left(Base+1)] 沿 +Forward 推进时，UE 左手系正面朝 +Z 须满足 Cross2D < 0
+	auto EmitStripTriangles = [](TArray<int32>& OutTriangles, const int32 Base, const int32 Next)
+	{
+		OutTriangles.Add(Base + 1);
+		OutTriangles.Add(Base + 0);
+		OutTriangles.Add(Next + 1);
+
+		OutTriangles.Add(Next + 1);
+		OutTriangles.Add(Base + 0);
+		OutTriangles.Add(Next + 0);
+	};
+
+	// 1. 过渡段沥青底板（均匀线性 UV，无缝衔接红蓝两端沥青骨料及两侧 12cm 路缘白边线）
 	TArray<FVector> Vertices;
 	TArray<FVector> Normals;
 	TArray<FVector2D> UV0;
@@ -602,12 +625,12 @@ UProceduralMeshComponent* FRoadBaseMeshBuilder::BuildTransitionDeck(
 	TArray<FProcMeshTangent> Tangents;
 	TArray<int32> Triangles;
 
-	Vertices.Reserve(NumSamples * 3);
-	Normals.Reserve(NumSamples * 3);
-	UV0.Reserve(NumSamples * 3);
-	Colors.Init(FLinearColor::White, NumSamples * 3);
-	Tangents.Reserve(NumSamples * 3);
-	Triangles.Reserve((NumSamples - 1) * 12);
+	Vertices.Reserve(NumSamples * 2);
+	Normals.Reserve(NumSamples * 2);
+	UV0.Reserve(NumSamples * 2);
+	Colors.Init(FLinearColor::White, NumSamples * 2);
+	Tangents.Reserve(NumSamples * 2);
+	Triangles.Reserve((NumSamples - 1) * 6);
 
 	for (int32 i = 0; i < NumSamples; ++i)
 	{
@@ -615,19 +638,14 @@ UProceduralMeshComponent* FRoadBaseMeshBuilder::BuildTransitionDeck(
 		const float Alpha = (Transition.TotalLengthM > KINDA_SMALL_NUMBER)
 			? FMath::Clamp(Sample.AccumDistM / Transition.TotalLengthM, 0.0f, 1.0f)
 			: (static_cast<float>(i) / static_cast<float>(NumSamples - 1));
-		const float SmoothAlpha = FMath::SmoothStep(0.0f, 1.0f, Alpha);
-		const float CurDivV = FMath::Clamp(FMath::Lerp(StartDivV, EndDivV, SmoothAlpha), 0.08f, 0.92f);
 
 		const FVector WorldRightPos = Sample.WorldPos + Sample.Right * HalfWidthCm;
-		const FVector WorldDivPos = Sample.WorldPos + Sample.Right * ((0.5f - CurDivV) * Transition.TotalWidthCm);
 		const FVector WorldLeftPos = Sample.WorldPos - Sample.Right * HalfWidthCm;
 
 		Vertices.Add(ActorInv.TransformPosition(WorldRightPos));
-		Vertices.Add(ActorInv.TransformPosition(WorldDivPos));
 		Vertices.Add(ActorInv.TransformPosition(WorldLeftPos));
 
 		const FVector LocalUp = ActorInv.TransformVectorNoScale(Sample.Up).GetSafeNormal(UE_SMALL_NUMBER, FVector::UpVector);
-		Normals.Add(LocalUp);
 		Normals.Add(LocalUp);
 		Normals.Add(LocalUp);
 
@@ -635,34 +653,13 @@ UProceduralMeshComponent* FRoadBaseMeshBuilder::BuildTransitionDeck(
 		const FProcMeshTangent RowTangent(LocalFwd, false);
 		Tangents.Add(RowTangent);
 		Tangents.Add(RowTangent);
-		Tangents.Add(RowTangent);
 
 		UV0.Add(FVector2D(Alpha, VRight));
-		UV0.Add(FVector2D(Alpha, 0.5f));
 		UV0.Add(FVector2D(Alpha, VLeft));
 
 		if (i + 1 < NumSamples)
 		{
-			const int32 Base = i * 3;
-			const int32 Next = (i + 1) * 3;
-
-			// 右半幅 [VRight(0), Mid(1)]，UE 左手系俯视顺时针正面朝 +Z
-			Triangles.Add(Base + 1);
-			Triangles.Add(Next + 1);
-			Triangles.Add(Base + 0);
-
-			Triangles.Add(Next + 1);
-			Triangles.Add(Next + 0);
-			Triangles.Add(Base + 0);
-
-			// 左半幅 [Mid(1), VLeft(2)]
-			Triangles.Add(Base + 2);
-			Triangles.Add(Next + 2);
-			Triangles.Add(Base + 1);
-
-			Triangles.Add(Next + 2);
-			Triangles.Add(Next + 1);
-			Triangles.Add(Base + 1);
+			EmitStripTriangles(Triangles, i * 2, (i + 1) * 2);
 		}
 	}
 
@@ -673,15 +670,16 @@ UProceduralMeshComponent* FRoadBaseMeshBuilder::BuildTransitionDeck(
 	ProcMesh->CreateMeshSection_LinearColor(0, Vertices, Triangles, Normals, UV0, Colors, Tangents, true);
 	ProcMesh->SetCastShadow(false);
 
-	if (UMaterialInterface* MarkingMat = Style->BaseMesh.AsphaltMarkingMaterial.Get())
+	UMaterialInterface* MarkingMat = Style->BaseMesh.AsphaltMarkingMaterial.Get();
+	if (MarkingMat)
 	{
 		ProcMesh->SetMaterial(0, MarkingMat);
 
 		FRoadMarkingCPDValues TransCPD;
 		TransCPD.Values[FRoadMarkingCPDValues::CPD_TotalWidthCm] = Transition.TotalWidthCm;
-		TransCPD.Values[FRoadMarkingCPDValues::CPD_SlotCount] = bHasDivider ? 2.0f : 1.0f;
-		TransCPD.Values[FRoadMarkingCPDValues::CPD_DividerVMin] = bHasDivider ? 0.5f : -1.0f;
-		TransCPD.Values[FRoadMarkingCPDValues::CPD_DividerVMax] = bHasDivider ? 0.5f : -1.0f;
+		TransCPD.Values[FRoadMarkingCPDValues::CPD_SlotCount] = 1.0f;
+		TransCPD.Values[FRoadMarkingCPDValues::CPD_DividerVMin] = -1.0f;
+		TransCPD.Values[FRoadMarkingCPDValues::CPD_DividerVMax] = -1.0f;
 		TransCPD.Values[FRoadMarkingCPDValues::CPD_StartStopLineVMin] = -1.0f;
 		TransCPD.Values[FRoadMarkingCPDValues::CPD_StartStopLineVMax] = -1.0f;
 		TransCPD.Values[FRoadMarkingCPDValues::CPD_EndStopLineVMin] = -1.0f;
@@ -697,6 +695,326 @@ UProceduralMeshComponent* FRoadBaseMeshBuilder::BuildTransitionDeck(
 	Owner->AddInstanceComponent(ProcMesh);
 	ProcMesh->RegisterComponent();
 	InOutAllGeneratedComponents.Add(ProcMesh);
+
+	// 复用既有的 M_Road_Asphalt_Param（零新资产依赖）在过渡段路面叠加恒定物理宽度的 S 曲线双黄线与白色分合流引导虚线
+	if (MarkingMat && Transition.TotalLengthM > 0.5f)
+	{
+		struct FRibbonMeshBuffer
+		{
+			TArray<FVector> Verts;
+			TArray<FVector> Normals;
+			TArray<FVector2D> UVs;
+			TArray<FLinearColor> Colors;
+			TArray<FProcMeshTangent> Tangents;
+			TArray<int32> Tris;
+		};
+
+		auto AppendPolylineRibbon = [&ActorInv, &EmitStripTriangles](
+			FRibbonMeshBuffer& Buf,
+			const TArray<FVector>& CenterPts,
+			const TArray<FVector>& Ups,
+			const FVector& StartRoadFwd,
+			const FVector& EndRoadFwd,
+			const float HalfStripeWidthCm,
+			const float ConstantUVY)
+		{
+			const int32 Count = CenterPts.Num();
+			if (Count < 2)
+			{
+				return;
+			}
+
+			const int32 BaseVertexOffset = Buf.Verts.Num();
+			for (int32 i = 0; i < Count; ++i)
+			{
+				FVector Tan;
+				if (i == 0)
+				{
+					Tan = StartRoadFwd;
+				}
+				else if (i == Count - 1)
+				{
+					Tan = EndRoadFwd;
+				}
+				else
+				{
+					Tan = (CenterPts[i + 1] - CenterPts[i - 1]).GetSafeNormal();
+				}
+				if (Tan.IsNearlyZero())
+				{
+					Tan = (i + 1 < Count) ? (CenterPts[i + 1] - CenterPts[i]).GetSafeNormal() : (CenterPts[i] - CenterPts[i - 1]).GetSafeNormal();
+				}
+				if (Tan.IsNearlyZero())
+				{
+					Tan = StartRoadFwd;
+				}
+
+				const FVector Up = Ups.IsValidIndex(i) ? Ups[i] : FVector::UpVector;
+				const FVector Right = FVector::CrossProduct(Up, Tan).GetSafeNormal(UE_SMALL_NUMBER, FVector::RightVector);
+
+				const FVector WorldR = CenterPts[i] + Right * HalfStripeWidthCm;
+				const FVector WorldL = CenterPts[i] - Right * HalfStripeWidthCm;
+
+				Buf.Verts.Add(ActorInv.TransformPosition(WorldR));
+				Buf.Verts.Add(ActorInv.TransformPosition(WorldL));
+
+				const FVector LocalUp = ActorInv.TransformVectorNoScale(Up).GetSafeNormal(UE_SMALL_NUMBER, FVector::UpVector);
+				Buf.Normals.Add(LocalUp);
+				Buf.Normals.Add(LocalUp);
+
+				const FVector LocalTan = ActorInv.TransformVectorNoScale(Tan).GetSafeNormal(UE_SMALL_NUMBER, FVector::ForwardVector);
+				const FProcMeshTangent RowTan(LocalTan, false);
+				Buf.Tangents.Add(RowTan);
+				Buf.Tangents.Add(RowTan);
+
+				const float UVal = static_cast<float>(i) / static_cast<float>(Count - 1);
+				Buf.UVs.Add(FVector2D(UVal, ConstantUVY));
+				Buf.UVs.Add(FVector2D(UVal, ConstantUVY));
+				Buf.Colors.Add(FLinearColor::White);
+				Buf.Colors.Add(FLinearColor::White);
+
+				if (i + 1 < Count)
+				{
+					const int32 RowBase = BaseVertexOffset + i * 2;
+					EmitStripTriangles(Buf.Tris, RowBase, RowBase + 2);
+				}
+			}
+		};
+
+		auto SpawnMarkingRibbonComponent = [Owner, RootComp, MarkingMat, &Transition, &InOutAllGeneratedComponents](
+			const FRibbonMeshBuffer& Buf,
+			const bool bYellowDivider)
+		{
+			if (Buf.Verts.IsEmpty() || Buf.Tris.IsEmpty())
+			{
+				return;
+			}
+			UProceduralMeshComponent* RibbonComp = NewObject<UProceduralMeshComponent>(Owner, NAME_None, RF_Transient);
+			RibbonComp->SetMobility(EComponentMobility::Movable);
+			RibbonComp->SetupAttachment(RootComp);
+			RibbonComp->bUseComplexAsSimpleCollision = false;
+			RibbonComp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+			RibbonComp->CreateMeshSection_LinearColor(0, Buf.Verts, Buf.Tris, Buf.Normals, Buf.UVs, Buf.Colors, Buf.Tangents, false);
+			RibbonComp->SetCastShadow(false);
+			RibbonComp->SetMaterial(0, MarkingMat);
+
+			FRoadMarkingCPDValues StripeCPD;
+			StripeCPD.Values[FRoadMarkingCPDValues::CPD_TotalWidthCm] = 100.0f;
+			StripeCPD.Values[FRoadMarkingCPDValues::CPD_SlotCount] = 1.0f;
+			StripeCPD.Values[FRoadMarkingCPDValues::CPD_DividerVMin] = bYellowDivider ? 0.5f : -1.0f;
+			StripeCPD.Values[FRoadMarkingCPDValues::CPD_DividerVMax] = bYellowDivider ? 0.5f : -1.0f;
+			StripeCPD.Values[FRoadMarkingCPDValues::CPD_StartStopLineVMin] = -1.0f;
+			StripeCPD.Values[FRoadMarkingCPDValues::CPD_StartStopLineVMax] = -1.0f;
+			StripeCPD.Values[FRoadMarkingCPDValues::CPD_EndStopLineVMin] = -1.0f;
+			StripeCPD.Values[FRoadMarkingCPDValues::CPD_EndStopLineVMax] = -1.0f;
+			StripeCPD.Values[FRoadMarkingCPDValues::CPD_SegmentLengthM] = Transition.TotalLengthM;
+			FRoadMarkingCPDDriver::ApplyToSplineMeshChunk(RibbonComp, StripeCPD, 0.0f, Transition.TotalLengthM);
+
+			Owner->AddInstanceComponent(RibbonComp);
+			RibbonComp->RegisterComponent();
+			InOutAllGeneratedComponents.Add(RibbonComp);
+		};
+
+		const FVector StartRoadFwd = Transition.Samples[0].Forward;
+		const FVector EndRoadFwd = Transition.Samples.Last().Forward;
+
+		// 2. 平滑 S 曲线双黄线（单行道自动跳过）
+		if (bHasDivider)
+		{
+			const int32 DivSteps = FMath::Clamp(FMath::CeilToInt(Transition.TotalLengthM * 2.0f), 12, 48);
+			TArray<FVector> RightYellowCenters;
+			TArray<FVector> LeftYellowCenters;
+			TArray<FVector> YellowUps;
+			RightYellowCenters.Reserve(DivSteps + 1);
+			LeftYellowCenters.Reserve(DivSteps + 1);
+			YellowUps.Reserve(DivSteps + 1);
+
+			for (int32 s = 0; s <= DivSteps; ++s)
+			{
+				const float Alpha = static_cast<float>(s) / static_cast<float>(DivSteps);
+				const float ArcM = Alpha * Transition.TotalLengthM;
+				FVector Pos, Fwd, Right, Up;
+				if (!FRoadGraphTopologyExtractor::SampleSplineAtArcLengthM(Transition.Samples, ArcM, Pos, Fwd, Right, Up))
+				{
+					continue;
+				}
+				const float SmoothAlpha = FMath::SmoothStep(0.0f, 1.0f, Alpha);
+				const float CurDivV = FMath::Lerp(StartDivV, EndDivV, SmoothAlpha);
+				const float CurHalfSpanCm = FMath::Lerp(StartHalfSpanCm, EndHalfSpanCm, SmoothAlpha);
+				const float CenterRightOffsetCm = (0.5f - CurDivV) * Transition.TotalWidthCm;
+				const FVector RaisedPos = Pos + Up * 0.55f;
+
+				RightYellowCenters.Add(RaisedPos + Right * (CenterRightOffsetCm + CurHalfSpanCm));
+				LeftYellowCenters.Add(RaisedPos + Right * (CenterRightOffsetCm - CurHalfSpanCm));
+				YellowUps.Add(Up);
+			}
+
+			FRibbonMeshBuffer YellowBuf;
+			const float YellowUVY = EncodeV(0.39f); // totalWidthCm=100, divV=0.5 时黄线 A 正中心 (yCm=39cm)
+			AppendPolylineRibbon(YellowBuf, RightYellowCenters, YellowUps, StartRoadFwd, EndRoadFwd, 5.0f, YellowUVY);
+			AppendPolylineRibbon(YellowBuf, LeftYellowCenters, YellowUps, StartRoadFwd, EndRoadFwd, 5.0f, YellowUVY);
+			SpawnMarkingRibbonComponent(YellowBuf, true);
+		}
+
+		// 3. 同向车道分合流白色引导虚线
+		TArray<FRoadLaneSlotProjection> StartProjs, EndProjs;
+		float DummyWidth = 0.0f, DummyDivMin = -1.0f, DummyDivMax = -1.0f;
+		FRoadGraphTopologyExtractor::ComputeLaneProjections(Transition.StartProfile, StartProjs, DummyWidth, DummyDivMin, DummyDivMax);
+		FRoadGraphTopologyExtractor::ComputeLaneProjections(Transition.EndProfile, EndProjs, DummyWidth, DummyDivMin, DummyDivMax);
+
+		struct FTransitionGuideLine
+		{
+			float StartV = 0.0f;
+			float EndV = 0.0f;
+		};
+		TArray<FTransitionGuideLine> GuideLines;
+
+		auto CollectGuideLinesForDirection = [&GuideLines](
+			TConstArrayView<FRoadLaneSlotProjection> SProjs,
+			TConstArrayView<FRoadLaneSlotProjection> EProjs,
+			const EZoneLaneDirection Dir)
+		{
+			TArray<const FRoadLaneSlotProjection*> SLanes;
+			TArray<const FRoadLaneSlotProjection*> ELanes;
+			for (const FRoadLaneSlotProjection& P : SProjs)
+			{
+				if (P.Direction == Dir)
+				{
+					SLanes.Add(&P);
+				}
+			}
+			for (const FRoadLaneSlotProjection& P : EProjs)
+			{
+				if (P.Direction == Dir)
+				{
+					ELanes.Add(&P);
+				}
+			}
+			if (SLanes.IsEmpty() || ELanes.IsEmpty())
+			{
+				return;
+			}
+
+			auto BuildSpanAndBounds = [](const TArray<const FRoadLaneSlotProjection*>& Lanes, float& OutMinV, float& OutMaxV, TArray<float>& OutBounds)
+			{
+				OutMinV = Lanes[0]->VMin;
+				OutMaxV = Lanes.Last()->VMax;
+				OutBounds.Reset(FMath::Max(0, Lanes.Num() - 1));
+				for (int32 i = 0; i + 1 < Lanes.Num(); ++i)
+				{
+					OutBounds.Add(Lanes[i]->VMax);
+				}
+			};
+
+			float SMin = 0.0f, SMax = 0.0f, EMin = 0.0f, EMax = 0.0f;
+			TArray<float> SBounds, EBounds;
+			BuildSpanAndBounds(SLanes, SMin, SMax, SBounds);
+			BuildSpanAndBounds(ELanes, EMin, EMax, EBounds);
+
+			const int32 MaxBounds = FMath::Max(SBounds.Num(), EBounds.Num());
+			if (MaxBounds == 0)
+			{
+				return;
+			}
+
+			// 靠 V=0 路缘侧从 V=0 向中心对齐；靠 V=1 路缘侧从 V=1 向中心倒序对齐，新增/裁撤车道自然从近双黄线侧分合流
+			const bool bAnchorNearVZero = (SMin <= (1.0f - SMax));
+			for (int32 k = 0; k < MaxBounds; ++k)
+			{
+				FTransitionGuideLine Line;
+				if (bAnchorNearVZero)
+				{
+					Line.StartV = SBounds.IsValidIndex(k) ? SBounds[k] : SMax;
+					Line.EndV = EBounds.IsValidIndex(k) ? EBounds[k] : EMax;
+				}
+				else
+				{
+					const int32 SIdx = SBounds.Num() - 1 - k;
+					const int32 EIdx = EBounds.Num() - 1 - k;
+					Line.StartV = SBounds.IsValidIndex(SIdx) ? SBounds[SIdx] : SMin;
+					Line.EndV = EBounds.IsValidIndex(EIdx) ? EBounds[EIdx] : EMin;
+				}
+				GuideLines.Add(Line);
+			}
+		};
+
+		CollectGuideLinesForDirection(StartProjs, EndProjs, EZoneLaneDirection::Forward);
+		CollectGuideLinesForDirection(StartProjs, EndProjs, EZoneLaneDirection::Backward);
+
+		if (GuideLines.Num() > 0)
+		{
+			FRibbonMeshBuffer DashBuf;
+			const float WhiteUVY = EncodeV(0.15f); // totalWidthCm=100 时左侧 12cm 白边线正中心 (yCm=15cm)
+			constexpr float DashLenM = 1.6f;
+			constexpr float GapLenM = 1.4f;
+			constexpr float PeriodM = DashLenM + GapLenM;
+			constexpr float StartMarginM = 0.4f;
+			constexpr float EndMarginM = 0.4f;
+			constexpr int32 SubStepsPerDash = 4;
+
+			for (const FTransitionGuideLine& Line : GuideLines)
+			{
+				for (float DashStartM = StartMarginM; DashStartM < Transition.TotalLengthM - EndMarginM; DashStartM += PeriodM)
+				{
+					const float DashEndM = FMath::Min(DashStartM + DashLenM, Transition.TotalLengthM - EndMarginM);
+					if (DashEndM - DashStartM < 0.35f)
+					{
+						continue;
+					}
+
+					TArray<FVector> DashPts;
+					TArray<FVector> DashUps;
+					FVector FirstTan = StartRoadFwd;
+					FVector LastTan = EndRoadFwd;
+					bool bHasFirstTan = false;
+
+					for (int32 Sub = 0; Sub <= SubStepsPerDash; ++Sub)
+					{
+						const float LocalT = static_cast<float>(Sub) / static_cast<float>(SubStepsPerDash);
+						const float ArcM = FMath::Lerp(DashStartM, DashEndM, LocalT);
+						const float Alpha = FMath::Clamp(ArcM / Transition.TotalLengthM, 0.0f, 1.0f);
+						const float SmoothAlpha = FMath::SmoothStep(0.0f, 1.0f, Alpha);
+						const float CurV = FMath::Lerp(Line.StartV, Line.EndV, SmoothAlpha);
+
+						if (bHasDivider)
+						{
+							const float CurDivV = FMath::Lerp(StartDivV, EndDivV, SmoothAlpha);
+							const float CurHalfSpanCm = FMath::Lerp(StartHalfSpanCm, EndHalfSpanCm, SmoothAlpha);
+							if (FMath::Abs(CurV - CurDivV) * Transition.TotalWidthCm < (CurHalfSpanCm + 14.0f))
+							{
+								continue;
+							}
+						}
+
+						FVector Pos, Fwd, Right, Up;
+						if (!FRoadGraphTopologyExtractor::SampleSplineAtArcLengthM(Transition.Samples, ArcM, Pos, Fwd, Right, Up))
+						{
+							continue;
+						}
+						if (!bHasFirstTan)
+						{
+							FirstTan = Fwd;
+							bHasFirstTan = true;
+						}
+						LastTan = Fwd;
+
+						const float RightOffsetCm = (0.5f - CurV) * Transition.TotalWidthCm;
+						DashPts.Add(Pos + Right * RightOffsetCm + Up * 0.65f);
+						DashUps.Add(Up);
+					}
+
+					if (DashPts.Num() >= 2)
+					{
+						const FVector SegStartTan = (DashPts[1] - DashPts[0]).GetSafeNormal(UE_SMALL_NUMBER, FirstTan);
+						const FVector SegEndTan = (DashPts.Last() - DashPts[DashPts.Num() - 2]).GetSafeNormal(UE_SMALL_NUMBER, LastTan);
+						AppendPolylineRibbon(DashBuf, DashPts, DashUps, SegStartTan, SegEndTan, 5.5f, WhiteUVY);
+					}
+				}
+			}
+
+			SpawnMarkingRibbonComponent(DashBuf, false);
+		}
+	}
 
 	// 两侧路缘石 / 人行道或高架护栏保持与红蓝两段无缝连续
 	FRoadSegmentBuiltComponents DummyBuilt;

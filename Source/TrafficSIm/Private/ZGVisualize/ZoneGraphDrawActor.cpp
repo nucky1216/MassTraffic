@@ -676,6 +676,28 @@ bool AZoneGraphDrawActor::DrawCandidatePreview(const FZoneGraphStorage& Candidat
 	FZGVisualizeLineRenderer PreviewRenderer;
 	PreviewRenderer.Initialize(CandidatePreviewLineBatch);
 	PreviewRenderer.RebuildNetwork(Candidate, PreviewSettings, CandidateZones, Settings->GetTagInfos());
+	if (TransitionTag.IsValid())
+	{
+		// 在保留 IntersectionOnly 收敛模式、且不将过渡段当成可点击路口的前提下，补画局部渠化过渡段的 S 曲线分合流引导线
+		for (int32 ZoneIndex = 0; ZoneIndex < Candidate.Zones.Num(); ++ZoneIndex)
+		{
+			const FZoneData& Zone = Candidate.Zones[ZoneIndex];
+			if (!Zone.Tags.Contains(TransitionTag))
+			{
+				continue;
+			}
+			for (int32 LaneIndex = Zone.LanesBegin; LaneIndex < Zone.LanesEnd; ++LaneIndex)
+			{
+				PreviewRenderer.DrawLanePolyline(
+					Candidate,
+					LaneIndex,
+					CandidatePreviewColor,
+					PreviewSettings.LaneThickness,
+					FZGVisualizeBatchID::Network,
+					PreviewSettings);
+			}
+		}
+	}
 	if (CandidateZones.IsValidIndex(PanelZoneIndex))
 	{
 		const FZGVisualizeZoneEntry& Zone = CandidateZones[PanelZoneIndex];

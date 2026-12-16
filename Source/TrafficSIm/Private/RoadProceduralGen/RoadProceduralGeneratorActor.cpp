@@ -383,6 +383,20 @@ bool ARoadProceduralGeneratorActor::RebuildFromSnapshots(TConstArrayView<FZoneSh
 		LinkGroupRegistry,
 		&ExtractedTransitions);
 
+	// 局部渠化拆分后原 Spline 下标会被红框段保留、蓝框段追加到末尾，全量重建时必须按当前选中路口边重新解析高亮路段
+	ActiveHighlightedSplineSnapIdx = INDEX_NONE;
+	if (SelectedPolyZoneIndex != INDEX_NONE && SelectedEdgeIndex != INDEX_NONE)
+	{
+		for (const FIntersectionPolygonTopology& Poly : ExtractedIntersections)
+		{
+			if (Poly.ZoneIndex == SelectedPolyZoneIndex)
+			{
+				ActiveHighlightedSplineSnapIdx = LinkGroupRegistry.FindSplineForPolygonEdge(Poly.SnapshotIndex, SelectedEdgeIndex);
+				break;
+			}
+		}
+	}
+
 	BuiltSegments.Reserve(ExtractedSegments.Num());
 
 	const bool bUseHeatmap = bGlobalWaitHeatmapEnabled || (CVarRoadProceduralHeatmapOverlay.GetValueOnGameThread() != 0);
@@ -392,7 +406,7 @@ bool ARoadProceduralGeneratorActor::RebuildFromSnapshots(TConstArrayView<FZoneSh
 		const FRoadSegmentSpecialMasks* Masks = SegmentSpecialMasks.Find(Segment.SnapshotIndex);
 		const int32 BusBits = Masks ? Masks->BusLaneBits : 0;
 		const int32 VarBits = Masks ? Masks->VariableLaneBits : 0;
-		const float HighlightAlpha = (Segment.SnapshotIndex == ActiveHighlightedSplineSnapIdx) ? 1.0f : 0.0f;
+		const float HighlightAlpha = ResolveSegmentHighlightMode(Segment.SnapshotIndex);
 		const float SegHeat = bUseHeatmap ? FMath::Clamp(SegmentWaitHeatmapValues.FindRef(Segment.SnapshotIndex), 0.0f, 1.0f) : 0.0f;
 		FRoadMarkingCPDDriver::ComputeSegmentCPD(Segment, BusBits, VarBits, HighlightAlpha, SegHeat, BaseCPD);
 
@@ -1062,6 +1076,30 @@ void ARoadProceduralGeneratorActor::ExportSpatialExclusionZones(
 		Box.Center = Bounds.GetCenter();
 		Box.Extent = Bounds.GetExtent();
 		Box.bIsElevated = Seg.bIsElevated;
+	}
+
+	for (const FRoadTransitionTopology& Trans : ExtractedTransitions)
+	{
+		if (Trans.Samples.IsEmpty())
+		{
+			continue;
+		}
+		FBox Bounds(ForceInit);
+		for (const FRoadSplineSample& Sample : Trans.Samples)
+		{
+			Bounds += Sample.WorldPos;
+		}
+		const float PadXY = Trans.TotalWidthCm * 0.5f + ExtraSideMarginCm + (Trans.bIsElevated ? 60.0f : SidewalkAllowanceCm);
+		Bounds = Bounds.ExpandBy(FVector(PadXY, PadXY, 0.0f));
+		Bounds.Min.Z -= 100.0f;
+		Bounds.Max.Z += 700.0f;
+
+		FRoadExclusionBox& Box = OutExclusionBoxes.AddDefaulted_GetRef();
+		Box.SegmentSnapshotIndex = Trans.SnapshotIndex;
+		Box.WorldBounds = Bounds;
+		Box.Center = Bounds.GetCenter();
+		Box.Extent = Bounds.GetExtent();
+		Box.bIsElevated = Trans.bIsElevated;
 	}
 
 	for (const FIntersectionPolygonTopology& Poly : ExtractedIntersections)

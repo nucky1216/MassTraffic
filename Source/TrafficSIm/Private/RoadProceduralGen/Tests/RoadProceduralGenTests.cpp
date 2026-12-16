@@ -1538,7 +1538,74 @@ bool FRoadProceduralTransitionIsolationAndDeckTest::RunTest(const FString& Param
 	TestEqual(TEXT("Actor 应记录 3 条普通路段"), GenActor->GetBuiltSegmentCount(), 3);
 	TestEqual(TEXT("过渡段两端严禁多生成任何斑马线"), GenActor->GetLastMarkingStats().CrosswalkBarCount, BaseCrosswalkBars);
 	TestEqual(TEXT("过渡段严禁多生成任何信号灯柱"), GenActor->GetLastFacilityStats().SignalPoleCount, BaseSignalPoles);
-	TestTrue(TEXT("BuildTransitionDeck 应创建至少 1 个 ProceduralMeshComponent"), GenActor->GetBuiltProcMeshCount() >= 2);
+	// 1 路口底板 + 1 过渡段沥青底板 + 1 过渡段双黄线 + 1 过渡段白色分合流引导虚线
+	TestTrue(TEXT("BuildTransitionDeck 应创建至少 4 个 ProceduralMeshComponent（底板+双黄线+白引导虚线）"), GenActor->GetBuiltProcMeshCount() >= 4);
+
+	// 校验所有 UProceduralMeshComponent 的三角形绕序必须满足左手系正面朝 +Z（Cross2D < 0），彻底防背面剔除
+	{
+		TArray<UProceduralMeshComponent*> ProcComps;
+		GenActor->GetComponents<UProceduralMeshComponent>(ProcComps);
+		TestTrue(TEXT("实际生成的 UProceduralMeshComponent 数量应 >= 4"), ProcComps.Num() >= 4);
+		for (UProceduralMeshComponent* ProcComp : ProcComps)
+		{
+			if (!TestNotNull(TEXT("ProceduralMeshComponent 有效"), ProcComp))
+			{
+				continue;
+			}
+			const FProcMeshSection* Sec = ProcComp->GetProcMeshSection(0);
+			TestNotNull(TEXT("ProcMeshSection(0) 非空"), Sec);
+			if (Sec)
+			{
+				TestTrue(TEXT("ProcMesh 顶点与索引应非空且索引为 3 的倍数"),
+					Sec->ProcVertexBuffer.Num() > 0 && Sec->ProcIndexBuffer.Num() > 0 && (Sec->ProcIndexBuffer.Num() % 3 == 0));
+
+				bool bAllFrontFacingUpZ = true;
+				for (int32 t = 0; t + 2 < Sec->ProcIndexBuffer.Num(); t += 3)
+				{
+					const FVector& A = Sec->ProcVertexBuffer[Sec->ProcIndexBuffer[t + 0]].Position;
+					const FVector& B = Sec->ProcVertexBuffer[Sec->ProcIndexBuffer[t + 1]].Position;
+					const FVector& C = Sec->ProcVertexBuffer[Sec->ProcIndexBuffer[t + 2]].Position;
+					const double CrossZ = static_cast<double>(B.X - A.X) * static_cast<double>(C.Y - A.Y)
+						- static_cast<double>(B.Y - A.Y) * static_cast<double>(C.X - A.X);
+					if (CrossZ >= -1e-4)
+					{
+						bAllFrontFacingUpZ = false;
+						break;
+					}
+				}
+				TestTrue(TEXT("ProcMesh 所有三角面绕序必须正面朝 +Z（Cross2D < 0）"), bAllFrontFacingUpZ);
+			}
+		}
+	}
+
+	// 验证 3进2出 -> 4进1出（多车道同时含分流与合流）时 BuildTransitionDeck 仍能正确生成非空底板、双黄线与白引导虚线
+	{
+		const FZoneLaneProfile Prof3In2Out = MakeLaneProfile(
+			TEXT("3In2Out"),
+			{ EZoneLaneDirection::Forward, EZoneLaneDirection::Forward, EZoneLaneDirection::Forward, EZoneLaneDirection::Backward, EZoneLaneDirection::Backward });
+		const FZoneLaneProfile Prof4In1Out = MakeLaneProfile(
+			TEXT("4In1Out"),
+			{ EZoneLaneDirection::Forward, EZoneLaneDirection::Forward, EZoneLaneDirection::Forward, EZoneLaneDirection::Forward, EZoneLaneDirection::Backward });
+
+		TArray<FZoneShapeSnapshot> AsymSnapshots;
+		AsymSnapshots.Add(MakeCrossIntersectionPolygon(1750.0f, Prof3In2Out));
+		AsymSnapshots.Add(MakeSplineRoad(1, FVector(5900.0f, 0.0f, 0.0f), FVector(1750.0f, 0.0f, 0.0f), Prof3In2Out, false, false));
+
+		FRoadEdgeChannelizationOverride AsymOverride;
+		AsymOverride.IntersectionZoneIndex = 0;
+		AsymOverride.EntryId = 0;
+		AsymOverride.TargetEffectiveProfile = Prof4In1Out;
+
+		TArray<FZoneShapeSnapshot> AsymCompiled;
+		FString AsymErr;
+		if (TestTrue(TEXT("3进2出 -> 4进1出 非对称渠化编译成功"),
+			FRoadChannelizationSplitter::CompileSnapshotsWithChannelization(
+				AsymSnapshots, TArray<FRoadEdgeChannelizationOverride>{ AsymOverride }, AsymCompiled, AsymErr)))
+		{
+			TestTrue(TEXT("3进2出 -> 4进1出 全量构建成功"), GenActor->RebuildFromSnapshots(AsymCompiled));
+			TestTrue(TEXT("3进2出 -> 4进1出 应至少生成 4 个 ProcMesh（含双黄线与分合流引导虚线）"), GenActor->GetBuiltProcMeshCount() >= 4);
+		}
+	}
 
 	TestWorld->DestroyWorld(false);
 	return true;
