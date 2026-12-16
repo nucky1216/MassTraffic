@@ -4,6 +4,7 @@
 
 #include "CoreMinimal.h"
 #include "GameFramework/Actor.h"
+#include "RoadChannelizationSplitter.h"
 #include "TimerManager.h"
 #include "ZoneGraphTypes.h"
 #include "ZGVisualize/RoadCameraRequest.h"
@@ -172,6 +173,35 @@ public:
 	/** 取当前可选的 lane profile 列表（来自 UZoneGraphSettings），供面板初始化下拉框。 */
 	UFUNCTION(BlueprintCallable, Category = "TrafficSim|ZGVisualize|Selection")
 	void GetAvailableLaneProfiles(TArray<FGuid>& OutIDs, TArray<FString>& OutNames) const;
+
+	/** 是否启用「红框固定 + 自动平滑过渡 + 蓝框近路口渠化」局部编辑模式（受 CVar 覆写）。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|RoadEdit", meta = (DisplayName = "启用蓝框局部渠化编辑"))
+	bool bEnableApproachChannelization = false;
+
+	/** 蓝框（近路口渠化段）固定长度（厘米）。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|RoadEdit", meta = (DisplayName = "蓝框渠化段固定长度(cm)", ClampMin = "300.0"))
+	float ChannelizationApproachLengthCm = 1500.0f;
+
+	/** 自动平滑过渡段固定长度（厘米）。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|RoadEdit", meta = (DisplayName = "自动过渡段固定长度(cm)", ClampMin = "300.0"))
+	float ChannelizationTransitionLengthCm = 1200.0f;
+
+	/** 红框（固定起始/中段）保底最小长度（厘米）。 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|RoadEdit", meta = (DisplayName = "红框保底最小长度(cm)", ClampMin = "200.0"))
+	float ChannelizationMinFixedTrunkLengthCm = 600.0f;
+
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|RoadEdit", meta = (DisplayName = "当前是否启用蓝框局部渠化"))
+	bool IsApproachChannelizationActive() const;
+
+	FRoadChannelizationConfig BuildChannelizationConfig() const;
+
+	/** 在红框固定、自动平滑过渡前提下，仅替换指定路口边蓝框部分的车道配比。 */
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadEdit", meta = (DisplayName = "设置路口边蓝框局部渠化配比"))
+	bool SetEdgeChannelizationProfile(int32 ZoneIndex, int32 EdgeIndex, FGuid ProfileID);
+
+	/** 查询在红框可连接限制下，指定路口边允许切换的所有合法蓝框配比。 */
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|RoadEdit", meta = (DisplayName = "查询路口边合法蓝框配比"))
+	bool GetAvailableChannelizationProfilesForEdge(int32 ZoneIndex, int32 EdgeIndex, TArray<FGuid>& OutIDs, TArray<FString>& OutNames) const;
 
 	/**
 	 * 构建并提交作者层草稿，失败时丢弃草稿并保留活动快照和 storage。
@@ -642,6 +672,27 @@ private:
 
 	UPROPERTY(Transient)
 	TArray<FZoneShapeSnapshot> EditBaseSnapshots;
+
+	/** 蓝框局部渠化使用的未拆分基线快照（本轮草稿内），保证幂等重编译。 */
+	UPROPERTY(Transient)
+	TArray<FZoneShapeSnapshot> ChannelizationBaseSnapshots;
+
+	/** 蓝框局部渠化覆写表（(ZoneIndex, EdgeIndex) -> TargetProfileID）。 */
+	TMap<TPair<int32, int32>, FGuid> ChannelizationOverridesByEdge;
+
+	/** 跨提交保留的未拆分基线快照与覆写表，支持发布跑车后回到编辑继续改回或切换配比。 */
+	UPROPERTY(Transient)
+	TArray<FZoneShapeSnapshot> PersistentChannelizationBaseSnapshots;
+
+	TMap<TPair<int32, int32>, FGuid> PersistentChannelizationOverrides;
+	TWeakObjectPtr<AZoneGraphData> PersistentChannelizationSourceData;
+	int32 PersistentChannelizationPublishedSnapshotCount = INDEX_NONE;
+
+	void ResolveChannelizationWorkingBaseLocked(
+		TArray<FZoneShapeSnapshot>& OutBaseSnapshots,
+		TMap<TPair<int32, int32>, FGuid>& OutOverrides,
+		bool bSyncSlotsFromActiveOrDraft) const;
+	void ClearPersistentChannelizationState();
 
 	UPROPERTY(Transient)
 	FZoneGraphStorage EditBaseStorage;

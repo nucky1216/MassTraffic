@@ -143,6 +143,9 @@ public:
 	int32 GetBuiltIntersectionCount() const { return ExtractedIntersections.Num(); }
 
 	UFUNCTION(BlueprintPure, Category = "TrafficSim|RoadProcedural")
+	int32 GetBuiltTransitionCount() const { return ExtractedTransitions.Num(); }
+
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|RoadProcedural")
 	int32 GetBuiltSplineMeshCount() const;
 
 	UFUNCTION(BlueprintPure, Category = "TrafficSim|RoadProcedural")
@@ -166,6 +169,7 @@ public:
 	const FRoadLinkGroupRegistry& GetLinkGroupRegistry() const { return LinkGroupRegistry; }
 	const TArray<FRoadSegmentTopology>& GetExtractedSegments() const { return ExtractedSegments; }
 	const TArray<FIntersectionPolygonTopology>& GetExtractedIntersections() const { return ExtractedIntersections; }
+	const TArray<FRoadTransitionTopology>& GetExtractedTransitions() const { return ExtractedTransitions; }
 	const TArray<FProceduralSignalHeadBinding>& GetSignalHeadBindings() const { return SignalBindings; }
 	const TArray<FProceduralSignalCountdownBinding>& GetSignalCountdownBindings() const { return CountdownBindings; }
 	const TArray<TObjectPtr<UWidgetComponent>>& GetEdgeSignalHUDComponents() const { return EdgeSignalHUDComponents; }
@@ -250,6 +254,7 @@ private:
 	TMap<int32, int32> SplineSnapToBuiltIndex;
 	TArray<FRoadSegmentTopology> ExtractedSegments;
 	TArray<FIntersectionPolygonTopology> ExtractedIntersections;
+	TArray<FRoadTransitionTopology> ExtractedTransitions;
 	FRoadLinkGroupRegistry LinkGroupRegistry;
 	ERoadProceduralVisualMode CurrentVisualMode = ERoadProceduralVisualMode::RuntimeReadOnly;
 	int32 SelectedPolyZoneIndex = INDEX_NONE;

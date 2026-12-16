@@ -286,13 +286,18 @@ void FRoadGraphTopologyExtractor::ExtractTopology(
 	const FRoadProceduralLayoutParams& LayoutParams,
 	TArray<FRoadSegmentTopology>& OutSegments,
 	TArray<FIntersectionPolygonTopology>& OutIntersections,
-	FRoadLinkGroupRegistry& OutLinkRegistry)
+	FRoadLinkGroupRegistry& OutLinkRegistry,
+	TArray<FRoadTransitionTopology>* OutTransitions)
 {
 	OutSegments.Reset();
 	OutIntersections.Reset();
 	OutLinkRegistry.Reset();
+	if (OutTransitions != nullptr)
+	{
+		OutTransitions->Reset();
+	}
 
-	// 第一步：提取全部 Polygon 路口及其边角锚点、圆弧包边与外包闭环多边形
+	// 第一步：提取全部 Polygon 路口（并分流 2 点 RoadTransition 过渡段，避免被当成路口）
 	for (int32 SnapIdx = 0; SnapIdx < Snapshots.Num(); ++SnapIdx)
 	{
 		const FZoneShapeSnapshot& Snap = Snapshots[SnapIdx];
@@ -304,6 +309,66 @@ void FRoadGraphTopologyExtractor::ExtractTopology(
 		const TConstArrayView<FZoneShapePoint> ShapePoints = ResolveShapePoints(Snap);
 		if (ShapePoints.Num() < 2)
 		{
+			continue;
+		}
+
+		const bool bIsTransition = Snap.IsTransitionPolygon() || HasZoneTagByName(Snap.Tags, TEXT("RoadTransition"));
+		if (bIsTransition)
+		{
+			if (OutTransitions != nullptr && ShapePoints.Num() >= 2)
+			{
+				FRoadTransitionTopology& Trans = OutTransitions->AddDefaulted_GetRef();
+				Trans.SnapshotIndex = SnapIdx;
+				Trans.ZoneIndex = Snap.ZoneIndex;
+
+				const FMatrix LocalToWorld = Snap.Transform.ToMatrixWithScale();
+				const FZoneShapePoint& Pt0 = ShapePoints[0];
+				const FZoneShapePoint& Pt1 = ShapePoints[1];
+
+				const FVector P0 = LocalToWorld.TransformPosition(Pt0.Position);
+				const FVector P1 = LocalToWorld.TransformPosition(Pt1.Position);
+				const FVector F0 = SafeNormal3D(LocalToWorld.TransformVector(Pt0.Rotation.RotateVector(FVector::ForwardVector)), (P1 - P0).GetSafeNormal());
+				const FVector F1Into = SafeNormal3D(LocalToWorld.TransformVector(Pt1.Rotation.RotateVector(FVector::ForwardVector)), (P0 - P1).GetSafeNormal());
+				const FVector F1Travel = -F1Into;
+				const FVector Up0 = SafeNormal3D(LocalToWorld.TransformVector(Pt0.Rotation.RotateVector(FVector::UpVector)), FVector::UpVector);
+				const FVector Up1 = SafeNormal3D(LocalToWorld.TransformVector(Pt1.Rotation.RotateVector(FVector::UpVector)), FVector::UpVector);
+
+				const float HandleLen = FVector::Dist(P0, P1) / 3.0f;
+				float AccumCm = 0.0f;
+				SampleCubicBezierSegment(
+					P0,
+					P0 + F0 * HandleLen,
+					P1 - F1Travel * HandleLen,
+					P1,
+					Up0,
+					Up1,
+					LayoutParams.SplineSampleStepCm,
+					0.0f,
+					0,
+					1,
+					Trans.Samples,
+					AccumCm);
+				Trans.TotalLengthM = AccumCm * 0.01f;
+
+				Trans.StartProfile = Snap.GetEffectiveLaneProfile(0);
+				Trans.EndProfile = Snap.GetEffectiveLaneProfile(1);
+				Trans.EndProfile.ReverseLanes();
+
+				TArray<FRoadLaneSlotProjection> DummyProjs;
+				float StartWidthCm = 0.0f;
+				float EndWidthCm = 0.0f;
+				ComputeLaneProjections(Trans.StartProfile, DummyProjs, StartWidthCm, Trans.StartDividerVMin, Trans.StartDividerVMax);
+				ComputeLaneProjections(Trans.EndProfile, DummyProjs, EndWidthCm, Trans.EndDividerVMin, Trans.EndDividerVMax);
+				Trans.TotalWidthCm = (StartWidthCm > KINDA_SMALL_NUMBER) ? StartWidthCm : EndWidthCm;
+
+				float MaxZ = -MAX_flt;
+				for (const FRoadSplineSample& Sample : Trans.Samples)
+				{
+					MaxZ = FMath::Max(MaxZ, Sample.WorldPos.Z);
+				}
+				Trans.bIsElevated = HasZoneTagByName(Snap.Tags, TEXT("Elevated"))
+					|| (MaxZ >= LayoutParams.ElevatedHeightThresholdCm);
+			}
 			continue;
 		}
 

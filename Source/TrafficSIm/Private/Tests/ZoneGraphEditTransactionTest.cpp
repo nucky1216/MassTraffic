@@ -11,6 +11,7 @@
 #include "GameFramework/PlayerController.h"
 #include "MassSimulationSubsystem.h"
 #include "Misc/ScopeExit.h"
+#include "RoadChannelizationSplitter.h"
 #include "RoadNetworkRebuilder.h"
 #include "TrafficSimSubsystem.h"
 #include "TrafficLightSubsystem.h"
@@ -1819,6 +1820,199 @@ bool FZoneGraphOutgoingOnlyProfileEditorTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("The active graph remains unchanged"), SameStorage(OriginalStorage, Fixture.Data->GetStorage()));
 	Fixture.Actor->DiscardZoneGraphEditDraft();
 	Fixture.Actor->CloseRoadEditor();
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FZoneGraphEditChannelizationDraftAndIsolationTest,
+	"TrafficSim.RoadEdit.ChannelizationDraftAndSignalIsolation",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FZoneGraphEditChannelizationDraftAndIsolationTest::RunTest(const FString& Parameters)
+{
+	auto MakeLocalProfile = [](const TCHAR* Name, const FGuid& Id, const int32 Fwd, const int32 Bwd)
+	{
+		FZoneLaneProfile Prof;
+		Prof.Name = FName(Name);
+		Prof.ID = Id;
+		for (int32 i = 0; i < Fwd; ++i)
+		{
+			FZoneLaneDesc& D = Prof.Lanes.AddDefaulted_GetRef();
+			D.Width = 350.0f;
+			D.Direction = EZoneLaneDirection::Forward;
+			D.Tags = FZoneGraphTagMask(FZoneGraphTag(0));
+		}
+		for (int32 i = 0; i < Bwd; ++i)
+		{
+			FZoneLaneDesc& D = Prof.Lanes.AddDefaulted_GetRef();
+			D.Width = 350.0f;
+			D.Direction = EZoneLaneDirection::Backward;
+			D.Tags = FZoneGraphTagMask(FZoneGraphTag(0));
+		}
+		return Prof;
+	};
+
+	const FZoneLaneProfile Prof2In2Out = MakeLocalProfile(TEXT("ChanTest_2In2Out"), FGuid::NewGuid(), 2, 2);
+	const FZoneLaneProfile Prof3In1Out = MakeLocalProfile(TEXT("ChanTest_3In1Out"), FGuid::NewGuid(), 3, 1);
+	const FZoneLaneProfile Prof1In3Out = MakeLocalProfile(TEXT("ChanTest_1In3Out"), FGuid::NewGuid(), 1, 3);
+	const FZoneLaneProfile Prof4In0Out = MakeLocalProfile(TEXT("ChanTest_4In0Out"), FGuid::NewGuid(), 4, 0);
+
+	UZoneGraphSettings* MutableSettings = GetMutableDefault<UZoneGraphSettings>();
+	if (!TestNotNull(TEXT("ZoneGraphSettings exists"), MutableSettings))
+	{
+		return false;
+	}
+	FArrayProperty* ProfilesProp = FindFProperty<FArrayProperty>(UZoneGraphSettings::StaticClass(), TEXT("LaneProfiles"));
+	TArray<FZoneLaneProfile>* SettingsProfiles = ProfilesProp
+		? ProfilesProp->ContainerPtrToValuePtr<TArray<FZoneLaneProfile>>(MutableSettings)
+		: nullptr;
+	if (!TestNotNull(TEXT("Settings LaneProfiles array is accessible"), SettingsProfiles))
+	{
+		return false;
+	}
+	const TArray<FZoneLaneProfile> SavedProfiles = *SettingsProfiles;
+	ON_SCOPE_EXIT
+	{
+		*SettingsProfiles = SavedProfiles;
+	};
+	SettingsProfiles->Add(Prof2In2Out);
+	SettingsProfiles->Add(Prof3In1Out);
+	SettingsProfiles->Add(Prof1In3Out);
+	SettingsProfiles->Add(Prof4In0Out);
+
+	UWorld* World = UWorld::CreateWorld(EWorldType::Game, false);
+	if (!TestNotNull(TEXT("A transient game world is created"), World))
+	{
+		return false;
+	}
+	ON_SCOPE_EXIT
+	{
+		World->DestroyWorld(false);
+	};
+
+	AZoneGraphData* Data = World->SpawnActor<AZoneGraphData>();
+	AZoneGraphDrawActor* Actor = World->SpawnActor<AZoneGraphDrawActor>();
+	if (!TestNotNull(TEXT("Graph data exists"), Data) || !TestNotNull(TEXT("Draw actor exists"), Actor))
+	{
+		return false;
+	}
+
+	// 构造 4 点路口（ZoneIndex=0）+ 东侧 45m 直路段（ZoneIndex=1）
+	FZoneShapeSnapshot Intersection;
+	Intersection.ShapeType = FZoneShapeType::Polygon;
+	Intersection.PolygonRoutingType = EZoneShapePolygonRoutingType::Arcs;
+	Intersection.ZoneIndex = 0;
+	Intersection.Tags = FZoneGraphTagMask(FZoneGraphTag(1));
+	const FVector ArmOffsets[4] = {
+		FVector(1000.0f, 0.0f, 0.0f),
+		FVector(0.0f, 1000.0f, 0.0f),
+		FVector(-1000.0f, 0.0f, 0.0f),
+		FVector(0.0f, -1000.0f, 0.0f)
+	};
+	for (int32 i = 0; i < 4; ++i)
+	{
+		FZoneShapePoint Pt(ArmOffsets[i]);
+		Pt.Type = FZoneShapePointType::LaneProfile;
+		Pt.TangentLength = Prof2In2Out.GetLanesTotalWidth() * 0.5f;
+		Pt.SetRotationFromForwardAndUp(-ArmOffsets[i].GetSafeNormal(), FVector::UpVector);
+		Intersection.Points.Add(Pt);
+		Intersection.LaneProfiles.Add(Prof2In2Out);
+		FZoneLaneSlotTypesArray Slots;
+		for (int32 s = 0; s < 2; ++s)
+		{
+			FSlotInfor& Slot = Slots.LaneSlots.AddDefaulted_GetRef();
+			Slot.SetPresetType(FZoneLaneSlotType::StrLeftRight);
+		}
+		Intersection.SlotTypes.Add(MoveTemp(Slots));
+	}
+	Intersection.AdjustedPoints = Intersection.Points;
+
+	FZoneShapeSnapshot EastRoad;
+	EastRoad.ShapeType = FZoneShapeType::Spline;
+	EastRoad.ZoneIndex = 1;
+	EastRoad.Tags = FZoneGraphTagMask(FZoneGraphTag(0));
+	EastRoad.LaneProfiles.Add(Prof2In2Out);
+	FZoneShapePoint R0(FVector(5500.0f, 0.0f, 0.0f));
+	FZoneShapePoint R1(FVector(1000.0f, 0.0f, 0.0f));
+	R0.Type = FZoneShapePointType::Sharp;
+	R1.Type = FZoneShapePointType::Sharp;
+	R0.SetRotationFromForwardAndUp(FVector(-1.0f, 0.0f, 0.0f), FVector::UpVector);
+	R1.SetRotationFromForwardAndUp(FVector(-1.0f, 0.0f, 0.0f), FVector::UpVector);
+	EastRoad.Points = { R0, R1 };
+	EastRoad.AdjustedPoints = EastRoad.Points;
+
+	Data->GetShapeSnapshotsMutable() = { Intersection, EastRoad };
+	FZoneGraphStorage InitialStorage;
+	InitialStorage.DataHandle = Data->GetStorage().DataHandle;
+	FString Error;
+	if (!TestTrue(TEXT("Initial 2-zone graph builds"), FRoadNetworkRebuilder::TryRebuild(Data->GetShapeSnapshots(), InitialStorage, Error)))
+	{
+		AddError(Error);
+		return false;
+	}
+	Data->GetStorageMutable() = MoveTemp(InitialStorage);
+
+	Actor->IntersectionTag = FZoneGraphTag(1);
+	Actor->bEnableApproachChannelization = true;
+	TestTrue(TEXT("Visualizer initializes"), Actor->SetVisualizationEnabled(true));
+
+	// 1. 下拉选项必须在红框可连接限制内过滤（排除 4In0Out 纯单行道）
+	TArray<FGuid> AvailIDs;
+	TArray<FString> AvailNames;
+	TestTrue(TEXT("Query available channelization profiles succeeds"),
+		Actor->GetAvailableChannelizationProfilesForEdge(0, 0, AvailIDs, AvailNames));
+	TestTrue(TEXT("2In2Out is allowed"), AvailIDs.Contains(Prof2In2Out.ID));
+	TestTrue(TEXT("3In1Out is allowed"), AvailIDs.Contains(Prof3In1Out.ID));
+	TestTrue(TEXT("1In3Out is allowed"), AvailIDs.Contains(Prof1In3Out.ID));
+	TestFalse(TEXT("4In0Out one-way profile is filtered out by fixed red road"), AvailIDs.Contains(Prof4In0Out.ID));
+
+	TArray<FZGVisualizeEdgeEntry> Edges;
+	TestTrue(TEXT("GetZoneEdges populates AllowedProfileIDs"), Actor->GetZoneEdges(0, Edges));
+	const FZGVisualizeEdgeEntry* EastEdge = Edges.FindByPredicate([](const FZGVisualizeEdgeEntry& E) { return E.EdgeIndex == 0; });
+	if (TestNotNull(TEXT("East edge entry exists"), EastEdge))
+	{
+		TestTrue(TEXT("Edge AllowedProfileIDs contains 3In1Out"), EastEdge->AllowedProfileIDs.Contains(Prof3In1Out.ID));
+		TestFalse(TEXT("Edge AllowedProfileIDs excludes 4In0Out"), EastEdge->AllowedProfileIDs.Contains(Prof4In0Out.ID));
+	}
+
+	// 2. 先编辑 1 号槽位（SlotIndex=1）转向，再切蓝框为 3进1出：转向编辑必须保留；再尝试降为 1进3出 时被草稿保护拒绝
+	TestTrue(TEXT("Set slot 1 turn mask to LeftTurn"), Actor->SetSlotTurnMask(0, 0, 1, 2));
+	TestTrue(TEXT("Channelize east edge to 3In1Out succeeds"), Actor->SetEdgeChannelizationProfile(0, 0, Prof3In1Out.ID));
+	TestEqual(TEXT("Channelized draft contains 4 snapshots"), Actor->GetActiveOrDraftSnapshots(true).Num(), 4);
+
+	Edges.Reset();
+	TestTrue(TEXT("GetEditingZoneEdges returns 3 incoming slots"), Actor->GetEditingZoneEdges(0, Edges));
+	EastEdge = Edges.FindByPredicate([](const FZGVisualizeEdgeEntry& E) { return E.EdgeIndex == 0; });
+	if (TestNotNull(TEXT("Draft east edge exists"), EastEdge))
+	{
+		TestEqual(TEXT("East edge now has 3 incoming lanes"), EastEdge->Slots.Num(), 3);
+		const FZGVisualizeSlotEntry* Slot1 = EastEdge->Slots.FindByPredicate([](const FZGVisualizeSlotEntry& S) { return S.SlotIndex == 1; });
+		TestTrue(TEXT("Edited slot 1 turn mask (LeftTurn=2) survives channelization"), Slot1 != nullptr && Slot1->AllowedTurns == 2);
+	}
+
+	TestFalse(TEXT("Narrowing to 1In3Out rejects because slot 1 is edited"), Actor->SetEdgeChannelizationProfile(0, 0, Prof1In3Out.ID));
+	TestTrue(TEXT("Draft validation succeeds with 3In1Out surviving"), Actor->ValidateZoneGraphEditDraft());
+
+	// 3. 发布后验证跨提交往返切换（3In1Out -> 2In2Out -> 3In1Out）及信号子系统过渡段隔离
+	TestTrue(TEXT("RebuildAndApplyZoneGraph publishes channelized draft"), Actor->RebuildAndApplyZoneGraph());
+	TestEqual(TEXT("Active snapshots now have 4 entries"), Data->GetShapeSnapshots().Num(), 4);
+
+	TestTrue(TEXT("Post-publish revert back to 2In2Out succeeds without hitting short-approach failure"),
+		Actor->SetEdgeChannelizationProfile(0, 0, Prof2In2Out.ID));
+	TestEqual(TEXT("Reverted draft collapses back to 2 snapshots"), Actor->GetActiveOrDraftSnapshots(true).Num(), 2);
+
+	TestTrue(TEXT("Switch back to 3In1Out and publish"), Actor->SetEdgeChannelizationProfile(0, 0, Prof3In1Out.ID));
+	TestTrue(TEXT("Publish 3In1Out succeeds"), Actor->RebuildAndApplyZoneGraph());
+
+	UTrafficLightSubsystem* LightSub = World->GetSubsystem<UTrafficLightSubsystem>();
+	if (TestNotNull(TEXT("TrafficLightSubsystem exists"), LightSub))
+	{
+		// 即使传入空 TagFilter（触发兜底分支），也绝不能把 2 点过渡 Polygon（Zone 2）识别为信号路口
+		const int32 Activated = LightSub->EnsureAllIntersectionsSignalPlansActive(FZoneGraphTagFilter());
+		TestEqual(TEXT("Only the 1 real intersection gets a signal plan"), Activated, 1);
+		TestTrue(TEXT("Real intersection Zone 0 has signal data"), LightSub->IntersectionDatas.Contains(0));
+		TestFalse(TEXT("Transition Polygon Zone 2 is isolated from IntersectionDatas"), LightSub->IntersectionDatas.Contains(2));
+	}
+
 	return true;
 }
 

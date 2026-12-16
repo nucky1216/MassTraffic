@@ -22,7 +22,15 @@
 #include "ZGVisualize/ZGVizEdgeListWidget.h"
 #include "ZGVisualize/ZGVizLaneRowWidget.h"
 #include "ZGVisualize/ZGVizOverlayWidget.h"
+#include "HAL/IConsoleManager.h"
+#include "RoadChannelizationSplitter.h"
 #include "RoadNetworkRebuilder.h"
+
+static TAutoConsoleVariable<int32> CVarRoadEditApproachChannelization(
+	TEXT("TrafficSim.RoadEdit.ApproachChannelization"),
+	-1,
+	TEXT("是否启用红框固定+自动平滑过渡+蓝框局部渠化模式 (-1=跟随 Actor 配置, 0=强制关闭, 1=强制启用)"),
+	ECVF_Default);
 #include "Misc/PackageName.h"
 #include "TimerManager.h"
 #include "UObject/Class.h"
@@ -208,6 +216,8 @@ void AZoneGraphDrawActor::ResetEditDraft()
 	ClearCandidatePreview();
 	EditDraftSnapshots.Empty();
 	EditBaseSnapshots.Empty();
+	ChannelizationBaseSnapshots.Empty();
+	ChannelizationOverridesByEdge.Reset();
 	EditBaseStorage = FZoneGraphStorage();
 	EditBaseBuildSettings = FZoneGraphBuildSettings();
 	EditSourceData.Reset();
@@ -287,6 +297,7 @@ void AZoneGraphDrawActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
 	GetWorldTimerManager().ClearTimer(PendingPanelUpdateTimer);
 	GetWorldTimerManager().ClearTimer(SignalEdgeBlinkTimer);
 	BindZoneGraphData(nullptr);
+	ClearPersistentChannelizationState();
 	RoadEditorSourceData.Reset();
 	if (RoadEditorWidget != nullptr)
 	{
@@ -610,6 +621,7 @@ bool AZoneGraphDrawActor::DrawCandidatePreview(const FZoneGraphStorage& Candidat
 	{
 		return false;
 	}
+	const FZoneGraphTag TransitionTag = FRoadChannelizationSplitter::FindTagByName(TEXT("RoadTransition"));
 	TArray<FZGVisualizeZoneEntry> CandidateZones;
 	CandidateZones.Reserve(Candidate.Zones.Num());
 	for (int32 ZoneIndex = 0; ZoneIndex < Candidate.Zones.Num(); ++ZoneIndex)
@@ -617,7 +629,8 @@ bool AZoneGraphDrawActor::DrawCandidatePreview(const FZoneGraphStorage& Candidat
 		const FZoneData& Zone = Candidate.Zones[ZoneIndex];
 		FZGVisualizeZoneEntry& Entry = CandidateZones.AddDefaulted_GetRef();
 		Entry.ZoneIndex = ZoneIndex;
-		Entry.bIsIntersection = bIntersectionFilterValid && IntersectionFilter.Pass(Zone.Tags);
+		const bool bIsTransition = TransitionTag.IsValid() && Zone.Tags.Contains(TransitionTag);
+		Entry.bIsIntersection = !bIsTransition && bIntersectionFilterValid && IntersectionFilter.Pass(Zone.Tags);
 		if (!Entry.bIsIntersection)
 		{
 			continue;
@@ -2488,6 +2501,19 @@ bool AZoneGraphDrawActor::GetZoneEdgesInternal(const int32 ZoneIndex, TArray<FZG
 		const bool bShowingCandidate = bShowingDraft && bHasCandidateSlotConnections;
 		const bool bUseActiveConnections = !bShowingCandidate && (!bShowingDraft || !bHasProfileEditDraft);
 
+		const bool bCollectAllowedProfiles = IsApproachChannelizationActive();
+		TArray<FZoneShapeSnapshot> ChannelizationBaseForQuery;
+		TArray<FZoneLaneProfile> SettingsProfiles;
+		if (bCollectAllowedProfiles)
+		{
+			TMap<TPair<int32, int32>, FGuid> DummyOverrides;
+			ResolveChannelizationWorkingBaseLocked(ChannelizationBaseForQuery, DummyOverrides, false);
+			if (const UZoneGraphSettings* Settings = GetDefault<UZoneGraphSettings>())
+			{
+				SettingsProfiles = Settings->GetLaneProfiles();
+			}
+		}
+
 		for (FZGVisualizeEdgeEntry& Edge : OutEdges)
 		{
 			Edge.LaneTurnTypes.Reset(Edge.Lanes.Num());
@@ -2518,6 +2544,21 @@ bool AZoneGraphDrawActor::GetZoneEdgesInternal(const int32 ZoneIndex, TArray<FZG
 				const FZoneLaneProfile& RawProfile = Snapshot->LaneProfiles[Edge.EdgeIndex];
 				Edge.CurrentProfileID = RawProfile.ID;
 				Edge.CurrentProfileName = RawProfile.Name.ToString();
+			}
+
+			Edge.AllowedProfileIDs.Reset();
+			if (bCollectAllowedProfiles && Snapshot != nullptr && !SettingsProfiles.IsEmpty())
+			{
+				TArray<FZoneLaneProfile> CompatibleProfiles;
+				if (FRoadChannelizationSplitter::QueryAvailableChannelizationProfiles(
+						ChannelizationBaseForQuery, ZoneIndex, Edge.EdgeIndex, SettingsProfiles, CompatibleProfiles, BuildChannelizationConfig())
+					&& !CompatibleProfiles.IsEmpty())
+				{
+					for (const FZoneLaneProfile& Cand : CompatibleProfiles)
+					{
+						Edge.AllowedProfileIDs.Add(Cand.ID);
+					}
+				}
 			}
 
 			Edge.Slots.Reset();
@@ -2570,6 +2611,19 @@ bool AZoneGraphDrawActor::GetZoneEdgesInternal(const int32 ZoneIndex, TArray<FZG
 	{
 		// 拿不到存储时给个等长的兜底数组。否则面板会因为两条平行数组长度对不上
 		// 而一条车道行都不显示，还是静默的，很难查。
+		const bool bCollectAllowedProfiles = IsApproachChannelizationActive();
+		TArray<FZoneShapeSnapshot> ChannelizationBaseForQuery;
+		TArray<FZoneLaneProfile> SettingsProfiles;
+		if (bCollectAllowedProfiles)
+		{
+			TMap<TPair<int32, int32>, FGuid> DummyOverrides;
+			ResolveChannelizationWorkingBaseLocked(ChannelizationBaseForQuery, DummyOverrides, false);
+			if (const UZoneGraphSettings* Settings = GetDefault<UZoneGraphSettings>())
+			{
+				SettingsProfiles = Settings->GetLaneProfiles();
+			}
+		}
+
 		for (FZGVisualizeEdgeEntry& Edge : OutEdges)
 		{
 			Edge.LaneTurnTypes.Init(FZoneLaneSlotType::Straight, Edge.Lanes.Num());
@@ -2762,6 +2816,227 @@ void AZoneGraphDrawActor::GetAvailableLaneProfiles(TArray<FGuid>& OutIDs, TArray
 		OutIDs.Add(Profile.ID);
 		OutNames.Add(Profile.Name.ToString());
 	}
+}
+
+bool AZoneGraphDrawActor::IsApproachChannelizationActive() const
+{
+	const int32 CVarMode = CVarRoadEditApproachChannelization.GetValueOnGameThread();
+	if (CVarMode == 0)
+	{
+		return false;
+	}
+	if (CVarMode == 1)
+	{
+		return true;
+	}
+	return bEnableApproachChannelization;
+}
+
+FRoadChannelizationConfig AZoneGraphDrawActor::BuildChannelizationConfig() const
+{
+	FRoadChannelizationConfig Config;
+	Config.ApproachLengthCm = FMath::Max(300.0f, ChannelizationApproachLengthCm);
+	Config.TransitionLengthCm = FMath::Max(300.0f, ChannelizationTransitionLengthCm);
+	Config.MinFixedTrunkLengthCm = FMath::Max(200.0f, ChannelizationMinFixedTrunkLengthCm);
+	return Config;
+}
+
+void AZoneGraphDrawActor::ClearPersistentChannelizationState()
+{
+	PersistentChannelizationBaseSnapshots.Reset();
+	PersistentChannelizationOverrides.Reset();
+	PersistentChannelizationSourceData.Reset();
+	PersistentChannelizationPublishedSnapshotCount = INDEX_NONE;
+}
+
+void AZoneGraphDrawActor::ResolveChannelizationWorkingBaseLocked(
+	TArray<FZoneShapeSnapshot>& OutBaseSnapshots,
+	TMap<TPair<int32, int32>, FGuid>& OutOverrides,
+	const bool bSyncSlotsFromActiveOrDraft) const
+{
+	const bool bDraftActiveForData = bHasEditDraft && EditSourceData.Get() == ZoneGraphData.Get();
+	if (bDraftActiveForData && !ChannelizationBaseSnapshots.IsEmpty())
+	{
+		OutBaseSnapshots = ChannelizationBaseSnapshots;
+		OutOverrides = ChannelizationOverridesByEdge;
+	}
+	else if (!PersistentChannelizationBaseSnapshots.IsEmpty()
+		&& PersistentChannelizationSourceData.Get() == ZoneGraphData.Get()
+		&& ZoneGraphData.IsValid()
+		&& ZoneGraphData->GetShapeSnapshots().Num() == PersistentChannelizationPublishedSnapshotCount)
+	{
+		OutBaseSnapshots = PersistentChannelizationBaseSnapshots;
+		OutOverrides = PersistentChannelizationOverrides;
+	}
+	else
+	{
+		OutBaseSnapshots = bDraftActiveForData ? EditBaseSnapshots : ZoneGraphData->GetShapeSnapshots();
+		OutOverrides.Reset();
+	}
+
+	if (bSyncSlotsFromActiveOrDraft && ZoneGraphData.IsValid())
+	{
+		const TArray<FZoneShapeSnapshot>& LatestSnapshots = bDraftActiveForData
+			? EditDraftSnapshots
+			: ZoneGraphData->GetShapeSnapshots();
+		const int32 SyncCount = FMath::Min(OutBaseSnapshots.Num(), LatestSnapshots.Num());
+		for (int32 Idx = 0; Idx < SyncCount; ++Idx)
+		{
+			if (OutBaseSnapshots[Idx].ShapeType == FZoneShapeType::Polygon
+				&& !OutBaseSnapshots[Idx].IsTransitionPolygon()
+				&& LatestSnapshots[Idx].ShapeType == FZoneShapeType::Polygon)
+			{
+				OutBaseSnapshots[Idx].SlotTypes = LatestSnapshots[Idx].SlotTypes;
+			}
+		}
+	}
+}
+
+bool AZoneGraphDrawActor::GetAvailableChannelizationProfilesForEdge(
+	const int32 ZoneIndex,
+	const int32 EdgeIndex,
+	TArray<FGuid>& OutIDs,
+	TArray<FString>& OutNames) const
+{
+	OutIDs.Reset();
+	OutNames.Reset();
+
+	const UZoneGraphSettings* Settings = GetDefault<UZoneGraphSettings>();
+	if (Settings == nullptr || !ZoneGraphData.IsValid())
+	{
+		return false;
+	}
+
+	FScopeLock Lock(&ZoneGraphData->GetStorageLock());
+	TArray<FZoneShapeSnapshot> WorkingBase;
+	TMap<TPair<int32, int32>, FGuid> DummyOverrides;
+	ResolveChannelizationWorkingBaseLocked(WorkingBase, DummyOverrides, false);
+
+	const TArray<FZoneLaneProfile>& AllProfiles = Settings->GetLaneProfiles();
+	TArray<FZoneLaneProfile> CompatibleProfiles;
+	if (!FRoadChannelizationSplitter::QueryAvailableChannelizationProfiles(
+			WorkingBase, ZoneIndex, EdgeIndex, AllProfiles, CompatibleProfiles, BuildChannelizationConfig()))
+	{
+		return false;
+	}
+
+	for (const FZoneLaneProfile& Profile : CompatibleProfiles)
+	{
+		OutIDs.Add(Profile.ID);
+		OutNames.Add(Profile.Name.ToString());
+	}
+	return true;
+}
+
+bool AZoneGraphDrawActor::SetEdgeChannelizationProfile(const int32 ZoneIndex, const int32 EdgeIndex, const FGuid ProfileID)
+{
+	if (!IsInGameThread())
+	{
+		return false;
+	}
+	LastProfileConflict.Reset();
+	if (!ZoneGraphData.IsValid() || (bHasEditDraft && EditSourceData.Get() != ZoneGraphData.Get()))
+	{
+		return false;
+	}
+	if ((IsRoadEditorOpen() || bDraftRequiresCoordinator) && !IsRoadEditorDataSetCurrent())
+	{
+		return false;
+	}
+	const UZoneGraphSettings* Settings = GetDefault<UZoneGraphSettings>();
+	const FZoneLaneProfile* NewProfile = Settings != nullptr ? Settings->GetLaneProfileByID(ProfileID) : nullptr;
+	if (NewProfile == nullptr)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("AZoneGraphDrawActor: 找不到 ID 为 %s 的 lane profile。"), *ProfileID.ToString());
+		return false;
+	}
+
+	FScopeLock Lock(&ZoneGraphData->GetStorageLock());
+	if (bHasEditDraft && !IsEditBaseCurrentLocked())
+	{
+		return false;
+	}
+
+	TArray<FZoneShapeSnapshot> WorkingBase;
+	TMap<TPair<int32, int32>, FGuid> NextOverrides;
+	ResolveChannelizationWorkingBaseLocked(WorkingBase, NextOverrides, true);
+
+	const int32 TargetSnapIdx = FindSnapshotIndexByZone(WorkingBase, ZoneIndex);
+	if (TargetSnapIdx == INDEX_NONE)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("AZoneGraphDrawActor: zone %d 没有形状快照，无法设置局部渠化 profile。"), ZoneIndex);
+		return false;
+	}
+
+	NextOverrides.Add(TPair<int32, int32>(ZoneIndex, EdgeIndex), ProfileID);
+
+	TArray<FRoadEdgeChannelizationOverride> OverrideArray;
+	OverrideArray.Reserve(NextOverrides.Num());
+	for (const TPair<TPair<int32, int32>, FGuid>& Pair : NextOverrides)
+	{
+		const FZoneLaneProfile* TargetProf = Settings->GetLaneProfileByID(Pair.Value);
+		if (TargetProf == nullptr)
+		{
+			LastProfileConflict = FString::Printf(TEXT("找不到 ID 为 %s 的车道预设。"), *Pair.Value.ToString());
+			return false;
+		}
+		FRoadEdgeChannelizationOverride& Item = OverrideArray.AddDefaulted_GetRef();
+		Item.IntersectionZoneIndex = Pair.Key.Key;
+		Item.EntryId = Pair.Key.Value;
+		Item.TargetEffectiveProfile = *TargetProf;
+	}
+
+	TArray<FZoneShapeSnapshot> CompiledSnapshots;
+	FString CompileError;
+	if (!FRoadChannelizationSplitter::CompileSnapshotsWithChannelization(
+			WorkingBase, OverrideArray, CompiledSnapshots, CompileError, BuildChannelizationConfig()))
+	{
+		LastProfileConflict = CompileError;
+		UE_LOG(LogTemp, Warning, TEXT("AZoneGraphDrawActor: zone %d 边 %d 蓝框局部渠化失败：%s"),
+			ZoneIndex, EdgeIndex, *CompileError);
+		return false;
+	}
+
+	const TArray<FZoneShapeSnapshot>& CurrentSnapshots = bHasEditDraft ? EditDraftSnapshots : ZoneGraphData->GetShapeSnapshots();
+	for (const TPair<TPair<int32, int32>, int32>& EditedEntry : HighestEditedSlotByEntry)
+	{
+		const int32 SnapIdx = EditedEntry.Key.Key;
+		const int32 EntryId = EditedEntry.Key.Value;
+		const int32 HighestSlot = EditedEntry.Value;
+		if (!CompiledSnapshots.IsValidIndex(SnapIdx))
+		{
+			continue;
+		}
+		const int32 IncomingCount = GetIncomingSlotCount(CompiledSnapshots[SnapIdx], EntryId);
+		if (HighestSlot >= IncomingCount)
+		{
+			const int32 AffectedZone = CompiledSnapshots[SnapIdx].ZoneIndex != INDEX_NONE ? CompiledSnapshots[SnapIdx].ZoneIndex : SnapIdx;
+			const int32 CurrentIncomingCount = CurrentSnapshots.IsValidIndex(SnapIdx) ? GetIncomingSlotCount(CurrentSnapshots[SnapIdx], EntryId) : 0;
+			const int32 DisplayLaneNumber = CurrentIncomingCount > HighestSlot ? (CurrentIncomingCount - HighestSlot) : (HighestSlot + 1);
+			LastProfileConflict = FString::Printf(TEXT("不能更换预设：路口 %d 边 %d 的 %d 号车道已编辑，新预设只有 %d 条入口车道。请选择保留该车道的预设，或放弃草稿。"),
+				AffectedZone, EntryId, DisplayLaneNumber, IncomingCount);
+			return false;
+		}
+	}
+
+	BeginEditDraftLocked();
+	ChannelizationBaseSnapshots = MoveTemp(WorkingBase);
+	ChannelizationOverridesByEdge = MoveTemp(NextOverrides);
+	EditDraftSnapshots = MoveTemp(CompiledSnapshots);
+	bHasProfileEditDraft = true;
+
+	UE_LOG(LogTemp, Log,
+		TEXT("AZoneGraphDrawActor: 已把 zone %d 边 %d 蓝框局部渠化为「%s」（总快照 %d 个，覆盖 %d 条边）。"),
+		ZoneIndex, EdgeIndex, *NewProfile->Name.ToString(), EditDraftSnapshots.Num(), ChannelizationOverridesByEdge.Num());
+	Lock.Unlock();
+
+	if (IsEdgePanelVisible())
+	{
+		bPanelProfileRefreshPending = true;
+		SchedulePanelRefresh();
+	}
+	NotifyDraftChanged();
+	return true;
 }
 
 bool AZoneGraphDrawActor::SetEdgeLaneProfile(const int32 ZoneIndex, const int32 EdgeIndex, const FGuid ProfileID)
@@ -3107,6 +3382,27 @@ bool AZoneGraphDrawActor::CommitZoneGraph(const bool bFromEditor)
 				if (Registry) Registry->UnregisterZoneGraphData(*ZoneGraphData.Get());
 				if (bHasEditDraft)
 				{
+					if (!ChannelizationBaseSnapshots.IsEmpty())
+					{
+						PersistentChannelizationBaseSnapshots = MoveTemp(ChannelizationBaseSnapshots);
+						const int32 SyncCount = FMath::Min(PersistentChannelizationBaseSnapshots.Num(), EditDraftSnapshots.Num());
+						for (int32 Idx = 0; Idx < SyncCount; ++Idx)
+						{
+							if (PersistentChannelizationBaseSnapshots[Idx].ShapeType == FZoneShapeType::Polygon
+								&& !PersistentChannelizationBaseSnapshots[Idx].IsTransitionPolygon()
+								&& EditDraftSnapshots[Idx].ShapeType == FZoneShapeType::Polygon)
+							{
+								PersistentChannelizationBaseSnapshots[Idx].SlotTypes = EditDraftSnapshots[Idx].SlotTypes;
+							}
+						}
+						PersistentChannelizationOverrides = MoveTemp(ChannelizationOverridesByEdge);
+						PersistentChannelizationSourceData = ZoneGraphData;
+						PersistentChannelizationPublishedSnapshotCount = EditDraftSnapshots.Num();
+					}
+					else
+					{
+						ClearPersistentChannelizationState();
+					}
 					ZoneGraphData->GetShapeSnapshotsMutable() = MoveTemp(EditDraftSnapshots);
 				}
 				Storage = MoveTemp(Rebuilt);
@@ -3413,7 +3709,10 @@ void AZoneGraphDrawActor::HandleEdgeProfileChanged(const int32 ZoneIndex, const 
 	{
 		return;
 	}
-	if (!SetEdgeLaneProfile(ZoneIndex, EdgeIndex, ProfileID))
+	const bool bProfileApplied = IsApproachChannelizationActive()
+		? SetEdgeChannelizationProfile(ZoneIndex, EdgeIndex, ProfileID)
+		: SetEdgeLaneProfile(ZoneIndex, EdgeIndex, ProfileID);
+	if (!bProfileApplied)
 	{
 		ReportPanelEditFailure(true);
 	}
@@ -3569,6 +3868,7 @@ void AZoneGraphDrawActor::BindZoneGraphData(AZoneGraphData* Data)
 	{
 		return;
 	}
+	ClearPersistentChannelizationState();
 	if (Previous != nullptr)
 	{
 		Previous->OnEndPlay.RemoveDynamic(this, &AZoneGraphDrawActor::HandleZoneGraphDataEndPlay);
@@ -3728,6 +4028,8 @@ void AZoneGraphDrawActor::RebuildModel()
 
 	FScopeLock Lock(&ZoneGraphData->GetStorageLock());
 	const FZoneGraphStorage& Storage = ZoneGraphData->GetStorage();
+	const TArray<FZoneShapeSnapshot>& Snapshots = ZoneGraphData->GetShapeSnapshots();
+	const FZoneGraphTag TransitionTag = FRoadChannelizationSplitter::FindTagByName(TEXT("RoadTransition"));
 
 	ZoneEntries.Reset(Storage.Zones.Num());
 
@@ -3737,10 +4039,13 @@ void AZoneGraphDrawActor::RebuildModel()
 	for (int32 ZoneIndex = 0; ZoneIndex < Storage.Zones.Num(); ++ZoneIndex)
 	{
 		const FZoneData& Zone = Storage.Zones[ZoneIndex];
+		const int32 SnapIdx = FindSnapshotIndexByZone(Snapshots, ZoneIndex);
+		const bool bIsTransition = (TransitionTag.IsValid() && Zone.Tags.Contains(TransitionTag))
+			|| (Snapshots.IsValidIndex(SnapIdx) && Snapshots[SnapIdx].IsTransitionPolygon());
 
 		FZGVisualizeZoneEntry& Entry = ZoneEntries.AddDefaulted_GetRef();
 		Entry.ZoneIndex = ZoneIndex;
-		Entry.bIsIntersection = bIntersectionFilterValid && IntersectionFilter.Pass(Zone.Tags);
+		Entry.bIsIntersection = !bIsTransition && bIntersectionFilterValid && IntersectionFilter.Pass(Zone.Tags);
 		Entry.Bounds = Zone.Bounds;
 		Entry.Center = Zone.Bounds.GetCenter();
 
@@ -3792,16 +4097,7 @@ void AZoneGraphDrawActor::RebuildModel()
 		// 标记位置优先取作者画的入口点（ZoneShape 的 Point），而不是连接车道起点的平均值 ——
 		// 车道起点可能被吸附移动或落在路缘，平均值会偏离入口。
 		// Point.Position 是形状局部坐标，必须用快照的 Transform 转成世界坐标。
-		const FZoneShapeSnapshot* ZoneSnapshot = nullptr;
-		if (ZoneGraphData.IsValid())
-		{
-			const TArray<FZoneShapeSnapshot>& Snapshots = ZoneGraphData->GetShapeSnapshots();
-			const int32 SnapshotIndex = FindSnapshotIndexByZone(Snapshots, Entry.ZoneIndex);
-			if (Snapshots.IsValidIndex(SnapshotIndex))
-			{
-				ZoneSnapshot = &Snapshots[SnapshotIndex];
-			}
-		}
+		const FZoneShapeSnapshot* ZoneSnapshot = Snapshots.IsValidIndex(SnapIdx) ? &Snapshots[SnapIdx] : nullptr;
 
 		if (ZoneSnapshot != nullptr && ZoneSnapshot->ShapeType == FZoneShapeType::Polygon)
 		{

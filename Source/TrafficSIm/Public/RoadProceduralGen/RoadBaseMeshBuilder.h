@@ -49,4 +49,12 @@ public:
 		const FIntersectionPolygonTopology& Intersection,
 		const URoadProceduralStyleDataAsset* Style,
 		TArray<TObjectPtr<UActorComponent>>& InOutAllGeneratedComponents);
+
+	/** 构建 2 点渠化过渡段无缝沥青底板（含 S 型斜向平滑渐变双黄线）及两侧连续路缘石/人行道。 */
+	static UProceduralMeshComponent* BuildTransitionDeck(
+		AActor* Owner,
+		USceneComponent* RootComp,
+		const FRoadTransitionTopology& Transition,
+		const URoadProceduralStyleDataAsset* Style,
+		TArray<TObjectPtr<UActorComponent>>& InOutAllGeneratedComponents);
 };

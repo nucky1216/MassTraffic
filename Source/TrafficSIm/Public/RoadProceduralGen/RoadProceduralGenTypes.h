@@ -217,6 +217,51 @@ struct TRAFFICSIM_API FIntersectionPolygonTopology
 	TArray<FIntersectionCornerArc> CornerArcs;
 };
 
+/** 2 点 LaneProfile 构成的路段渠化平滑过渡段拓扑（排除在真路口之外）。 */
+USTRUCT(BlueprintType)
+struct TRAFFICSIM_API FRoadTransitionTopology
+{
+	GENERATED_BODY()
+
+	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
+	int32 SnapshotIndex = INDEX_NONE;
+
+	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
+	int32 ZoneIndex = INDEX_NONE;
+
+	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
+	float TotalWidthCm = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
+	float TotalLengthM = 0.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
+	bool bIsElevated = false;
+
+	/** 起点端双黄线归一化区间 [0,1]（-1 表示单行无双黄线） */
+	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
+	float StartDividerVMin = -1.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
+	float StartDividerVMax = -1.0f;
+
+	/** 终点端双黄线归一化区间 [0,1]（已换算至与起点相同的推进方向与 +Right->-Right 坐标系） */
+	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
+	float EndDividerVMin = -1.0f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
+	float EndDividerVMax = -1.0f;
+
+	UPROPERTY()
+	FZoneLaneProfile StartProfile;
+
+	UPROPERTY()
+	FZoneLaneProfile EndProfile;
+
+	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural")
+	TArray<FRoadSplineSample> Samples;
+};
+
 USTRUCT(BlueprintType)
 struct TRAFFICSIM_API FRoadLinkGroupRecord
 {

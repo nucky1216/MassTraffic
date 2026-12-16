@@ -231,6 +231,10 @@ struct TRAFFICSIM_API FZGVisualizeEdgeEntry
 	UPROPERTY(BlueprintReadOnly, Category = "Edge")
 	FGuid CurrentProfileID;
 
+	/** 非空时限定面板下拉框仅展示这批合法车道预设 ID（红框可连接限制下的蓝框配比）。 */
+	UPROPERTY(BlueprintReadOnly, Category = "Edge")
+	TArray<FGuid> AllowedProfileIDs;
+
 	UPROPERTY(BlueprintReadOnly, Category = "Edge")
 	FString CurrentProfileName;
 

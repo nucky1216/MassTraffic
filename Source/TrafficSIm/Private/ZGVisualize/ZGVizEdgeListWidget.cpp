@@ -118,12 +118,23 @@ void UZGVizEdgeListWidget::SetEdge(const int32 InZoneIndex, const FZGVisualizeEd
 			TArray<FString> WidthFilteredLabels;
 			TArray<FGuid> UnfilteredVehicleIDs;
 			TArray<FString> UnfilteredVehicleLabels;
+			const bool bUseExplicitAllowedList = !InEdge.AllowedProfileIDs.IsEmpty();
 
 			for (const FZoneLaneProfile& Profile : Settings->GetLaneProfiles())
 			{
 				const FString Label = FString::Printf(TEXT("%s (%.2f m)"), *Profile.Name.ToString(), Profile.GetLanesTotalWidth() / 100.0f);
 				UnfilteredVehicleIDs.Add(Profile.ID);
 				UnfilteredVehicleLabels.Add(Label);
+
+				if (bUseExplicitAllowedList)
+				{
+					if (Profile.ID == InEdge.CurrentProfileID || InEdge.AllowedProfileIDs.Contains(Profile.ID))
+					{
+						OptionIDs.Add(Profile.ID);
+						Labels.Add(Label);
+					}
+					continue;
+				}
 
 				if (bApplyWidthFilter)
 				{
@@ -141,16 +152,19 @@ void UZGVizEdgeListWidget::SetEdge(const int32 InZoneIndex, const FZGVisualizeEd
 				}
 			}
 
-			// 仅当筛选后至少存在 1 条除当前之外的可切换同宽预设时才启用宽度过滤；否则兜底显示全部可用预设
-			if (bApplyWidthFilter && WidthFilteredIDs.Num() >= 2)
+			if (!bUseExplicitAllowedList)
 			{
-				OptionIDs = MoveTemp(WidthFilteredIDs);
-				Labels = MoveTemp(WidthFilteredLabels);
-			}
-			else
-			{
-				OptionIDs = MoveTemp(UnfilteredVehicleIDs);
-				Labels = MoveTemp(UnfilteredVehicleLabels);
+				// 仅当筛选后至少存在 1 条除当前之外的可切换同宽预设时才启用宽度过滤；否则兜底显示全部可用预设
+				if (bApplyWidthFilter && WidthFilteredIDs.Num() >= 2)
+				{
+					OptionIDs = MoveTemp(WidthFilteredIDs);
+					Labels = MoveTemp(WidthFilteredLabels);
+				}
+				else
+				{
+					OptionIDs = MoveTemp(UnfilteredVehicleIDs);
+					Labels = MoveTemp(UnfilteredVehicleLabels);
+				}
 			}
 		}
 		bool bOptionsMatch = ProfileIDs == OptionIDs && ProfileCombo->GetOptionCount() == Labels.Num();

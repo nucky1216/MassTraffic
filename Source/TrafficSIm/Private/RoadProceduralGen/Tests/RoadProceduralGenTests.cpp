@@ -11,6 +11,7 @@
 #include "Materials/MaterialInstanceConstant.h"
 #include "Materials/MaterialInterface.h"
 #include "ProceduralMeshComponent.h"
+#include "RoadChannelizationSplitter.h"
 #include "RoadNetworkRebuilder.h"
 #include "RoadProceduralGen/CNRoadFacilityAssembler.h"
 #include "RoadProceduralGen/RoadBaseMeshBuilder.h"
@@ -1436,6 +1437,108 @@ bool FRoadProceduralRoadsideDistrictSeedAndExclusionsTest::RunTest(const FString
 		TestTrue(TEXT("应生成医院雨篷 SM_MBK_Civic_HospitalCanopy"),
 			GenActor->GetRoadsideDistrictISMSet().MeshToISM.Contains(StyleDA->RoadsideDistrict.Civic_HospitalCanopy.Get()));
 	}
+
+	TestWorld->DestroyWorld(false);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FRoadProceduralTransitionIsolationAndDeckTest,
+	"TrafficSim.RoadProcedural.TransitionPolygonIsolationAndDeck",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRoadProceduralTransitionIsolationAndDeckTest::RunTest(const FString& Parameters)
+{
+	URoadProceduralStyleDataAsset* StyleDA = LoadObject<URoadProceduralStyleDataAsset>(
+		nullptr,
+		TEXT("/Game/Blender2UE/RoadProcedural/DA_RoadProceduralStyle_CN.DA_RoadProceduralStyle_CN"));
+	if (!TestNotNull(TEXT("加载 DA_RoadProceduralStyle_CN"), StyleDA))
+	{
+		return false;
+	}
+
+	const FZoneLaneProfile Prof2In2Out = MakeLaneProfile(
+		TEXT("2In2Out"),
+		{ EZoneLaneDirection::Forward, EZoneLaneDirection::Forward, EZoneLaneDirection::Backward, EZoneLaneDirection::Backward });
+	const FZoneLaneProfile Prof3In1Out = MakeLaneProfile(
+		TEXT("3In1Out"),
+		{ EZoneLaneDirection::Forward, EZoneLaneDirection::Forward, EZoneLaneDirection::Forward, EZoneLaneDirection::Backward });
+
+	// 构造对照基线：1 个十字路口 + 东侧 45m 直路段 + 南侧 40m 直路段
+	TArray<FZoneShapeSnapshot> BaseSnapshots;
+	BaseSnapshots.Add(MakeCrossIntersectionPolygon(1400.0f, Prof2In2Out));
+	BaseSnapshots.Add(MakeSplineRoad(1, FVector(5900.0f, 0.0f, 0.0f), FVector(1400.0f, 0.0f, 0.0f), Prof2In2Out, false, false));
+	BaseSnapshots.Add(MakeSplineRoad(2, FVector(0.0f, 5400.0f, 0.0f), FVector(0.0f, 1400.0f, 0.0f), Prof2In2Out, false, false));
+
+	TArray<FRoadSegmentTopology> BaseSegments;
+	TArray<FIntersectionPolygonTopology> BaseIntersections;
+	TArray<FRoadTransitionTopology> BaseTransitions;
+	FRoadLinkGroupRegistry BaseRegistry;
+	FRoadGraphTopologyExtractor::ExtractTopology(
+		BaseSnapshots, StyleDA->LayoutParams, BaseSegments, BaseIntersections, BaseRegistry, &BaseTransitions);
+
+	// 东边蓝框局部渠化为 3进1出
+	FRoadEdgeChannelizationOverride Override;
+	Override.IntersectionZoneIndex = 0;
+	Override.EntryId = 0;
+	Override.TargetEffectiveProfile = Prof3In1Out;
+
+	TArray<FZoneShapeSnapshot> Compiled;
+	FString CompileError;
+	if (!TestTrue(TEXT("编译蓝框 3进1出 渠化快照"),
+		FRoadChannelizationSplitter::CompileSnapshotsWithChannelization(
+			BaseSnapshots, TArray<FRoadEdgeChannelizationOverride>{ Override }, Compiled, CompileError)))
+	{
+		AddError(CompileError);
+		return false;
+	}
+
+	TArray<FRoadSegmentTopology> Segments;
+	TArray<FIntersectionPolygonTopology> Intersections;
+	TArray<FRoadTransitionTopology> Transitions;
+	FRoadLinkGroupRegistry LinkRegistry;
+	FRoadGraphTopologyExtractor::ExtractTopology(
+		Compiled, StyleDA->LayoutParams, Segments, Intersections, LinkRegistry, &Transitions);
+
+	TestEqual(TEXT("RoadTransition 绝不进入 OutIntersections，真路口仍为 1"), Intersections.Num(), 1);
+	TestEqual(TEXT("Transitions 应精确提取出 1 个过渡段"), Transitions.Num(), 1);
+	TestEqual(TEXT("Segments 应包含 3 段（东红框 + 南段 + 东蓝框）"), Segments.Num(), 3);
+
+	if (Transitions.Num() == 1)
+	{
+		const FRoadTransitionTopology& Trans = Transitions[0];
+		TestTrue(TEXT("过渡段应采出有效采样点与正宽度"), Trans.Samples.Num() >= 2 && Trans.TotalWidthCm > 100.0f);
+		TestTrue(TEXT("过渡段前后双黄线归一化位置应发生偏移（0.50 vs 0.75）"),
+			!FMath::IsNearlyEqual(Trans.StartDividerVMin, Trans.EndDividerVMin, 0.05f));
+	}
+
+	int32 IntersectionConnectedEnds = 0;
+	for (const FRoadSegmentTopology& Seg : Segments)
+	{
+		if (Seg.StartPolygonSnapIdx != INDEX_NONE) ++IntersectionConnectedEnds;
+		if (Seg.EndPolygonSnapIdx != INDEX_NONE) ++IntersectionConnectedEnds;
+	}
+	TestEqual(TEXT("红框与过渡段接缝不匹配路口，仅东蓝框和南段共 2 端连接真路口"), IntersectionConnectedEnds, 2);
+
+	// 生成 Actor 对比基线与渠化后的斑马线/信号灯数量（过渡段不得多出斑马线或信号灯）
+	UWorld* TestWorld = UWorld::CreateWorld(EWorldType::Game, false);
+	if (!TestNotNull(TEXT("创建测试世界"), TestWorld))
+	{
+		return false;
+	}
+	ARoadProceduralGeneratorActor* GenActor = TestWorld->SpawnActor<ARoadProceduralGeneratorActor>();
+	GenActor->StyleDataAsset = StyleDA;
+	TestTrue(TEXT("基线全量构建成功"), GenActor->RebuildFromSnapshots(BaseSnapshots));
+	const int32 BaseCrosswalkBars = GenActor->GetLastMarkingStats().CrosswalkBarCount;
+	const int32 BaseSignalPoles = GenActor->GetLastFacilityStats().SignalPoleCount;
+
+	TestTrue(TEXT("渠化后全量构建成功"), GenActor->RebuildFromSnapshots(Compiled));
+	TestEqual(TEXT("Actor 应记录 1 个真路口"), GenActor->GetBuiltIntersectionCount(), 1);
+	TestEqual(TEXT("Actor 应记录 1 个过渡段"), GenActor->GetBuiltTransitionCount(), 1);
+	TestEqual(TEXT("Actor 应记录 3 条普通路段"), GenActor->GetBuiltSegmentCount(), 3);
+	TestEqual(TEXT("过渡段两端严禁多生成任何斑马线"), GenActor->GetLastMarkingStats().CrosswalkBarCount, BaseCrosswalkBars);
+	TestEqual(TEXT("过渡段严禁多生成任何信号灯柱"), GenActor->GetLastFacilityStats().SignalPoleCount, BaseSignalPoles);
+	TestTrue(TEXT("BuildTransitionDeck 应创建至少 1 个 ProceduralMeshComponent"), GenActor->GetBuiltProcMeshCount() >= 2);
 
 	TestWorld->DestroyWorld(false);
 	return true;

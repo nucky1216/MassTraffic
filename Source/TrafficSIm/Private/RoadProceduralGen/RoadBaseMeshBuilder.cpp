@@ -568,3 +568,160 @@ UProceduralMeshComponent* FRoadBaseMeshBuilder::BuildIntersectionDeck(
 
 	return ProcMesh;
 }
+
+UProceduralMeshComponent* FRoadBaseMeshBuilder::BuildTransitionDeck(
+	AActor* Owner,
+	USceneComponent* RootComp,
+	const FRoadTransitionTopology& Transition,
+	const URoadProceduralStyleDataAsset* Style,
+	TArray<TObjectPtr<UActorComponent>>& InOutAllGeneratedComponents)
+{
+	if (!Owner || !RootComp || !Style || Transition.Samples.Num() < 2 || Transition.TotalWidthCm <= 1.0f)
+	{
+		return nullptr;
+	}
+
+	const bool bInvertV = Style->BaseMesh.AsphaltStrip_1m
+		? FRoadMarkingCPDDriver::DetectAsphaltStripInvertV(Style->BaseMesh.AsphaltStrip_1m.Get())
+		: false;
+	const float VRight = bInvertV ? 1.0f : 0.0f;
+	const float VLeft = bInvertV ? 0.0f : 1.0f;
+
+	const bool bHasDivider = (Transition.StartDividerVMin >= 0.0f) && (Transition.EndDividerVMin >= 0.0f);
+	const float StartDivV = bHasDivider ? 0.5f * (Transition.StartDividerVMin + Transition.StartDividerVMax) : 0.5f;
+	const float EndDivV = bHasDivider ? 0.5f * (Transition.EndDividerVMin + Transition.EndDividerVMax) : 0.5f;
+
+	const float HalfWidthCm = Transition.TotalWidthCm * 0.5f;
+	const FTransform ActorInv = Owner->GetActorTransform().Inverse();
+	const int32 NumSamples = Transition.Samples.Num();
+
+	TArray<FVector> Vertices;
+	TArray<FVector> Normals;
+	TArray<FVector2D> UV0;
+	TArray<FLinearColor> Colors;
+	TArray<FProcMeshTangent> Tangents;
+	TArray<int32> Triangles;
+
+	Vertices.Reserve(NumSamples * 3);
+	Normals.Reserve(NumSamples * 3);
+	UV0.Reserve(NumSamples * 3);
+	Colors.Init(FLinearColor::White, NumSamples * 3);
+	Tangents.Reserve(NumSamples * 3);
+	Triangles.Reserve((NumSamples - 1) * 12);
+
+	for (int32 i = 0; i < NumSamples; ++i)
+	{
+		const FRoadSplineSample& Sample = Transition.Samples[i];
+		const float Alpha = (Transition.TotalLengthM > KINDA_SMALL_NUMBER)
+			? FMath::Clamp(Sample.AccumDistM / Transition.TotalLengthM, 0.0f, 1.0f)
+			: (static_cast<float>(i) / static_cast<float>(NumSamples - 1));
+		const float SmoothAlpha = FMath::SmoothStep(0.0f, 1.0f, Alpha);
+		const float CurDivV = FMath::Clamp(FMath::Lerp(StartDivV, EndDivV, SmoothAlpha), 0.08f, 0.92f);
+
+		const FVector WorldRightPos = Sample.WorldPos + Sample.Right * HalfWidthCm;
+		const FVector WorldDivPos = Sample.WorldPos + Sample.Right * ((0.5f - CurDivV) * Transition.TotalWidthCm);
+		const FVector WorldLeftPos = Sample.WorldPos - Sample.Right * HalfWidthCm;
+
+		Vertices.Add(ActorInv.TransformPosition(WorldRightPos));
+		Vertices.Add(ActorInv.TransformPosition(WorldDivPos));
+		Vertices.Add(ActorInv.TransformPosition(WorldLeftPos));
+
+		const FVector LocalUp = ActorInv.TransformVectorNoScale(Sample.Up).GetSafeNormal(UE_SMALL_NUMBER, FVector::UpVector);
+		Normals.Add(LocalUp);
+		Normals.Add(LocalUp);
+		Normals.Add(LocalUp);
+
+		const FVector LocalFwd = ActorInv.TransformVectorNoScale(Sample.Forward).GetSafeNormal(UE_SMALL_NUMBER, FVector::ForwardVector);
+		const FProcMeshTangent RowTangent(LocalFwd, false);
+		Tangents.Add(RowTangent);
+		Tangents.Add(RowTangent);
+		Tangents.Add(RowTangent);
+
+		UV0.Add(FVector2D(Alpha, VRight));
+		UV0.Add(FVector2D(Alpha, 0.5f));
+		UV0.Add(FVector2D(Alpha, VLeft));
+
+		if (i + 1 < NumSamples)
+		{
+			const int32 Base = i * 3;
+			const int32 Next = (i + 1) * 3;
+
+			// 右半幅 [VRight(0), Mid(1)]，UE 左手系俯视顺时针正面朝 +Z
+			Triangles.Add(Base + 1);
+			Triangles.Add(Next + 1);
+			Triangles.Add(Base + 0);
+
+			Triangles.Add(Next + 1);
+			Triangles.Add(Next + 0);
+			Triangles.Add(Base + 0);
+
+			// 左半幅 [Mid(1), VLeft(2)]
+			Triangles.Add(Base + 2);
+			Triangles.Add(Next + 2);
+			Triangles.Add(Base + 1);
+
+			Triangles.Add(Next + 2);
+			Triangles.Add(Next + 1);
+			Triangles.Add(Base + 1);
+		}
+	}
+
+	UProceduralMeshComponent* ProcMesh = NewObject<UProceduralMeshComponent>(Owner, NAME_None, RF_Transient);
+	ProcMesh->SetMobility(EComponentMobility::Movable);
+	ProcMesh->SetupAttachment(RootComp);
+	ProcMesh->bUseComplexAsSimpleCollision = true;
+	ProcMesh->CreateMeshSection_LinearColor(0, Vertices, Triangles, Normals, UV0, Colors, Tangents, true);
+	ProcMesh->SetCastShadow(false);
+
+	if (UMaterialInterface* MarkingMat = Style->BaseMesh.AsphaltMarkingMaterial.Get())
+	{
+		ProcMesh->SetMaterial(0, MarkingMat);
+
+		FRoadMarkingCPDValues TransCPD;
+		TransCPD.Values[FRoadMarkingCPDValues::CPD_TotalWidthCm] = Transition.TotalWidthCm;
+		TransCPD.Values[FRoadMarkingCPDValues::CPD_SlotCount] = bHasDivider ? 2.0f : 1.0f;
+		TransCPD.Values[FRoadMarkingCPDValues::CPD_DividerVMin] = bHasDivider ? 0.5f : -1.0f;
+		TransCPD.Values[FRoadMarkingCPDValues::CPD_DividerVMax] = bHasDivider ? 0.5f : -1.0f;
+		TransCPD.Values[FRoadMarkingCPDValues::CPD_StartStopLineVMin] = -1.0f;
+		TransCPD.Values[FRoadMarkingCPDValues::CPD_StartStopLineVMax] = -1.0f;
+		TransCPD.Values[FRoadMarkingCPDValues::CPD_EndStopLineVMin] = -1.0f;
+		TransCPD.Values[FRoadMarkingCPDValues::CPD_EndStopLineVMax] = -1.0f;
+		TransCPD.Values[FRoadMarkingCPDValues::CPD_SegmentLengthM] = Transition.TotalLengthM;
+		FRoadMarkingCPDDriver::ApplyToSplineMeshChunk(ProcMesh, TransCPD, 0.0f, Transition.TotalLengthM);
+	}
+	else if (UMaterialInterface* FallbackMat = Style->BaseMesh.IntersectionAsphaltMaterial.Get())
+	{
+		ProcMesh->SetMaterial(0, FallbackMat);
+	}
+
+	Owner->AddInstanceComponent(ProcMesh);
+	ProcMesh->RegisterComponent();
+	InOutAllGeneratedComponents.Add(ProcMesh);
+
+	// 两侧路缘石 / 人行道或高架护栏保持与红蓝两段无缝连续
+	FRoadSegmentBuiltComponents DummyBuilt;
+	if (!Transition.bIsElevated)
+	{
+		if (UStaticMesh* CurbMesh = Style->BaseMesh.Curb_1m.Get())
+		{
+			const float CurbSign = DetectSideProfileOutwardSign(CurbMesh);
+			BuildSideStripSplineMeshes(Owner, RootComp, CurbMesh, Transition.Samples, +HalfWidthCm, CurbSign, true, {}, DummyBuilt, InOutAllGeneratedComponents);
+			BuildSideStripSplineMeshes(Owner, RootComp, CurbMesh, Transition.Samples, -HalfWidthCm, CurbSign, true, {}, DummyBuilt, InOutAllGeneratedComponents);
+		}
+		if (UStaticMesh* SidewalkMesh = Style->BaseMesh.Sidewalk_1m.Get())
+		{
+			const float SidewalkSign = DetectSideProfileOutwardSign(SidewalkMesh);
+			const float OffsetCm = HalfWidthCm + Style->LayoutParams.CurbWidthCm;
+			BuildSideStripSplineMeshes(Owner, RootComp, SidewalkMesh, Transition.Samples, +OffsetCm, SidewalkSign, true, {}, DummyBuilt, InOutAllGeneratedComponents);
+			BuildSideStripSplineMeshes(Owner, RootComp, SidewalkMesh, Transition.Samples, -OffsetCm, SidewalkSign, true, {}, DummyBuilt, InOutAllGeneratedComponents);
+		}
+	}
+	else if (UStaticMesh* GuardrailMesh = Style->BaseMesh.ElevatedGuardrail_1m.Get())
+	{
+		const float RailSign = DetectSideProfileOutwardSign(GuardrailMesh);
+		BuildSideStripSplineMeshes(Owner, RootComp, GuardrailMesh, Transition.Samples, +HalfWidthCm, RailSign, true, {}, DummyBuilt, InOutAllGeneratedComponents);
+		BuildSideStripSplineMeshes(Owner, RootComp, GuardrailMesh, Transition.Samples, -HalfWidthCm, RailSign, true, {}, DummyBuilt, InOutAllGeneratedComponents);
+	}
+
+	return ProcMesh;
+}

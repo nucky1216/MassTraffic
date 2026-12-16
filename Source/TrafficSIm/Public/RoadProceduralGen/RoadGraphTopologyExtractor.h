@@ -19,13 +19,14 @@ public:
 		float& OutDividerVMin,
 		float& OutDividerVMax);
 
-	/** 从全部作者层快照抽取路段、路口多边形及 O(1) 关联路段组索引。 */
+	/** 从全部作者层快照抽取路段、路口多边形、可选过渡段及 O(1) 关联路段组索引。 */
 	static void ExtractTopology(
 		TConstArrayView<FZoneShapeSnapshot> Snapshots,
 		const FRoadProceduralLayoutParams& LayoutParams,
 		TArray<FRoadSegmentTopology>& OutSegments,
 		TArray<FIntersectionPolygonTopology>& OutIntersections,
-		FRoadLinkGroupRegistry& OutLinkRegistry);
+		FRoadLinkGroupRegistry& OutLinkRegistry,
+		TArray<FRoadTransitionTopology>* OutTransitions = nullptr);
 
 	/**
 	 * 2D 简单多边形 Ear-Clipping 三角剖分。

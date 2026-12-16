@@ -380,7 +380,8 @@ bool ARoadProceduralGeneratorActor::RebuildFromSnapshots(TConstArrayView<FZoneSh
 		StyleDataAsset->LayoutParams,
 		ExtractedSegments,
 		ExtractedIntersections,
-		LinkGroupRegistry);
+		LinkGroupRegistry,
+		&ExtractedTransitions);
 
 	BuiltSegments.Reserve(ExtractedSegments.Num());
 
@@ -419,6 +420,16 @@ bool ARoadProceduralGeneratorActor::RebuildFromSnapshots(TConstArrayView<FZoneSh
 			this,
 			ProceduralRoot,
 			Intersection,
+			StyleDataAsset.Get(),
+			GeneratedComponents);
+	}
+
+	for (const FRoadTransitionTopology& Transition : ExtractedTransitions)
+	{
+		FRoadBaseMeshBuilder::BuildTransitionDeck(
+			this,
+			ProceduralRoot,
+			Transition,
 			StyleDataAsset.Get(),
 			GeneratedComponents);
 	}
@@ -571,16 +582,19 @@ bool ARoadProceduralGeneratorActor::SyncMarkingsAndFacilitiesFromSnapshots(TCons
 	// 重算路段 effective lane profile 与路口边投影；若发现任意路段总宽变化 (>1cm) 或拓扑数量改变，立即回退整组 L1 路基重建
 	TArray<FRoadSegmentTopology> UpdatedSegments;
 	TArray<FIntersectionPolygonTopology> UpdatedIntersections;
+	TArray<FRoadTransitionTopology> UpdatedTransitions;
 	FRoadLinkGroupRegistry UpdatedRegistry;
 	FRoadGraphTopologyExtractor::ExtractTopology(
 		Snapshots,
 		StyleDataAsset->LayoutParams,
 		UpdatedSegments,
 		UpdatedIntersections,
-		UpdatedRegistry);
+		UpdatedRegistry,
+		&UpdatedTransitions);
 
 	bool bRequiresFullBaseRebuild = (UpdatedSegments.Num() != ExtractedSegments.Num())
-		|| (UpdatedIntersections.Num() != ExtractedIntersections.Num());
+		|| (UpdatedIntersections.Num() != ExtractedIntersections.Num())
+		|| (UpdatedTransitions.Num() != ExtractedTransitions.Num());
 	if (!bRequiresFullBaseRebuild)
 	{
 		for (const FRoadSegmentTopology& NewSeg : UpdatedSegments)
@@ -588,6 +602,22 @@ bool ARoadProceduralGeneratorActor::SyncMarkingsAndFacilitiesFromSnapshots(TCons
 			const FRoadSegmentTopology* OldSeg = ExtractedSegments.FindByPredicate(
 				[SnapIdx = NewSeg.SnapshotIndex](const FRoadSegmentTopology& S) { return S.SnapshotIndex == SnapIdx; });
 			if (!OldSeg || !FMath::IsNearlyEqual(OldSeg->TotalWidthCm, NewSeg.TotalWidthCm, 1.0f))
+			{
+				bRequiresFullBaseRebuild = true;
+				break;
+			}
+		}
+	}
+	if (!bRequiresFullBaseRebuild)
+	{
+		for (const FRoadTransitionTopology& NewTrans : UpdatedTransitions)
+		{
+			const FRoadTransitionTopology* OldTrans = ExtractedTransitions.FindByPredicate(
+				[SnapIdx = NewTrans.SnapshotIndex](const FRoadTransitionTopology& T) { return T.SnapshotIndex == SnapIdx; });
+			if (!OldTrans
+				|| !FMath::IsNearlyEqual(OldTrans->TotalWidthCm, NewTrans.TotalWidthCm, 1.0f)
+				|| !FMath::IsNearlyEqual(OldTrans->StartDividerVMin, NewTrans.StartDividerVMin, 0.01f)
+				|| !FMath::IsNearlyEqual(OldTrans->EndDividerVMin, NewTrans.EndDividerVMin, 0.01f))
 			{
 				bRequiresFullBaseRebuild = true;
 				break;
@@ -608,6 +638,7 @@ bool ARoadProceduralGeneratorActor::SyncMarkingsAndFacilitiesFromSnapshots(TCons
 
 	ExtractedSegments = MoveTemp(UpdatedSegments);
 	ExtractedIntersections = MoveTemp(UpdatedIntersections);
+	ExtractedTransitions = MoveTemp(UpdatedTransitions);
 	LinkGroupRegistry = MoveTemp(UpdatedRegistry);
 
 	const bool bUseHeatmap = bGlobalWaitHeatmapEnabled || (CVarRoadProceduralHeatmapOverlay.GetValueOnGameThread() != 0);
@@ -693,6 +724,7 @@ void ARoadProceduralGeneratorActor::ClearProceduralRoads()
 	SignalFocusedHighlightMode = 0.0f;
 	ExtractedSegments.Reset();
 	ExtractedIntersections.Reset();
+	ExtractedTransitions.Reset();
 	LinkGroupRegistry.Reset();
 	SignalBindings.Reset();
 	CountdownBindings.Reset();

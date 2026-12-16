@@ -1,4 +1,5 @@
 #include "TrafficLightSubsystem.h"
+#include "RoadChannelizationSplitter.h"
 #include "TrafficSimSubsystem.h"
 #include "EngineUtils.h"
 #include "Misc/ScopeLock.h"
@@ -400,10 +401,16 @@ void UTrafficLightSubsystem::BuildIntersectionsData(FZoneGraphTagFilter Intersec
 	IntersectionDatas.Empty(); // Clear previous data
 	ZoneClearanceStates.Empty();
 
+	const FZoneGraphTag TransitionTag = FRoadChannelizationSplitter::FindTagByName(TEXT("RoadTransition"));
+
 	int32 ZoneNum= ZoneGraphStorage->Zones.Num();
 	for(int32 i = 0; i < ZoneNum; ++i)
 	{
 		const FZoneData& ZoneData = ZoneGraphStorage->Zones[i];
+		if (TransitionTag.IsValid() && ZoneData.Tags.Contains(TransitionTag))
+		{
+			continue;
+		}
 		// Check if the zone is an intersection
 		if (IntersectionTag.Pass(ZoneData.Tags))
 		{
@@ -1227,6 +1234,11 @@ bool UTrafficLightSubsystem::EnsureLazyIntersectionDataForZone(const int32 ZoneI
 	}
 	ZoneGraphStorage = Storage;
 	const FZoneData& ZoneData = Storage->Zones[ZoneIndex];
+	const FZoneGraphTag TransitionTag = FRoadChannelizationSplitter::FindTagByName(TEXT("RoadTransition"));
+	if (TransitionTag.IsValid() && ZoneData.Tags.Contains(TransitionTag))
+	{
+		return false;
+	}
 	FIntersectionData IntersectionData;
 	for (int32 LaneIdx = ZoneData.LanesBegin; LaneIdx < ZoneData.LanesEnd; ++LaneIdx)
 	{
@@ -2701,7 +2713,9 @@ int32 UTrafficLightSubsystem::EnsureAllIntersectionsSignalPlansActive(const FZon
 		IntersectionTagFilter = TagFilter;
 	}
 
+	const FZoneGraphTag TransitionTag = FRoadChannelizationSplitter::FindTagByName(TEXT("RoadTransition"));
 	TMap<int32, FZoneShapeType> ZoneToShapeType;
+	TSet<int32> TransitionZones;
 	if (UWorld* OwnerWorld = GetWorld())
 	{
 		for (TActorIterator<AZoneGraphData> It(OwnerWorld); It; ++It)
@@ -2714,6 +2728,11 @@ int32 UTrafficLightSubsystem::EnsureAllIntersectionsSignalPlansActive(const FZon
 				{
 					const int32 MappedZoneIdx = (Snapshots[SnapIdx].ZoneIndex != INDEX_NONE) ? Snapshots[SnapIdx].ZoneIndex : SnapIdx;
 					ZoneToShapeType.Add(MappedZoneIdx, Snapshots[SnapIdx].ShapeType);
+					if (Snapshots[SnapIdx].IsTransitionPolygon()
+						|| (TransitionTag.IsValid() && Snapshots[SnapIdx].Tags.Contains(TransitionTag)))
+					{
+						TransitionZones.Add(MappedZoneIdx);
+					}
 				}
 				break;
 			}
@@ -2724,6 +2743,10 @@ int32 UTrafficLightSubsystem::EnsureAllIntersectionsSignalPlansActive(const FZon
 	for (int32 ZoneIndex = 0; ZoneIndex < Storage->Zones.Num(); ++ZoneIndex)
 	{
 		const FZoneData& ZoneData = Storage->Zones[ZoneIndex];
+		if (TransitionZones.Contains(ZoneIndex) || (TransitionTag.IsValid() && ZoneData.Tags.Contains(TransitionTag)))
+		{
+			continue;
+		}
 		bool bIsIntersection = false;
 		if (bHasTagFilter)
 		{
