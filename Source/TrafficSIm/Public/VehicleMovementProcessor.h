@@ -36,8 +36,9 @@ public:
 	static FVector GetSafeLaneForward(const FZoneGraphLaneLocation& Loc);
 	static FVector GetSafeLaneUp(const FZoneGraphLaneLocation& Loc);
 	static FQuat MakeLaneOrientation(const FVector& Forward, const FVector& Up);
-	static bool SamplePointAlongLaneChain(const FZoneGraphStorage& Storage, const FVehiclePoseSampleInput& Input, float SampleDistOnCurrentLane, FVector& OutPosition, FVector& OutUp);
+	static bool SamplePointAlongLaneChain(const FZoneGraphStorage& Storage, const FVehiclePoseSampleInput& Input, float SampleDistOnCurrentLane, FVector& OutPosition, FVector& OutUp, FVector* OutForward = nullptr);
 	static FTransform ComputeVehiclePose(const FZoneGraphStorage& Storage, const FVehiclePoseSampleInput& Input, int32 SteeringMode, float WheelbaseRatio);
+	static FTransform ComputeVehiclePoseWithFrontTangent(const FZoneGraphStorage& Storage, const FVehiclePoseSampleInput& Input, int32 SteeringMode, float WheelbaseRatio, FVector& OutFrontAxleTangent);
 	static FQuat SmoothVehicleRotation(const FQuat& CurrentRot, const FQuat& TargetRot, float DeltaTime, float InterpSpeed, bool bSnapImmediate);
 
 private:

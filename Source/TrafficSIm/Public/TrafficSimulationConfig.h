@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "Engine/DataAsset.h"
 #include "MassSpawnerTypes.h"
+#include "TrafficCrashVehicleTypes.h"
 #include "TrafficTypes.h"
 #include "ZoneGraphTypes.h"
 #include "TrafficSimulationConfig.generated.h"
@@ -133,6 +134,10 @@ public:
 	/** 是否启用路口内 2D OBB 碰撞事故检测（冲突相位导致两车重叠时触发锁停与事故上报） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Behavior", meta = (DisplayName = "启用路口碰撞事故检测"))
 	bool bEnableIntersectionCollisionDetection = true;
+
+	/** 车辆碰撞破坏严重程度配置（控制凹陷深度、引擎盖卷曲、脱件速度阈值与物理弹开冲量） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Collision", meta = (DisplayName = "车辆碰撞破坏配置"))
+	FTrafficCrashSeverityConfig CrashSeverityConfig;
 
 	/** 事故车辆原地停留后自动清场时间（秒；0 表示永久原地阻断，适配解谜故障提示） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Behavior", meta = (DisplayName = "事故车辆自动清场时长(秒, 0=永久阻断)", ClampMin = "0.0", Units = "s"))

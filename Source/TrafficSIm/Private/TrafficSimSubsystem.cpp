@@ -32,7 +32,9 @@
 #include "RoadTrafficEditSubsystem.h"
 #include "VehicleMovementProcessor.h"
 #include "MassSimulationSubsystem.h"
+#include "TrafficCollisionCrashSubsystem.h"
 #include "TrafficSimulationStepProcessor.h"
+#include "RoadChannelizationSplitter.h"
 
 static TAutoConsoleVariable<int32> CVarTrafficUseFixedStepSubstepping(
 	TEXT("TrafficSim.Time.UseFixedStepSubstepping"),
@@ -70,6 +72,191 @@ static TAutoConsoleVariable<int32> CVarTrafficSplitCorridorAware(
 	TEXT("分流同源及极近车道跟驰是否启用真实2D前向投影与2D OBB横向走廊检测 (1=启用, 0=禁用)"),
 	ECVF_Default);
 
+static TAutoConsoleVariable<int32> CVarTrafficSimTransitionLookahead(
+	TEXT("TrafficSim.Routing.TransitionLookahead"),
+	1,
+	TEXT("进入过渡段分叉口(RoadTransition)时是否启用前瞻选道(避死路/匹配期望转向/按排队长度均衡) (1=启用, 0=关闭)"),
+	ECVF_Default);
+
+namespace
+{
+	struct FTransitionBranchEval
+	{
+		int32 LaneIndex = INDEX_NONE;
+		int32 ReachabilityTier = 0;
+		int32 DownstreamTurnMask = 0;
+		int32 QueueLoad = 0;
+	};
+
+	bool FilterNextLaneCandidatesWithTransitionLookahead(
+		const FZoneGraphStorage& Storage,
+		const TMap<int32, TArray<FLaneVehicle>>& LaneToEntitiesMap,
+		const TArray<int32>& CandidateLanes,
+		const int32 DesiredTurnMask,
+		TArray<int32>& OutFilteredCandidates)
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(TrafficSim_ChooseNextLaneLookahead);
+		OutFilteredCandidates.Reset();
+
+		if (CVarTrafficSimTransitionLookahead.GetValueOnAnyThread() == 0 || CandidateLanes.Num() <= 1)
+		{
+			return false;
+		}
+
+		const FZoneGraphTag TransitionTag = FRoadChannelizationSplitter::FindTagByName(TEXT("RoadTransition"));
+		bool bHasTransitionCandidate = false;
+		if (TransitionTag.IsValid())
+		{
+			for (const int32 CandIdx : CandidateLanes)
+			{
+				if (!Storage.Lanes.IsValidIndex(CandIdx))
+				{
+					continue;
+				}
+				const int32 ZoneIdx = Storage.Lanes[CandIdx].ZoneIndex;
+				if (Storage.Zones.IsValidIndex(ZoneIdx) && Storage.Zones[ZoneIdx].Tags.Contains(TransitionTag))
+				{
+					bHasTransitionCandidate = true;
+					break;
+				}
+			}
+		}
+
+		if (!bHasTransitionCandidate)
+		{
+			if (DesiredTurnMask != 0)
+			{
+				for (const int32 CandIdx : CandidateLanes)
+				{
+					if (!Storage.Lanes.IsValidIndex(CandIdx))
+					{
+						continue;
+					}
+					const int32 CandTurnMask = TrafficSignalUtils::SlotTypeToTurnFlags(Storage.Lanes[CandIdx].TurnType);
+					if ((CandTurnMask & DesiredTurnMask) != 0)
+					{
+						OutFilteredCandidates.Add(CandIdx);
+					}
+				}
+				return !OutFilteredCandidates.IsEmpty();
+			}
+			return false;
+		}
+
+		auto GetLaneVehicleCount = [&LaneToEntitiesMap](const int32 LaneIdx) -> int32
+		{
+			if (const TArray<FLaneVehicle>* Vehicles = LaneToEntitiesMap.Find(LaneIdx))
+			{
+				return Vehicles->Num();
+			}
+			return 0;
+		};
+
+		TArray<FTransitionBranchEval> Evaluations;
+		Evaluations.Reserve(CandidateLanes.Num());
+		int32 MaxTier = 0;
+
+		for (const int32 CandIdx : CandidateLanes)
+		{
+			if (!Storage.Lanes.IsValidIndex(CandIdx))
+			{
+				continue;
+			}
+
+			FTransitionBranchEval Eval;
+			Eval.LaneIndex = CandIdx;
+			const int32 TransitionQueue = GetLaneVehicleCount(CandIdx);
+
+			int32 ApproachReachableCount = 0;
+			int32 MinApproachQueue = MAX_int32;
+			bool bHasHop2Continuation = false;
+
+			const FZoneLaneData& CandLane = Storage.Lanes[CandIdx];
+			for (int32 LinkIdx = CandLane.LinksBegin; LinkIdx < CandLane.LinksEnd; ++LinkIdx)
+			{
+				if (!Storage.LaneLinks.IsValidIndex(LinkIdx))
+				{
+					continue;
+				}
+				const FZoneLaneLinkData& Hop1Link = Storage.LaneLinks[LinkIdx];
+				if (Hop1Link.Type != EZoneLaneLinkType::Outgoing || !Storage.Lanes.IsValidIndex(Hop1Link.DestLaneIndex))
+				{
+					continue;
+				}
+
+				const int32 ApproachLaneIdx = Hop1Link.DestLaneIndex;
+				++ApproachReachableCount;
+				MinApproachQueue = FMath::Min(MinApproachQueue, GetLaneVehicleCount(ApproachLaneIdx));
+
+				const FZoneLaneData& ApproachLane = Storage.Lanes[ApproachLaneIdx];
+				for (int32 Hop2LinkIdx = ApproachLane.LinksBegin; Hop2LinkIdx < ApproachLane.LinksEnd; ++Hop2LinkIdx)
+				{
+					if (!Storage.LaneLinks.IsValidIndex(Hop2LinkIdx))
+					{
+						continue;
+					}
+					const FZoneLaneLinkData& Hop2Link = Storage.LaneLinks[Hop2LinkIdx];
+					if (Hop2Link.Type == EZoneLaneLinkType::Outgoing && Storage.Lanes.IsValidIndex(Hop2Link.DestLaneIndex))
+					{
+						bHasHop2Continuation = true;
+						const FZoneLaneData& TurnLane = Storage.Lanes[Hop2Link.DestLaneIndex];
+						Eval.DownstreamTurnMask |= TrafficSignalUtils::SlotTypeToTurnFlags(TurnLane.TurnType);
+					}
+				}
+			}
+
+			Eval.ReachabilityTier = bHasHop2Continuation ? 2 : ((ApproachReachableCount > 0) ? 1 : 0);
+			Eval.QueueLoad = TransitionQueue + ((MinApproachQueue == MAX_int32) ? 0 : MinApproachQueue);
+			MaxTier = FMath::Max(MaxTier, Eval.ReachabilityTier);
+			Evaluations.Add(Eval);
+		}
+
+		if (Evaluations.IsEmpty())
+		{
+			return false;
+		}
+
+		TArray<FTransitionBranchEval> TierFiltered;
+		TierFiltered.Reserve(Evaluations.Num());
+		for (const FTransitionBranchEval& Eval : Evaluations)
+		{
+			if (Eval.ReachabilityTier == MaxTier)
+			{
+				TierFiltered.Add(Eval);
+			}
+		}
+
+		TArray<FTransitionBranchEval> TurnFiltered;
+		if (DesiredTurnMask != 0)
+		{
+			for (const FTransitionBranchEval& Eval : TierFiltered)
+			{
+				if ((Eval.DownstreamTurnMask & DesiredTurnMask) != 0)
+				{
+					TurnFiltered.Add(Eval);
+				}
+			}
+		}
+		const TArray<FTransitionBranchEval>& QueuePool = !TurnFiltered.IsEmpty() ? TurnFiltered : TierFiltered;
+
+		int32 MinQueueLoad = MAX_int32;
+		for (const FTransitionBranchEval& Eval : QueuePool)
+		{
+			MinQueueLoad = FMath::Min(MinQueueLoad, Eval.QueueLoad);
+		}
+
+		for (const FTransitionBranchEval& Eval : QueuePool)
+		{
+			if (Eval.QueueLoad == MinQueueLoad)
+			{
+				OutFilteredCandidates.Add(Eval.LaneIndex);
+			}
+		}
+
+		return !OutFilteredCandidates.IsEmpty();
+	}
+}
+
 DEFINE_LOG_CATEGORY(LogTrafficSim);
 
 
@@ -92,31 +279,32 @@ void UTrafficSimSubsystem::InitializeLaneToEntitiesMap()
 	CollectAdjMergeLanes();
 }
 
-int32 UTrafficSimSubsystem::ChooseNextLane(int32 CurLaneIndex,TArray<int32>& NextLanes) const
+int32 UTrafficSimSubsystem::ChooseNextLane(int32 CurLaneIndex, TArray<int32>& NextLanes, int32 DesiredTurnMask) const
 {
+	NextLanes.Reset();
 	if (CurLaneIndex < 0)
 	{
 		UE_LOG(LogTrafficSim, VeryVerbose, TEXT("Invalid current lane index: %d"), CurLaneIndex);
 		return -1;
 	}
+	if (!ZoneGraphStorage || !ZoneGraphStorage->Lanes.IsValidIndex(CurLaneIndex))
+	{
+		return -1;
+	}
 
 	const FZoneLaneData& CurLaneData = ZoneGraphStorage->Lanes[CurLaneIndex];
-
-	int32 FirstLink = CurLaneData.LinksBegin;
-	int32 EndLink = CurLaneData.LinksEnd;
-
-	
+	const int32 FirstLink = CurLaneData.LinksBegin;
+	const int32 EndLink = CurLaneData.LinksEnd;
 	for (int32 LinkIndex = FirstLink; LinkIndex < EndLink; ++LinkIndex)
 	{
-		const FZoneLaneLinkData& LaneLink = ZoneGraphStorage->LaneLinks[LinkIndex];
-
-		//TODO:: 根据lane类型找到左右转车道
-		//..
-		if(LaneLink.Type == EZoneLaneLinkType::Outgoing)
+		if (ZoneGraphStorage->LaneLinks.IsValidIndex(LinkIndex))
 		{
-			NextLanes.Add(LaneLink.DestLaneIndex);
+			const FZoneLaneLinkData& LaneLink = ZoneGraphStorage->LaneLinks[LinkIndex];
+			if (LaneLink.Type == EZoneLaneLinkType::Outgoing && ZoneGraphStorage->Lanes.IsValidIndex(LaneLink.DestLaneIndex))
+			{
+				NextLanes.Add(LaneLink.DestLaneIndex);
+			}
 		}
-
 	}
 
 	if (NextLanes.Num() == 0)
@@ -125,9 +313,21 @@ int32 UTrafficSimSubsystem::ChooseNextLane(int32 CurLaneIndex,TArray<int32>& Nex
 		return -1;
 	}
 
-	int32 RandomIndex = NextLanes[FMath::RandHelper(NextLanes.Num())];
+	TArray<int32> FilteredCandidates;
+	const bool bUseFiltered = FilterNextLaneCandidatesWithTransitionLookahead(
+		*ZoneGraphStorage,
+		LaneToEntitiesMap,
+		NextLanes,
+		DesiredTurnMask,
+		FilteredCandidates)
+		&& !FilteredCandidates.IsEmpty();
 
-	return RandomIndex;
+	const TArray<int32>& SelectionPool = bUseFiltered ? FilteredCandidates : NextLanes;
+	if (SelectionPool.Num() == 1)
+	{
+		return SelectionPool[0];
+	}
+	return SelectionPool[FMath::RandHelper(SelectionPool.Num())];
 }
 
 void UTrafficSimSubsystem::FindEntityLaneByQuery(FBox QueryBox, FZoneGraphTagFilter& TagFilter, FZoneGraphLaneLocation& OutLaneLocation)
@@ -2143,7 +2343,7 @@ bool UTrafficSimSubsystem::IsManagedSimulationConfigured() const
 	return IsValid(ActiveSimulationConfig) && ZoneGraphStorage != nullptr && !EntityTemplates.IsEmpty();
 }
 
-int32 UTrafficSimSubsystem::ChooseNextLaneDeterministic(int32 CurLaneIndex, TArray<int32>& NextLanes)
+int32 UTrafficSimSubsystem::ChooseNextLaneDeterministic(int32 CurLaneIndex, TArray<int32>& NextLanes, int32 DesiredTurnMask)
 {
 	NextLanes.Reset();
 	if (!ZoneGraphStorage || !ZoneGraphStorage->Lanes.IsValidIndex(CurLaneIndex))
@@ -2166,8 +2366,23 @@ int32 UTrafficSimSubsystem::ChooseNextLaneDeterministic(int32 CurLaneIndex, TArr
 	{
 		return INDEX_NONE;
 	}
-	const int32 Picked = ManagedRandomStream.RandHelper(NextLanes.Num());
-	return NextLanes[Picked];
+
+	TArray<int32> FilteredCandidates;
+	const bool bUseFiltered = FilterNextLaneCandidatesWithTransitionLookahead(
+		*ZoneGraphStorage,
+		LaneToEntitiesMap,
+		NextLanes,
+		DesiredTurnMask,
+		FilteredCandidates)
+		&& !FilteredCandidates.IsEmpty();
+
+	const TArray<int32>& SelectionPool = bUseFiltered ? FilteredCandidates : NextLanes;
+	if (SelectionPool.Num() == 1)
+	{
+		return SelectionPool[0];
+	}
+	const int32 Picked = ManagedRandomStream.RandHelper(SelectionPool.Num());
+	return SelectionPool[Picked];
 }
 
 float UTrafficSimSubsystem::GetLaneSpeedByTagDeterministic(
@@ -2424,6 +2639,10 @@ bool UTrafficSimSubsystem::InitializeSimulationRuntime(const UTrafficSimulationC
 	if (UTrafficLightSubsystem* Lights = OwnerWorld->GetSubsystem<UTrafficLightSubsystem>())
 	{
 		Lights->EnsureAllIntersectionsSignalPlansActive(Config->IntersectionTagFilter);
+	}
+	if (UTrafficCollisionCrashSubsystem* CrashSub = OwnerWorld->GetSubsystem<UTrafficCollisionCrashSubsystem>())
+	{
+		CrashSub->SetCrashSeverityConfig(Config->CrashSeverityConfig);
 	}
 
 	UE_LOG(LogTrafficSim, Log, TEXT("InitializeSimulationRuntime 完成: %d 车型模板, %d 外围入口生成源, Seed=%d"),
@@ -2741,6 +2960,7 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 						MoveFrag->SignalWaitTime = 0.0f;
 						MoveFrag->bWaitingForSignal = false;
 						MoveFrag->bHasCollided = false;
+						MoveFrag->bDetachedToCrashActor = false;
 						MoveFrag->CollisionTimer = 0.0f;
 						MoveFrag->bYieldingAtConflict = false;
 						MoveFrag->ConflictYieldWaitTime = 0.0f;
@@ -2946,6 +3166,10 @@ bool UTrafficSimSubsystem::StartManagedSimulation(FString& OutError)
 			Lights->ResetSignalSimTime(0.0);
 			Lights->EnsureAllIntersectionsSignalPlansActive(ActiveSimulationConfig->IntersectionTagFilter);
 		}
+		if (UTrafficCollisionCrashSubsystem* CrashSub = OwnerWorld->GetSubsystem<UTrafficCollisionCrashSubsystem>())
+		{
+			CrashSub->SetCrashSeverityConfig(ActiveSimulationConfig->CrashSeverityConfig);
+		}
 	}
 
 	bManagedSimulationRunning = true;
@@ -2971,6 +3195,10 @@ void UTrafficSimSubsystem::StopManagedSimulation(const bool bClearVehicles)
 
 	if (bClearVehicles && World)
 	{
+		if (UTrafficCollisionCrashSubsystem* CrashSubsystem = UWorld::GetSubsystem<UTrafficCollisionCrashSubsystem>(World))
+		{
+			CrashSubsystem->ClearAllCrashActors();
+		}
 		if (UMassEntitySubsystem* EntitySubsystem = UWorld::GetSubsystem<UMassEntitySubsystem>(World))
 		{
 			FMassEntityManager& EntityManager = EntitySubsystem->GetMutableEntityManager();
@@ -3125,6 +3353,13 @@ void UTrafficSimSubsystem::ClearRecordedCollisions()
 {
 	RecordedCollisions.Reset();
 	ReportedCollisionEntityPairs.Reset();
+	if (World)
+	{
+		if (UTrafficCollisionCrashSubsystem* CrashSubsystem = UWorld::GetSubsystem<UTrafficCollisionCrashSubsystem>(World))
+		{
+			CrashSubsystem->ClearAllCrashActors();
+		}
+	}
 }
 
 int32 UTrafficSimSubsystem::GetActiveRandomSeed() const

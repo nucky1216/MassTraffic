@@ -98,7 +98,7 @@ class TRAFFICSIM_API UTrafficSimSubsystem : public UWorldSubsystem
 {
 	GENERATED_BODY()
 public:
-	int32 ChooseNextLane(int32 CurLaneIndex, TArray<int32>& NextLanes) const;
+	int32 ChooseNextLane(int32 CurLaneIndex, TArray<int32>& NextLanes, int32 DesiredTurnMask = 0) const;
 	void FindEntityLaneByQuery(FBox QueryBox, FZoneGraphTagFilter& TagFilter, FZoneGraphLaneLocation& OutLaneLocation);
 	void InitOnPostLoadMap(const UWorld::FActorsInitializedParams& Params);
 	void InitOnPostEditorWorld(UWorld* InWorld, UWorld::InitializationValues IVS);
@@ -295,7 +295,7 @@ public:
 
 	int32 ConsumeFixedSimulationSteps(float RealDeltaSeconds, float FixedStepDt, int32 MaxStepsPerFrame);
 	void StepFixedSimulationFrame(float RealDeltaSeconds);
-	int32 ChooseNextLaneDeterministic(int32 CurLaneIndex, TArray<int32>& NextLanes);
+	int32 ChooseNextLaneDeterministic(int32 CurLaneIndex, TArray<int32>& NextLanes, int32 DesiredTurnMask = 0);
 	float GetLaneSpeedByTagDeterministic(FZoneGraphTagMask LaneTagMask, float& OutMaxSpeed, float& OutMinSpeed, FZoneGraphTag& ZoneLaneTag);
 
 	const UWorld* World = nullptr;

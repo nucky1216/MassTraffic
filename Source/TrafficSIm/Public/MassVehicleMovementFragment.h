@@ -71,6 +71,7 @@ struct TRAFFICSIM_API FMassVehicleMovementFragment : public FMassFragment
 	float SignalWaitTime = 0.0f;
 	bool bWaitingForSignal = false;
 	bool bHasCollided = false;
+	bool bDetachedToCrashActor = false;
 	float CollisionTimer = 0.0f;
 	bool bYieldingAtConflict = false;
 	float ConflictYieldWaitTime = 0.0f;
@@ -88,4 +89,7 @@ struct TRAFFICSIM_API FMassVehicleMovementFragment : public FMassFragment
     float PrevLaneLength = 0.0f;
     /** 是否已写入过一次有效视觉 Transform（首次更新直接对齐，不做错误插值） */
     bool bHasVisualTransform = false;
+
+    /** 期望的下一路口转向掩码（EZoneLaneTurnFlags 位组合；0 表示不限任意连通转向，用于过渡段分叉口前瞻选道）。 */
+    int32 DesiredTurnMask = 0;
 };

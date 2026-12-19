@@ -54,7 +54,10 @@ public class TrafficSIm : ModuleRules
                 "HTTP",
 				"JsonLibrary",
 				"UMG",
-				"ProceduralMeshComponent"
+				"ProceduralMeshComponent",
+				"Niagara",
+				"PhysicsCore",
+				"MassCrowd"
 				// ... add private dependencies that you statically link with here ...
 			}
 			);
