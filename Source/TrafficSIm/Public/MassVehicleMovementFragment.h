@@ -92,4 +92,19 @@ struct TRAFFICSIM_API FMassVehicleMovementFragment : public FMassFragment
 
     /** 期望的下一路口转向掩码（EZoneLaneTurnFlags 位组合；0 表示不限任意连通转向，用于过渡段分叉口前瞻选道）。 */
     int32 DesiredTurnMask = 0;
+
+    /** 确定性 OD 排班编号（INDEX_NONE 表示自由沙盒车辆） */
+    int32 VehicleRunId = INDEX_NONE;
+    /** 是否为本关专属主角通勤车 */
+    bool bIsPlayerHeroVehicle = false;
+    /** 起点外部出入口索引（INDEX_NONE 表示无固定 OD） */
+    int16 OriginGateIndex = INDEX_NONE;
+    /** 目标外部出口索引（INDEX_NONE 表示无固定 OD） */
+    int16 TargetGateIndex = INDEX_NONE;
+    /** 断路受阻驻停标志（车停在停止线且已上报终态） */
+    bool bRouteBrokenAtStopLine = false;
+    /** 因玩家修改车道箭头导致被迫按当前车道箭头驶离原导航目标 */
+    bool bForcedDetour = false;
+    /** 确定性固定车漆色阶 [0.05..0.95]（提交至 PerInstanceCustomData[0] 低16位，保证编辑态与运行态零变色） */
+    float PaintRandomFraction = 0.5f;
 };

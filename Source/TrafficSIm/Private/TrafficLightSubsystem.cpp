@@ -1823,7 +1823,75 @@ bool UTrafficLightSubsystem::GetOrBuildIntersectionSignalPlan(int32 ZoneIndex, F
 	{
 		ActiveSignalPlanRevisions.Add(ZoneIndex, NextSignalPlanRevision++);
 	}
+	RefreshZoneConflictCollisionCache(ZoneIndex);
 	return true;
+}
+
+bool UTrafficLightSubsystem::DoesZoneNeedConflictCollisionCheck(const int32 ZoneIndex) const
+{
+	if (!ActiveSignalPlans.Contains(ZoneIndex))
+	{
+		// 无信号控制的路口始终存在交叉抢行风险，必须开启碰撞检测
+		return true;
+	}
+	if (const bool* CachedNeed = ZoneConflictCollisionNeedMap.Find(ZoneIndex))
+	{
+		return *CachedNeed;
+	}
+	return true;
+}
+
+void UTrafficLightSubsystem::RefreshZoneConflictCollisionCache(const int32 ZoneIndex)
+{
+	const FIntersectionSignalPlan* Plan = ActiveSignalPlans.Find(ZoneIndex);
+	if (!Plan)
+	{
+		ZoneConflictCollisionNeedMap.Remove(ZoneIndex);
+		return;
+	}
+
+	// 检查是否存在清空期过短 (<1.5s) 的启用相位，避免换相尾车残留导致碰撞漏判
+	bool bNeedsCheck = false;
+	int32 EnabledPhaseCount = 0;
+	for (const FSignalPhaseConfig& Phase : Plan->Phases)
+	{
+		if (!Phase.bEnabled)
+		{
+			continue;
+		}
+		++EnabledPhaseCount;
+		if (Phase.ClearanceDuration < 1.5f)
+		{
+			bNeedsCheck = true;
+			break;
+		}
+	}
+	if (EnabledPhaseCount == 0)
+	{
+		bNeedsCheck = true;
+	}
+
+	if (!bNeedsCheck)
+	{
+		if (const FZoneGraphStorage* Storage = ResolveActiveZoneGraphStorage())
+		{
+			FSignalPlanDiagnostics Diag;
+			if (AnalyzeSignalPlanDiagnostics(*Storage, *Plan, Diag))
+			{
+				bNeedsCheck = Diag.HasConflicts();
+			}
+			else
+			{
+				bNeedsCheck = true;
+			}
+		}
+		else
+		{
+			bNeedsCheck = true;
+		}
+	}
+
+	ZoneConflictCollisionNeedMap.Add(ZoneIndex, bNeedsCheck);
 }
 
 bool UTrafficLightSubsystem::ValidateSignalPlan(const FIntersectionSignalPlan& Plan, FString& OutError) const
@@ -2315,6 +2383,7 @@ void UTrafficLightSubsystem::FlushPendingSignalPlanUpdates(FMassEntityManager* E
 		const uint64 NewRevision = NextSignalPlanRevision++;
 		ActiveSignalPlans.Add(ZoneIndex, Plan);
 		ActiveSignalPlanRevisions.Add(ZoneIndex, NewRevision);
+		RefreshZoneConflictCollisionCache(ZoneIndex);
 
 		TArray<FResolvedSignalPhase> Resolved;
 		if (ZoneGraphStorage)
@@ -2670,6 +2739,7 @@ void UTrafficLightSubsystem::RebindActiveSignalPlansAfterGraphRebuild()
 				NotifyIntersectionSignalStateChanged(ZoneIndex);
 			}
 		}
+		RefreshZoneConflictCollisionCache(ZoneIndex);
 	}
 	RebuildSignalSnapshotTable(ZoneGraphStorage);
 }

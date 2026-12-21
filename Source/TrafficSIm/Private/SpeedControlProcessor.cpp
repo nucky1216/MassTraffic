@@ -70,6 +70,12 @@ namespace
 		1,
 		TEXT("是否在碰撞事故车辆上方绘制红色圆形警示标记 (1=启用, 0=关闭)"),
 		ECVF_Default);
+
+	static TAutoConsoleVariable<int32> CVarTrafficCollisionDrawDebugHull(
+		TEXT("TrafficSim.Collision.DrawDebugHull"),
+		0,
+		TEXT("是否绘制路口内车辆的腰线8顶点2D碰撞凸包轮廓 (1=启用, 0=关闭)"),
+		ECVF_Default);
 }
 
 USpeedControlProcessor::USpeedControlProcessor() : EntityQuery(*this)
@@ -87,7 +93,7 @@ void USpeedControlProcessor::ConfigureQueries()
 {
 	EntityQuery.AddRequirement<FMassVehicleMovementFragment>(EMassFragmentAccess::ReadWrite);
 	EntityQuery.AddRequirement<FTransformFragment>(EMassFragmentAccess::ReadWrite);
-	EntityQuery.AddRequirement<FVehicleKinematicsFragment>(EMassFragmentAccess::ReadOnly, EMassFragmentPresence::Optional);
+	EntityQuery.AddRequirement<FVehicleKinematicsFragment>(EMassFragmentAccess::ReadWrite, EMassFragmentPresence::Optional);
 	EntityQuery.AddConstSharedRequirement<FVehicleWheelRigSharedFragment>(EMassFragmentPresence::Optional);
 }
 
@@ -326,41 +332,55 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 	const float SevereYieldProb = FMath::Clamp(CVarTrafficConflictSevereYieldProb.GetValueOnGameThread(), 0.0f, 1.0f);
 	const float DeadlockBreakWaitSec = FMath::Max(0.0f, CVarTrafficConflictDeadlockBreakWaitSec.GetValueOnGameThread());
 	const float MaxYieldWaitBeforeFreezeSec = FMath::Max(0.0f, CVarTrafficConflictMaxYieldWaitBeforeFreezeSec.GetValueOnGameThread());
-	const bool bEnableCollision = TrafficSimSubsystem->IsIntersectionCollisionDetectionEnabled()
-		&& (CVarTrafficCollisionEnableOBB.GetValueOnGameThread() != 0);
+	const ETrafficCollisionDetectionMode CollisionMode = (CVarTrafficCollisionEnableOBB.GetValueOnGameThread() != 0)
+		? TrafficSimSubsystem->GetEffectiveCollisionDetectionMode()
+		: ETrafficCollisionDetectionMode::Off;
 	const float AccidentClearDuration = TrafficSimSubsystem->GetAccidentClearDurationSeconds();
 	const int32 ActiveRandomSeed = TrafficSimSubsystem->GetActiveRandomSeed();
 	const bool bDrawCollisionMarker = (CVarTrafficCollisionDrawDebugMarker.GetValueOnGameThread() != 0);
+	const bool bDrawDebugHull = (CVarTrafficCollisionDrawDebugHull.GetValueOnGameThread() != 0);
 	UWorld* OwnerWorld = GetWorld();
+	UTrafficCollisionCrashSubsystem* CrashSubsystem = OwnerWorld ? UWorld::GetSubsystem<UTrafficCollisionCrashSubsystem>(OwnerWorld) : nullptr;
 
-	// 1. 收集本帧实体可写 Fragment 与碰撞接管所需缓存，用于 O(1) 路口 2D OBB 碰撞标记
+	// 1. 第一层按需门控：Off 直接 0 开销早退；AutoOnConflict 仅筛出存在相位冲突/低清空期/无信号控制且双车道均有车的冲突对
+	TArray<const FIntersectionConflictPair*, TInlineAllocator<32>> ActiveCandidateConflicts;
+	if (CollisionMode != ETrafficCollisionDetectionMode::Off && !TrafficSimSubsystem->IntersectionConflicts.IsEmpty())
+	{
+		for (const FIntersectionConflictPair& Conflict : TrafficSimSubsystem->IntersectionConflicts)
+		{
+			if (CollisionMode == ETrafficCollisionDetectionMode::AutoOnConflict
+				&& TrafficLightSubsystem
+				&& !TrafficLightSubsystem->DoesZoneNeedConflictCollisionCheck(Conflict.ZoneIndex))
+			{
+				continue;
+			}
+			const TArray<FLaneVehicle>* LaneAVehs = TrafficSimSubsystem->LaneToEntitiesMap.Find(Conflict.LaneA);
+			const TArray<FLaneVehicle>* LaneBVehs = TrafficSimSubsystem->LaneToEntitiesMap.Find(Conflict.LaneB);
+			if (!LaneAVehs || LaneAVehs->IsEmpty() || !LaneBVehs || LaneBVehs->IsEmpty())
+			{
+				continue;
+			}
+			ActiveCandidateConflicts.Add(&Conflict);
+		}
+	}
+
+	// 2. 仅在存在活跃候选冲突对（或开启 DebugHull 线框可视化）时收集本帧实体可写 Fragment 与渲染位姿
 	struct FCachedVehicleCrashLookup
 	{
 		FMassVehicleMovementFragment* Move = nullptr;
 		FTransformFragment* Transform = nullptr;
-		const FVehicleKinematicsFragment* Kinematics = nullptr;
+		FVehicleKinematicsFragment* Kinematics = nullptr;
 		const FVehicleWheelRigSharedFragment* WheelRig = nullptr;
 	};
 	TMap<FMassEntityHandle, FCachedVehicleCrashLookup> LiveVehiclesByHandle;
-	if (bEnableCollision && !TrafficSimSubsystem->IntersectionConflicts.IsEmpty())
+	if (!ActiveCandidateConflicts.IsEmpty() || bDrawDebugHull)
 	{
-		UTrafficCollisionCrashSubsystem* CrashSubsystem = OwnerWorld ? UWorld::GetSubsystem<UTrafficCollisionCrashSubsystem>(OwnerWorld) : nullptr;
-		const bool bCrashPhysicsActive = (CrashSubsystem != nullptr)
-			&& ([]() -> bool
-			{
-				if (const IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(TEXT("TrafficSim.CrashPhysics.Enable")))
-				{
-					return Var->GetInt() != 0;
-				}
-				return true;
-			}());
-
 		EntityQuery.ForEachEntityChunk(EntityManager, Context,
 			[&LiveVehiclesByHandle](FMassExecutionContext& ExecContext)
 			{
 				TArrayView<FMassVehicleMovementFragment> MoveList = ExecContext.GetMutableFragmentView<FMassVehicleMovementFragment>();
 				TArrayView<FTransformFragment> TransformList = ExecContext.GetMutableFragmentView<FTransformFragment>();
-				const TConstArrayView<FVehicleKinematicsFragment> KinList = ExecContext.GetFragmentView<FVehicleKinematicsFragment>();
+				TArrayView<FVehicleKinematicsFragment> KinList = ExecContext.GetMutableFragmentView<FVehicleKinematicsFragment>();
 				const FVehicleWheelRigSharedFragment* Rig = ExecContext.GetConstSharedFragmentPtr<FVehicleWheelRigSharedFragment>();
 				const bool bHasKin = !KinList.IsEmpty();
 
@@ -378,11 +398,94 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 				}
 			});
 
-		for (const FIntersectionConflictPair& Conflict : TrafficSimSubsystem->IntersectionConflicts)
+		auto ResolveHullAndRadius = [](
+			const FCachedVehicleCrashLookup* Lookup,
+			TArray<FVector2D, TInlineAllocator<12>>& TempFallbackHull,
+			TConstArrayView<FVector2D>& OutHullView,
+			float& OutRadiusCm)
 		{
+			if (Lookup && Lookup->WheelRig && Lookup->WheelRig->CollisionHull2D.Num() >= 3)
+			{
+				OutHullView = Lookup->WheelRig->CollisionHull2D;
+				OutRadiusCm = (Lookup->WheelRig->CollisionBoundingRadiusCm > 10.0f)
+					? Lookup->WheelRig->CollisionBoundingRadiusCm
+					: FIntersectionConflictSolver::ComputeHullBoundingRadius2D(OutHullView);
+				return;
+			}
+			TArray<FVector2D> Built;
+			const float Len = (Lookup && Lookup->Move) ? Lookup->Move->VehicleLength : 420.0f;
+			const float Wid = (Lookup && Lookup->Move) ? Lookup->Move->VehicleWidth : 190.0f;
+			FIntersectionConflictSolver::BuildFallbackChamferedHull2D(Len, Wid, 0.0f, Built, OutRadiusCm);
+			TempFallbackHull.Reset(Built.Num());
+			TempFallbackHull.Append(Built);
+			OutHullView = TempFallbackHull;
+		};
+
+		auto ResolveVisualPosePair = [](
+			const FCachedVehicleCrashLookup* Lookup,
+			FTransform& OutPrevXf,
+			FTransform& OutCurXf)
+		{
+			if (Lookup && Lookup->Kinematics && Lookup->Kinematics->bHasGroundTransform)
+			{
+				OutCurXf = Lookup->Kinematics->GroundTransform;
+				OutPrevXf = Lookup->Kinematics->PrevGroundTransform;
+				return;
+			}
+			if (Lookup && Lookup->Transform && (!Lookup->Move || !Lookup->Move->bDetachedToCrashActor))
+			{
+				const FTransform CurT = Lookup->Transform->GetTransform();
+				if (CurT.GetScale3D().X > 0.01)
+				{
+					OutCurXf = CurT;
+					OutPrevXf = CurT;
+					return;
+				}
+			}
+			const FVector Pos = (Lookup && Lookup->Move) ? Lookup->Move->LaneLocation.Position : FVector::ZeroVector;
+			const FVector Dir = (Lookup && Lookup->Move) ? Lookup->Move->LaneLocation.Direction.GetSafeNormal(UE_SMALL_NUMBER, FVector::ForwardVector) : FVector::ForwardVector;
+			OutCurXf = FTransform(Dir.ToOrientationQuat(), Pos, FVector::OneVector);
+			OutPrevXf = OutCurXf;
+		};
+
+		// 调试可视化：绘制所有存活车辆的 2D 腰线碰撞凸包轮廓（绿色=正常，红色=已撞车）
+		if (bDrawDebugHull && OwnerWorld && OwnerWorld->IsGameWorld())
+		{
+			for (const TPair<FMassEntityHandle, FCachedVehicleCrashLookup>& Pair : LiveVehiclesByHandle)
+			{
+				const FCachedVehicleCrashLookup& L = Pair.Value;
+				if (!L.Move || L.Move->bDetachedToCrashActor)
+				{
+					continue;
+				}
+				FTransform PrevXf, CurXf;
+				ResolveVisualPosePair(&L, PrevXf, CurXf);
+				TArray<FVector2D, TInlineAllocator<12>> TmpHull;
+				TConstArrayView<FVector2D> HullView;
+				float RadiusCm = 0.0f;
+				ResolveHullAndRadius(&L, TmpHull, HullView, RadiusCm);
+				const FVector BasePos = CurXf.GetLocation();
+				const FVector Fwd = CurXf.GetUnitAxis(EAxis::X);
+				const FVector Right = CurXf.GetUnitAxis(EAxis::Y);
+				const FColor LineCol = L.Move->bHasCollided ? FColor::Red : FColor::Green;
+				const int32 N = HullView.Num();
+				for (int32 k = 0; k < N; ++k)
+				{
+					const FVector2D& P0 = HullView[k];
+					const FVector2D& P1 = HullView[(k + 1) % N];
+					const FVector W0 = BasePos + Fwd * P0.X + Right * P0.Y + FVector(0.0, 0.0, 72.0);
+					const FVector W1 = BasePos + Fwd * P1.X + Right * P1.Y + FVector(0.0, 0.0, 72.0);
+					DrawDebugLine(OwnerWorld, W0, W1, LineCol, false, 0.0f, 0, 4.0f);
+				}
+			}
+		}
+
+		for (const FIntersectionConflictPair* ConflictPtr : ActiveCandidateConflicts)
+		{
+			const FIntersectionConflictPair& Conflict = *ConflictPtr;
 			const TArray<FLaneVehicle>* LaneAVehs = TrafficSimSubsystem->LaneToEntitiesMap.Find(Conflict.LaneA);
 			const TArray<FLaneVehicle>* LaneBVehs = TrafficSimSubsystem->LaneToEntitiesMap.Find(Conflict.LaneB);
-			if (!LaneAVehs || LaneAVehs->IsEmpty() || !LaneBVehs || LaneBVehs->IsEmpty())
+			if (!LaneAVehs || !LaneBVehs)
 			{
 				continue;
 			}
@@ -391,7 +494,7 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 			{
 				FCachedVehicleCrashLookup* LookupA = LiveVehiclesByHandle.Find(VehA.EntityHandle);
 				FMassVehicleMovementFragment* FragA = LookupA ? LookupA->Move : nullptr;
-				if (!FragA)
+				if (!FragA || FragA->bDetachedToCrashActor)
 				{
 					continue;
 				}
@@ -401,6 +504,13 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 					continue;
 				}
 
+				FTransform PrevXfA, CurXfA;
+				ResolveVisualPosePair(LookupA, PrevXfA, CurXfA);
+				TArray<FVector2D, TInlineAllocator<12>> FallbackHullA;
+				TConstArrayView<FVector2D> HullViewA;
+				float RadiusA = 0.0f;
+				ResolveHullAndRadius(LookupA, FallbackHullA, HullViewA, RadiusA);
+
 				for (const FLaneVehicle& VehB : *LaneBVehs)
 				{
 					if (VehA.EntityHandle == VehB.EntityHandle)
@@ -409,7 +519,11 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 					}
 					FCachedVehicleCrashLookup* LookupB = LiveVehiclesByHandle.Find(VehB.EntityHandle);
 					FMassVehicleMovementFragment* FragB = LookupB ? LookupB->Move : nullptr;
-					if (!FragB)
+					if (!FragB || FragB->bDetachedToCrashActor)
+					{
+						continue;
+					}
+					if (FragA->bHasCollided && FragB->bHasCollided)
 					{
 						continue;
 					}
@@ -419,36 +533,78 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 						continue;
 					}
 
-					if (FIntersectionConflictSolver::Check2DOBBOverlap(
-						FragA->LaneLocation.Position,
-						FragA->LaneLocation.Direction,
-						FragA->VehicleLength * 0.5f,
-						FragA->VehicleWidth * 0.5f,
-						FragB->LaneLocation.Position,
-						FragB->LaneLocation.Direction,
-						FragB->VehicleLength * 0.5f,
-						FragB->VehicleWidth * 0.5f,
-						-10.0f))
+					FTransform PrevXfB, CurXfB;
+					ResolveVisualPosePair(LookupB, PrevXfB, CurXfB);
+					TArray<FVector2D, TInlineAllocator<12>> FallbackHullB;
+					TConstArrayView<FVector2D> HullViewB;
+					float RadiusB = 0.0f;
+					ResolveHullAndRadius(LookupB, FallbackHullB, HullViewB, RadiusB);
+
+					// 三级漏斗连续扫掠 2D 凸包精判（基于实际渲染 GroundTransform，杜绝后视镜虚宽与转弯切线错位）
+					FVehicleCollisionHit2D Hit;
+					if (FIntersectionConflictSolver::Check2DConvexHullSweptTOI(
+						PrevXfA.GetLocation(), PrevXfA.GetUnitAxis(EAxis::X),
+						CurXfA.GetLocation(), CurXfA.GetUnitAxis(EAxis::X),
+						HullViewA, RadiusA,
+						PrevXfB.GetLocation(), PrevXfB.GetUnitAxis(EAxis::X),
+						CurXfB.GetLocation(), CurXfB.GetUnitAxis(EAxis::X),
+						HullViewB, RadiusB,
+						Hit))
 					{
-						const FVector PreVelA = FragA->LaneLocation.Direction.GetSafeNormal() * (FragA->Speed * KmhToCmPerSec);
-						const FVector PreVelB = FragB->LaneLocation.Direction.GetSafeNormal() * (FragB->Speed * KmhToCmPerSec);
-						const FVector ImpactLoc = (FragA->LaneLocation.Position + FragB->LaneLocation.Position) * 0.5;
+						const float TOI = FMath::Clamp(Hit.TimeOfImpact, 0.0f, 1.0f);
+						const FTransform TOIXfA(
+							FQuat::Slerp(PrevXfA.GetRotation(), CurXfA.GetRotation(), TOI).GetNormalized(),
+							FMath::Lerp(PrevXfA.GetLocation(), CurXfA.GetLocation(), TOI),
+							FVector::OneVector);
+						const FTransform TOIXfB(
+							FQuat::Slerp(PrevXfB.GetRotation(), CurXfB.GetRotation(), TOI).GetNormalized(),
+							FMath::Lerp(PrevXfB.GetLocation(), CurXfB.GetLocation(), TOI),
+							FVector::OneVector);
+
+						const FVector PreVelA = TOIXfA.GetUnitAxis(EAxis::X) * (FragA->Speed * KmhToCmPerSec);
+						const FVector PreVelB = TOIXfB.GetUnitAxis(EAxis::X) * (FragB->Speed * KmhToCmPerSec);
+						const double ContactZ = FMath::Max(TOIXfA.GetLocation().Z, TOIXfB.GetLocation().Z) + 62.0;
+						const FVector ContactPointWorld(Hit.ContactPointWorld.X, Hit.ContactPointWorld.Y, ContactZ);
+						const FVector ImpactLoc(Hit.ContactPointWorld.X, Hit.ContactPointWorld.Y, (TOIXfA.GetLocation().Z + TOIXfB.GetLocation().Z) * 0.5);
 						const float RelSpeedCmPerSec = FMath::Max(30.0f, static_cast<float>((PreVelA - PreVelB).Size()));
 
-						FragA->bHasCollided = true;
-						FragA->Speed = 0.0f;
-						FragA->TargetSpeed = 0.0f;
-						FragB->bHasCollided = true;
-						FragB->Speed = 0.0f;
-						FragB->TargetSpeed = 0.0f;
-
-						if (bCrashPhysicsActive && CrashSubsystem)
+						// 两车先精确回溯锁定至表面刚接触的 TOI 位姿，确保无论是否开启近景 Chaos，肉眼均严丝合缝贴实
+						auto SnapToTOIPose = [](FCachedVehicleCrashLookup* Lookup, const FTransform& TOIXf)
 						{
-							auto TryDetachToCrashActor = [CrashSubsystem, &ImpactLoc, RelSpeedCmPerSec](
+							if (!Lookup || !Lookup->Move)
+							{
+								return;
+							}
+							Lookup->Move->bHasCollided = true;
+							Lookup->Move->Speed = 0.0f;
+							Lookup->Move->TargetSpeed = 0.0f;
+							Lookup->Move->LaneLocation.Position = TOIXf.GetLocation();
+							Lookup->Move->LaneLocation.Direction = TOIXf.GetUnitAxis(EAxis::X);
+							if (Lookup->Kinematics)
+							{
+								Lookup->Kinematics->GroundTransform = TOIXf;
+								Lookup->Kinematics->PrevGroundTransform = TOIXf;
+								Lookup->Kinematics->bHasGroundTransform = true;
+							}
+							if (Lookup->Transform && !Lookup->Move->bDetachedToCrashActor)
+							{
+								Lookup->Transform->SetTransform(TOIXf);
+							}
+						};
+						SnapToTOIPose(LookupA, TOIXfA);
+						SnapToTOIPose(LookupB, TOIXfB);
+
+						// 第二层近景距离门控：仅主相机近距离内派生 Chaos 物理破坏 Actor；远景 0 Chaos 开销，逻辑结果 100% 一致
+						const bool bAllowNearCameraCrashPhysics = CrashSubsystem
+							&& CrashSubsystem->ShouldSpawnCrashPhysicsAtLocation(ImpactLoc);
+						if (bAllowNearCameraCrashPhysics)
+						{
+							auto TryDetachToCrashActor = [CrashSubsystem, &ContactPointWorld, RelSpeedCmPerSec](
 								FMassEntityHandle Handle,
 								FCachedVehicleCrashLookup* Lookup,
+								const FTransform& TOIXf,
 								const FVector& MyPreVel,
-								const FVector& OtherCenter)
+								const FVector& SeparationDirFromOther)
 							{
 								if (!Lookup || !Lookup->Move || Lookup->Move->bDetachedToCrashActor || !Lookup->WheelRig)
 								{
@@ -461,30 +617,14 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 									return;
 								}
 
-								FTransform SpawnXf = (Lookup->Kinematics && Lookup->Kinematics->bHasGroundTransform)
-									? Lookup->Kinematics->GroundTransform
-									: (Lookup->Transform ? Lookup->Transform->GetTransform()
-										: FTransform(Lookup->Move->LaneLocation.Direction.Rotation(), Lookup->Move->LaneLocation.Position));
-
-								const FVector CenterNow = SpawnXf.GetLocation();
-								const FVector ImpulseDir = (CenterNow - OtherCenter).GetSafeNormal(
+								const FVector ImpulseDir = SeparationDirFromOther.GetSafeNormal(
 									UE_SMALL_NUMBER,
-									-Lookup->Move->LaneLocation.Direction.GetSafeNormal(UE_SMALL_NUMBER, FVector::ForwardVector));
-
-								// 将世界撞击点映射并钳制到本车外轮廓表面与门板/保险杠腰线高度(Z=62cm)，避免两车中点落在路面 Z=0 处错过车门骨骼
-								const FVector LocalOther = SpawnXf.InverseTransformPosition(OtherCenter);
-								const double HalfLen = FMath::Max(80.0, static_cast<double>(Lookup->Move->VehicleLength) * 0.5);
-								const double HalfWidth = FMath::Max(45.0, static_cast<double>(Lookup->Move->VehicleWidth) * 0.5);
-								const FVector LocalContact(
-									FMath::Clamp(LocalOther.X, -HalfLen, HalfLen),
-									FMath::Clamp(LocalOther.Y, -HalfWidth, HalfWidth),
-									62.0);
-								const FVector ContactPointWorld = SpawnXf.TransformPosition(LocalContact);
+									-TOIXf.GetUnitAxis(EAxis::X));
 
 								FTrafficCrashSpawnRequest Req;
 								Req.EntityHandle = Handle;
 								Req.VehicleId = Lookup->Move->VehID;
-								Req.WorldTransform = SpawnXf;
+								Req.WorldTransform = TOIXf;
 								Req.PreImpactVelocityCmPerSec = MyPreVel;
 								Req.ImpactPointWorld = ContactPointWorld;
 								Req.ImpactImpulseDirWorld = ImpulseDir;
@@ -505,8 +645,9 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 								}
 							};
 
-							TryDetachToCrashActor(VehA.EntityHandle, LookupA, PreVelA, FragB->LaneLocation.Position);
-							TryDetachToCrashActor(VehB.EntityHandle, LookupB, PreVelB, FragA->LaneLocation.Position);
+							const FVector NormalAtoB3D(Hit.NormalAtoB.X, Hit.NormalAtoB.Y, 0.0);
+							TryDetachToCrashActor(VehA.EntityHandle, LookupA, TOIXfA, PreVelA, -NormalAtoB3D);
+							TryDetachToCrashActor(VehB.EntityHandle, LookupB, TOIXfB, PreVelB, NormalAtoB3D);
 						}
 
 						const uint32 IdxA = static_cast<uint32>(VehA.EntityHandle.Index);
@@ -530,9 +671,9 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 		}
 	}
 
-	// 2. 逐车速度控制与冲突礼让求解
+	// 3. 逐车速度控制与冲突礼让求解
 	EntityQuery.ForEachEntityChunk(EntityManager, Context,
-		[this, DeltaTime, bUseSnapshot, bEnableYield, SevereYieldProb, DeadlockBreakWaitSec, MaxYieldWaitBeforeFreezeSec, AccidentClearDuration, ActiveRandomSeed, bDrawCollisionMarker, OwnerWorld, &LiveVehiclesByHandle, &EntityManager](FMassExecutionContext& ExecContext)
+		[this, DeltaTime, bUseSnapshot, bEnableYield, SevereYieldProb, DeadlockBreakWaitSec, MaxYieldWaitBeforeFreezeSec, AccidentClearDuration, ActiveRandomSeed, bDrawCollisionMarker, OwnerWorld, CrashSubsystem, &LiveVehiclesByHandle, &EntityManager](FMassExecutionContext& ExecContext)
 		{
 			const int32 NumEntities = ExecContext.GetNumEntities();
 			TArrayView<FMassVehicleMovementFragment> VehicleMovementList =
@@ -554,16 +695,25 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 					VM.CollisionTimer += DeltaTime;
 					if (bDrawCollisionMarker && OwnerWorld && OwnerWorld->IsGameWorld())
 					{
+						FVector MarkerBasePos = VM.LaneLocation.Position;
+						if (CrashSubsystem)
+						{
+							FVector LiveCrashPos = FVector::ZeroVector;
+							if (CrashSubsystem->GetCrashActorWorldLocation(ExecContext.GetEntity(i), LiveCrashPos))
+							{
+								MarkerBasePos = LiveCrashPos;
+							}
+						}
 						DrawDebugCircle(
 							OwnerWorld,
-							VM.LaneLocation.Position + FVector(0.0, 0.0, 220.0),
-							180.0f,
+							MarkerBasePos + FVector(0.0, 0.0, 165.0),
+							105.0f,
 							16,
 							FColor::Red,
 							false,
 							0.0f,
 							0,
-							8.0f,
+							6.0f,
 							FVector(1.0f, 0.0f, 0.0f),
 							FVector(0.0f, 1.0f, 0.0f),
 							false);

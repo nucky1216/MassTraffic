@@ -14,11 +14,22 @@
 #include "ReferenceSkeleton.h"
 #include "Sound/SoundWave.h"
 #include "StaticMeshAttributes.h"
+#include "CollectLaneVehiclesProcessor.h"
+#include "IntersectionConflictSolver.h"
+#include "MassAssortedFragmentsTrait.h"
+#include "MassCommonFragments.h"
+#include "MassEntitySubsystem.h"
+#include "MassExecutor.h"
+#include "MassVehicleMovementFragment.h"
+#include "SpeedControlProcessor.h"
 #include "TrafficCollisionCrashSubsystem.h"
 #include "TrafficCrashVehicleActor.h"
 #include "TrafficCrashVehicleTypes.h"
+#include "TrafficLightSubsystem.h"
+#include "TrafficSimSubsystem.h"
 #include "TrafficSimulationConfig.h"
 #include "VehicleKinematicsTrait.h"
+#include "ZoneGraphData.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
 
@@ -615,6 +626,243 @@ bool FTrafficSimCrashRuntimeSpawnTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("ClearAllCrashActors clears all debris actors"), CrashSub->GetActiveDebrisActorCount(), 0);
 
 	TestWorld->DestroyWorld(false);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTrafficSimWaistHullSATAndSwitchTest,
+	"TrafficSim.Crash.WaistHullSATAndDualLayerSwitch",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FTrafficSimWaistHullSATAndSwitchTest::RunTest(const FString& Parameters)
+{
+	// 1. 合成皮卡顶点：车身 X ∈ [-300, +255]（非对称前后悬）、翼子板宽 Y ∈ [-96, +96]、高位后视镜 Y = ±124 @ Z = 132 + 车头圆角收窄
+	TArray<FVector> SyntheticTruckVerts;
+	for (int32 ix = 0; ix <= 20; ++ix)
+	{
+		const double T = static_cast<double>(ix) / 20.0;
+		const double X = FMath::Lerp(-300.0, 255.0, T);
+		// 前后保险杠收窄圆角
+		double LocalHalfW = 96.0;
+		if (X > 220.0) LocalHalfW = FMath::Lerp(96.0, 74.0, (X - 220.0) / 35.0);
+		else if (X < -270.0) LocalHalfW = FMath::Lerp(96.0, 80.0, (-270.0 - X) / 30.0);
+		for (int32 iz = 0; iz <= 6; ++iz)
+		{
+			const double Z = FMath::Lerp(0.0, 190.0, static_cast<double>(iz) / 6.0);
+			SyntheticTruckVerts.Add(FVector(X, -LocalHalfW, Z));
+			SyntheticTruckVerts.Add(FVector(X, +LocalHalfW, Z));
+		}
+	}
+	// 注入高位外伸后视镜耳片 (Z=132, Y=±124) 与 2 个低位踏板离群点 (Z=65, Y=±122)
+	SyntheticTruckVerts.Add(FVector(60.0, -124.0, 132.0));
+	SyntheticTruckVerts.Add(FVector(60.0, +124.0, 132.0));
+	SyntheticTruckVerts.Add(FVector(20.0, -122.0, 65.0));
+	SyntheticTruckVerts.Add(FVector(20.0, +122.0, 65.0));
+
+	TArray<FVector2D> TruckHull;
+	float TruckRadius = 0.0f;
+	if (!TestTrue(TEXT("BuildWaistSliceConvexHull2D 成功提取皮卡腰线 2D 凸包"),
+		FIntersectionConflictSolver::BuildWaistSliceConvexHull2D(SyntheticTruckVerts, TruckHull, TruckRadius, 8, 2.5f)))
+	{
+		return false;
+	}
+	TestTrue(FString::Printf(TEXT("简化后凸包顶点数应在 [4, 8] 内 (actual=%d)"), TruckHull.Num()),
+		TruckHull.Num() >= 4 && TruckHull.Num() <= 8);
+
+	double HullMaxX = -DBL_MAX, HullMinX = DBL_MAX, HullMaxAbsY = 0.0;
+	for (const FVector2D& P : TruckHull)
+	{
+		HullMaxX = FMath::Max(HullMaxX, P.X);
+		HullMinX = FMath::Min(HullMinX, P.X);
+		HullMaxAbsY = FMath::Max(HullMaxAbsY, FMath::Abs(P.Y));
+	}
+	TestTrue(FString::Printf(TEXT("非对称前悬不得被 SymmetricSpanX 虚胀出车头 (HullMaxX=%.1f <= 255)"), HullMaxX),
+		HullMaxX <= 255.0 && HullMaxX >= 235.0);
+	TestTrue(FString::Printf(TEXT("腰线切片与离群剔除必须去掉 Y=±124 后视镜虚宽 (HullMaxAbsY=%.1f <= 100)"), HullMaxAbsY),
+		HullMaxAbsY <= 100.0 && HullMaxAbsY >= 85.0);
+
+	// 2. 复现用户截图场景：两辆皮卡呈 55° 斜角靠近，真实保险杠尚余 ~25cm 空隙
+	// 旧版对称大矩形 OBB (600x240, -10cm) 会在此位置误判碰撞，而腰线 8 顶点凸包必须判为未碰！
+	const FVector PosA(0.0, 0.0, 0.0);
+	const FVector DirA(1.0, 0.0, 0.0);
+	const FVector DirB = FRotator(0.0, 125.0, 0.0).Vector(); // 斜向左上方迎面而来
+	const FVector PosB(445.0, 195.0, 0.0);
+
+	const bool bLegacyOBBFalseHit = FIntersectionConflictSolver::Check2DOBBOverlap(
+		PosA, DirA, 300.0f, 120.0f,
+		PosB, DirB, 300.0f, 120.0f, -10.0f);
+	TestTrue(TEXT("对照组：旧版对称含后视镜 600x240 OBB 在该斜角空隙处确会误判碰撞"), bLegacyOBBFalseHit);
+
+	FVehicleCollisionHit2D NearMissHit;
+	const bool bHullNearMiss = FIntersectionConflictSolver::Check2DConvexHullSweptTOI(
+		PosA, DirA, PosA, DirA, TruckHull, TruckRadius,
+		PosB, DirB, PosB, DirB, TruckHull, TruckRadius, NearMissHit);
+	TestFalse(TEXT("升级后：腰线 8 顶点凸包在存在真实保险杠空隙时绝不误判隔空碰撞"), bHullNearMiss);
+
+	// 3. 当两车继续相向行驶 80cm 真实发生接触时，连续扫掠 TOI 必须精确捕捉首次接触瞬间与表面接触点
+	const FVector CurPosA = PosA + DirA * 80.0;
+	const FVector CurPosB = PosB + DirB * 80.0;
+	FVehicleCollisionHit2D RealHit;
+	const bool bHullRealHit = FIntersectionConflictSolver::Check2DConvexHullSweptTOI(
+		PosA, DirA, CurPosA, DirA, TruckHull, TruckRadius,
+		PosB, DirB, CurPosB, DirB, TruckHull, TruckRadius, RealHit);
+	TestTrue(TEXT("真实接触发生时 Check2DConvexHullSweptTOI 必须精准命中"), bHullRealHit);
+	TestTrue(FString::Printf(TEXT("TOI 应严格落在 (0.05, 0.95) 区间精确定位首触瞬间 (actual=%.3f)"), RealHit.TimeOfImpact),
+		RealHit.TimeOfImpact > 0.05f && RealHit.TimeOfImpact < 0.95f);
+
+	// 4. 高速 / 4x 倍速防穿透测试：A 单帧横穿静止车辆 B（单帧位移 600cm），仍必须捕捉到撞击且 TOI < 0.6
+	FVehicleCollisionHit2D FastHit;
+	const bool bAntiTunnel = FIntersectionConflictSolver::Check2DConvexHullSweptTOI(
+		FVector(-450.0, 0.0, 0.0), FVector(1.0, 0.0, 0.0),
+		FVector(+450.0, 0.0, 0.0), FVector(1.0, 0.0, 0.0), TruckHull, TruckRadius,
+		FVector(0.0, 0.0, 0.0), FVector(0.0, 1.0, 0.0),
+		FVector(0.0, 0.0, 0.0), FVector(0.0, 1.0, 0.0), TruckHull, TruckRadius, FastHit);
+	TestTrue(TEXT("4x 高速单帧横穿防穿透扫掠必须成功拦截"), bAntiTunnel);
+	TestTrue(FString::Printf(TEXT("高速横穿 TOI 应在首次入车前 (actual=%.3f < 0.5)"), FastHit.TimeOfImpact),
+		FastHit.TimeOfImpact > 0.0f && FastHit.TimeOfImpact < 0.5f);
+
+	// 5. 校验 6 款 CitySample 车型 DA 均已离线烘焙腰线 2D 凸包且宽度严格小于含后视镜整车包围盒宽
+	const TCHAR* CitySampleDAs[] = {
+		TEXT("/Game/TrafficSim/Vehicles/DA_MassTraffic_CS_vehCar_vehicle02.DA_MassTraffic_CS_vehCar_vehicle02"),
+		TEXT("/Game/TrafficSim/Vehicles/DA_MassTraffic_CS_vehCar_vehicle03.DA_MassTraffic_CS_vehCar_vehicle03"),
+		TEXT("/Game/TrafficSim/Vehicles/DA_MassTraffic_CS_vehCar_vehicle05.DA_MassTraffic_CS_vehCar_vehicle05"),
+		TEXT("/Game/TrafficSim/Vehicles/DA_MassTraffic_CS_vehVan_vehicle01.DA_MassTraffic_CS_vehVan_vehicle01"),
+		TEXT("/Game/TrafficSim/Vehicles/DA_MassTraffic_CS_vehTruck_vehicle04.DA_MassTraffic_CS_vehTruck_vehicle04"),
+		TEXT("/Game/TrafficSim/Vehicles/DA_MassTraffic_CS_vehBus_vehicle10.DA_MassTraffic_CS_vehBus_vehicle10")
+	};
+	for (const TCHAR* DAPath : CitySampleDAs)
+	{
+		UMassEntityConfigAsset* VehDA = LoadObject<UMassEntityConfigAsset>(nullptr, DAPath);
+		if (!TestNotNull(FString::Printf(TEXT("加载车型 DA: %s"), DAPath), VehDA))
+		{
+			continue;
+		}
+		const UVehicleKinematicsTrait* KinTrait = Cast<UVehicleKinematicsTrait>(
+			VehDA->GetConfig().FindTrait(UVehicleKinematicsTrait::StaticClass()));
+		if (TestNotNull(FString::Printf(TEXT("[%s] 含有 UVehicleKinematicsTrait"), *VehDA->GetName()), KinTrait))
+		{
+			TestTrue(FString::Printf(TEXT("[%s] 已烘焙 4~10 顶点腰线 2D 凸包 (actual=%d)"), *VehDA->GetName(), KinTrait->CollisionHull2D.Num()),
+				KinTrait->CollisionHull2D.Num() >= 4 && KinTrait->CollisionHull2D.Num() <= 10);
+			TestTrue(FString::Printf(TEXT("[%s] 外接圆半径有效 (actual=%.1f)"), *VehDA->GetName(), KinTrait->CollisionBoundingRadiusCm),
+				KinTrait->CollisionBoundingRadiusCm > 150.0f);
+			if (const UStaticMesh* CombinedSM = KinTrait->CrashProfile.FallbackStaticMesh.Get())
+			{
+				const double RawWidthY = CombinedSM->GetBoundingBox().GetSize().Y;
+				double MinY = DBL_MAX, MaxY = -DBL_MAX;
+				for (const FVector2D& P : KinTrait->CollisionHull2D)
+				{
+					MinY = FMath::Min(MinY, P.Y);
+					MaxY = FMath::Max(MaxY, P.Y);
+				}
+				const double HullWidthY = MaxY - MinY;
+				TestTrue(FString::Printf(TEXT("[%s] 腰线凸包宽 %.1f cm 必须严格小于含后视镜整车宽 %.1f cm"),
+					*VehDA->GetName(), HullWidthY, RawWidthY),
+					HullWidthY > 120.0 && HullWidthY < RawWidthY - 4.0);
+			}
+		}
+	}
+
+	// 6. 校验双层开关配置解析：近景相机距离门控在预设解析中完整保留
+	FTrafficCrashSeverityConfig Cfg;
+	Cfg.SeverityPreset = ETrafficCrashSeverityPreset::Standard;
+	Cfg.bGateCrashPhysicsByCameraDistance = true;
+	Cfg.CrashPhysicsMaxCameraDistanceCm = 5200.0f;
+	const FTrafficCrashSeverityConfig Resolved = FTrafficCrashSeverityConfig::ResolvePreset(Cfg);
+	TestTrue(TEXT("ResolvePreset 保留近景物理距离门控开关"), Resolved.bGateCrashPhysicsByCameraDistance);
+	TestEqual(TEXT("ResolvePreset 保留近景物理最大相机距离"), Resolved.CrashPhysicsMaxCameraDistanceCm, 5200.0f);
+
+	// 7. 校验逻辑碰撞检测模式 Off 早退行为（零碰撞触发）
+	UWorld* TestWorld = UWorld::CreateWorld(EWorldType::Game, false);
+	if (TestNotNull(TEXT("创建双层开关验证世界"), TestWorld))
+	{
+		AZoneGraphData* ZGData = TestWorld->SpawnActor<AZoneGraphData>();
+		UTrafficSimSubsystem* Traffic = TestWorld->GetSubsystem<UTrafficSimSubsystem>();
+		UTrafficLightSubsystem* Lights = TestWorld->GetSubsystem<UTrafficLightSubsystem>();
+		UMassEntitySubsystem* Entities = TestWorld->GetSubsystem<UMassEntitySubsystem>();
+		if (ZGData && Traffic && Lights && Entities)
+		{
+			FZoneGraphStorage& Storage = ZGData->GetStorageMutable();
+			FZoneData& Zone0 = Storage.Zones.AddDefaulted_GetRef();
+			Zone0.LanesBegin = 0;
+			Zone0.LanesEnd = 2;
+			auto AddLane = [&Storage](const FVector& A, const FVector& B, int32 StartEntry, int32 EndEntry)
+			{
+				FZoneLaneData& Lane = Storage.Lanes.AddDefaulted_GetRef();
+				Lane.ZoneIndex = 0;
+				Lane.Width = 350.0f;
+				Lane.StartEntryId = static_cast<uint16>(StartEntry);
+				Lane.EndEntryId = static_cast<uint16>(EndEntry);
+				Lane.TurnType = FZoneLaneSlotType::Straight;
+				Lane.PointsBegin = Storage.LanePoints.Num();
+				Storage.LanePoints.Add(A);
+				Storage.LanePoints.Add(B);
+				Lane.PointsEnd = Storage.LanePoints.Num();
+				const FVector Dir = (B - A).GetSafeNormal();
+				Storage.LaneTangentVectors.Add(Dir);
+				Storage.LaneTangentVectors.Add(Dir);
+				Storage.LaneUpVectors.Add(FVector::UpVector);
+				Storage.LaneUpVectors.Add(FVector::UpVector);
+				Storage.LanePointProgressions.Add(0.0f);
+				Storage.LanePointProgressions.Add(static_cast<float>(FVector::Dist(A, B)));
+			};
+			AddLane(FVector(-1000.0, 0.0, 0.0), FVector(1000.0, 0.0, 0.0), 0, 2);
+			AddLane(FVector(0.0, -1000.0, 0.0), FVector(0.0, 1000.0, 0.0), 1, 3);
+			FZoneShapeSnapshot& PolySnap = ZGData->GetShapeSnapshotsMutable().AddDefaulted_GetRef();
+			PolySnap.ShapeType = FZoneShapeType::Polygon;
+			PolySnap.ZoneIndex = 0;
+
+			Traffic->ZoneGraphData = ZGData;
+			Traffic->ZoneGraphStorage = &ZGData->GetStorage();
+			Traffic->World = TestWorld;
+			Traffic->InitializeLaneToEntitiesMap();
+			Traffic->RebuildIntersectionConflictTable();
+
+			UMassEntityConfigAsset* VehAsset = NewObject<UMassEntityConfigAsset>(GetTransientPackage());
+			UMassAssortedFragmentsTrait* Trait = NewObject<UMassAssortedFragmentsTrait>(VehAsset);
+			const FArrayProperty* Prop = FindFProperty<FArrayProperty>(UMassAssortedFragmentsTrait::StaticClass(), TEXT("Fragments"));
+			TArray<FInstancedStruct>* Fragments = Prop->ContainerPtrToValuePtr<TArray<FInstancedStruct>>(Trait);
+			Fragments->Add(FInstancedStruct::Make<FTransformFragment>());
+			Fragments->Add(FInstancedStruct::Make<FMassVehicleMovementFragment>());
+			VehAsset->GetMutableConfig().AddTrait(*Trait);
+
+			UTrafficSimulationConfig* OffCfg = NewObject<UTrafficSimulationConfig>(GetTransientPackage());
+			FMassSpawnedEntityType TypeEntry;
+			TypeEntry.EntityConfig = VehAsset;
+			TypeEntry.Proportion = 1.0f;
+			OffCfg->VehicleTypes.Add(TypeEntry);
+			OffCfg->bAutoCalibrateVehicleLengthFromMeshBounds = false;
+			OffCfg->bEnableIntersectionCollisionDetection = true;
+			OffCfg->CollisionDetectionMode = ETrafficCollisionDetectionMode::Off;
+
+			FString InitErr;
+			if (TestTrue(TEXT("Off 模式初始化仿真成功"), Traffic->InitializeSimulationRuntime(OffCfg, InitErr)))
+			{
+				TestEqual(TEXT("有效模式解析为 Off"), Traffic->GetEffectiveCollisionDetectionMode(), ETrafficCollisionDetectionMode::Off);
+				FManagedVehicleSpawnSpec SpecA; SpecA.LaneIndex = 0; SpecA.DistanceAlongLane = 990.0f; SpecA.VehID = TEXT("OffA");
+				FManagedVehicleSpawnSpec SpecB; SpecB.LaneIndex = 1; SpecB.DistanceAlongLane = 990.0f; SpecB.VehID = TEXT("OffB");
+				TArray<FMassEntityHandle> Handles;
+				TestTrue(TEXT("生成两辆重叠车"), Traffic->SpawnVehiclesBatch({ SpecA, SpecB }, &Handles));
+
+				FMassEntityManager& EM = Entities->GetMutableEntityManager();
+				UCollectLaneVehiclesProcessor* CollectProc = NewObject<UCollectLaneVehiclesProcessor>(TestWorld);
+				CollectProc->Initialize(*TestWorld);
+				USpeedControlProcessor* SpeedProc = NewObject<USpeedControlProcessor>(TestWorld);
+				SpeedProc->Initialize(*TestWorld);
+
+				FMassProcessingContext ProcCtx(EM, 1.0f / 60.0f);
+				UE::Mass::Executor::Run(*CollectProc, ProcCtx);
+				UE::Mass::Executor::Run(*SpeedProc, ProcCtx);
+
+				const FMassVehicleMovementFragment& FragA = EM.GetFragmentDataChecked<FMassVehicleMovementFragment>(Handles[0]);
+				const FMassVehicleMovementFragment& FragB = EM.GetFragmentDataChecked<FMassVehicleMovementFragment>(Handles[1]);
+				TestFalse(TEXT("Off 模式下重叠车辆不得触发碰撞标记 A"), FragA.bHasCollided);
+				TestFalse(TEXT("Off 模式下重叠车辆不得触发碰撞标记 B"), FragB.bHasCollided);
+				TestEqual(TEXT("Off 模式下事故记录数必须为 0"), Traffic->GetRecordedCollisionCount(), 0);
+				Traffic->StopManagedSimulation(true);
+			}
+		}
+		TestWorld->DestroyWorld(false);
+	}
+
 	return true;
 }
 

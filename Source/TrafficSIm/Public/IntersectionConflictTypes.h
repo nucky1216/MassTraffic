@@ -4,6 +4,36 @@
 #include "IntersectionConflictTypes.generated.h"
 
 /**
+ * 路口逻辑碰撞检测开关策略（严格与相机距离解耦，保障 1x/4x 确定性重跑与过关判据公平性）
+ */
+UENUM(BlueprintType)
+enum class ETrafficCollisionDetectionMode : uint8
+{
+	/** 关闭路口碰撞检测（0 开销，适用于纯流量压测或教学引导） */
+	Off UMETA(DisplayName = "关闭 (0开销)"),
+	/** 智能按需开启：仅当路口存在冲突相位、清空期不足(<1.5s)或无信号控制时执行精判；无冲突合法方案 0 开销早退 */
+	AutoOnConflict UMETA(DisplayName = "按冲突按需开启 (推荐)"),
+	/** 全路口强制开启：所有路口交叉转向路径对始终执行腰线2D凸包SAT+TOI精判 */
+	AlwaysInIntersections UMETA(DisplayName = "全路口强制开启")
+};
+
+/**
+ * 2D 凸包 SAT + 连续扫掠 TOI 精判命中结果
+ */
+struct TRAFFICSIM_API FVehicleCollisionHit2D
+{
+	bool bHit = false;
+	/** 本帧连续扫掠首次接触时刻 [0, 1]（0=PrevTransform，1=CurTransform） */
+	float TimeOfImpact = 1.0f;
+	/** 命中时的法向穿透深度 (cm) */
+	float PenetrationDepthCm = 0.0f;
+	/** 精确表面接触点世界 2D 坐标 */
+	FVector2D ContactPointWorld = FVector2D::ZeroVector;
+	/** 单位分离法线（从 A 指向 B） */
+	FVector2D NormalAtoB = FVector2D(1.0, 0.0);
+};
+
+/**
  * 路口内路径几何冲突严重度分级
  */
 UENUM(BlueprintType)

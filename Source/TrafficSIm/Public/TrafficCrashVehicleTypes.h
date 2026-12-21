@@ -115,6 +115,14 @@ struct TRAFFICSIM_API FTrafficCrashSeverityConfig
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Collision|FX", meta = (DisplayName = "启用撞击音效", EditCondition = "SeverityPreset == ETrafficCrashSeverityPreset::Custom"))
 	bool bEnableImpactAudio = true;
 
+	/** 是否按主相机距离门控物理破坏表现（远景/镜头外 0 Chaos 开销，逻辑碰撞判定仍保持全图 100% 确定性） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Collision|Performance", meta = (DisplayName = "启用近景物理破坏距离门控"))
+	bool bGateCrashPhysicsByCameraDistance = true;
+
+	/** 触发完整 Chaos 物理破坏/变形/碎玻璃表现的最大相机距离 (cm)；超出该距离时仅精确贴面停驻与告警 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Collision|Performance", meta = (DisplayName = "近景物理破坏最大相机距离(cm)", ClampMin = "1000.0", ClampMax = "50000.0", Units = "cm", EditCondition = "bGateCrashPhysicsByCameraDistance"))
+	float CrashPhysicsMaxCameraDistanceCm = 6500.0f;
+
 	/** 将预设档位与总倍率解析为可直接使用的有效参数 */
 	static FTrafficCrashSeverityConfig ResolvePreset(const FTrafficCrashSeverityConfig& RawConfig);
 };

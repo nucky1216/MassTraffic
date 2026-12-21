@@ -20,6 +20,8 @@ URoadProceduralAssetsBuilderCommandlet::URoadProceduralAssetsBuilderCommandlet()
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Kismet2/KismetEditorUtilities.h"
 #include "Materials/Material.h"
+#include "Materials/MaterialInterface.h"
+#include "Materials/MaterialInstance.h"
 #include "Materials/MaterialExpressionAppendVector.h"
 #include "Materials/MaterialExpressionComponentMask.h"
 #include "Materials/MaterialExpressionConstant.h"
@@ -41,6 +43,7 @@ URoadProceduralAssetsBuilderCommandlet::URoadProceduralAssetsBuilderCommandlet()
 #include "RoadProceduralGen/RoadProceduralGeneratorActor.h"
 #include "RoadProceduralGen/RoadProceduralStyleDataAsset.h"
 #include "ShaderCompiler.h"
+#include "StaticMeshResources.h"
 #include "UObject/Package.h"
 #include "UObject/SavePackage.h"
 
@@ -320,6 +323,62 @@ namespace
 		MicroSample->SamplerType = UMaterialExpressionTextureBase::GetSamplerTypeForTexture(MicroDetailTex);
 		MicroSample->Coordinates.Connect(0, MicroUVMul);
 
+		// 可选接入 CitySample Megascans 写实沥青 PBR 贴图（Albedo + Normal + AOMRD），按 2.2m 真实尺度世界坐标平铺
+		UTexture2D* AsphaltAlbedoTex = LoadObject<UTexture2D>(nullptr, TEXT("/Game/Megascans/Surfaces/Asphalt_Dried01_2x2/Asphalt_Dried01_C.Asphalt_Dried01_C"));
+		UTexture2D* AsphaltNormalTex = LoadObject<UTexture2D>(nullptr, TEXT("/Game/Megascans/Surfaces/Asphalt_Dried01_2x2/Asphalt_Dried01_N.Asphalt_Dried01_N"));
+		UTexture2D* AsphaltAOMRDTex = LoadObject<UTexture2D>(nullptr, TEXT("/Game/Megascans/Surfaces/Asphalt_Dried01_2x2/Asphalt_Dried01_AOMRD.Asphalt_Dried01_AOMRD"));
+		const bool bHasMegascansAsphalt = (AsphaltAlbedoTex != nullptr && AsphaltNormalTex != nullptr && AsphaltAOMRDTex != nullptr);
+
+		auto* PBRTileScale = AddMatExpr<UMaterialExpressionScalarParameter>(Mat, -1180, -1080);
+		PBRTileScale->ParameterName = TEXT("AsphaltPBRTileScale");
+		PBRTileScale->Group = TEXT("RoadSurface");
+		PBRTileScale->DefaultValue = 0.0045f; // ~2.22m 平铺，匹配 Megascans 2x2m 实拍沥青尺度
+
+		auto* PBRUVMul = AddMatExpr<UMaterialExpressionMultiply>(Mat, -980, -1080);
+		PBRUVMul->A.Connect(0, WorldPosXY);
+		PBRUVMul->B.Connect(0, PBRTileScale);
+
+		auto* UsePBRParam = AddMatExpr<UMaterialExpressionScalarParameter>(Mat, -950, 1240);
+		UsePBRParam->ParameterName = TEXT("UsePBRAsphalt");
+		UsePBRParam->Group = TEXT("RoadSurface");
+		UsePBRParam->DefaultValue = bHasMegascansAsphalt ? 1.0f : 0.0f;
+
+		UMaterialExpression* AsphaltAlbedoExpr = MicroSample;
+		UMaterialExpression* AsphaltNormalExpr = nullptr;
+		UMaterialExpression* AsphaltAORMExpr = MicroSample;
+		if (bHasMegascansAsphalt)
+		{
+			auto* AlbedoSample = AddMatExpr<UMaterialExpressionTextureSampleParameter2D>(Mat, -720, -1240);
+			AlbedoSample->ParameterName = TEXT("AsphaltAlbedo");
+			AlbedoSample->Group = TEXT("Textures");
+			AlbedoSample->Texture = AsphaltAlbedoTex;
+			AlbedoSample->SamplerType = UMaterialExpressionTextureBase::GetSamplerTypeForTexture(AsphaltAlbedoTex);
+			AlbedoSample->Coordinates.Connect(0, PBRUVMul);
+			AsphaltAlbedoExpr = AlbedoSample;
+
+			auto* NormalSample = AddMatExpr<UMaterialExpressionTextureSampleParameter2D>(Mat, -720, -1080);
+			NormalSample->ParameterName = TEXT("AsphaltNormal");
+			NormalSample->Group = TEXT("Textures");
+			NormalSample->Texture = AsphaltNormalTex;
+			NormalSample->SamplerType = UMaterialExpressionTextureBase::GetSamplerTypeForTexture(AsphaltNormalTex);
+			NormalSample->Coordinates.Connect(0, PBRUVMul);
+			AsphaltNormalExpr = NormalSample;
+
+			auto* AORMSample = AddMatExpr<UMaterialExpressionTextureSampleParameter2D>(Mat, -720, -940);
+			AORMSample->ParameterName = TEXT("AsphaltAOMRD");
+			AORMSample->Group = TEXT("Textures");
+			AORMSample->Texture = AsphaltAOMRDTex;
+			AORMSample->SamplerType = UMaterialExpressionTextureBase::GetSamplerTypeForTexture(AsphaltAOMRDTex);
+			AORMSample->Coordinates.Connect(0, PBRUVMul);
+			AsphaltAORMExpr = AORMSample;
+		}
+		else
+		{
+			auto* FlatNormal = AddMatExpr<UMaterialExpressionConstant3Vector>(Mat, -720, -1020);
+			FlatNormal->Constant = FLinearColor(0.0f, 0.0f, 1.0f);
+			AsphaltNormalExpr = FlatNormal;
+		}
+
 		auto* TimeNode = AddMatExpr<UMaterialExpressionTime>(Mat, -720, 1200);
 
 		UMaterialExpressionCustom* CustomNode = AddMatExpr<UMaterialExpressionCustom>(Mat, -320, -40);
@@ -355,6 +414,10 @@ namespace
 		AddCustomInput(TEXT("MicroSample"), MicroSample);
 		AddCustomInput(TEXT("WorldXY"), WorldPosXY);
 		AddCustomInput(TEXT("TimeSec"), TimeNode);
+		AddCustomInput(TEXT("AsphaltAlbedo"), AsphaltAlbedoExpr);
+		AddCustomInput(TEXT("AsphaltNormal"), AsphaltNormalExpr);
+		AddCustomInput(TEXT("AsphaltAORM"), AsphaltAORMExpr);
+		AddCustomInput(TEXT("UsePBRAsphalt"), UsePBRParam);
 
 		CustomNode->Code = TEXT(
 			"float totalWidthCm = max(CPD0_3.x, 100.0);\n"
@@ -407,13 +470,20 @@ namespace
 			"float rutR = exp(-pow((laneLocalV - 0.73) / 0.11, 2.0));\n"
 			"float tireWear = saturate(max(rutL, rutR));\n"
 			"\n"
-			"// 写实沥青基底（含细颗粒色相微变与轮胎磨光低粗糙度）\n"
+			"// 写实沥青基底（优先使用 CitySample Megascans 实拍 PBR 贴图，兼容程序化回退与轮胎磨光低粗糙度）\n"
 			"float3 asphaltDark = float3(0.036, 0.039, 0.045);\n"
 			"float3 asphaltLight = float3(0.088, 0.092, 0.102);\n"
 			"float3 asphaltCol = lerp(asphaltDark, asphaltLight, detailCombo) * lerp(0.84, 1.15, nMacro);\n"
 			"asphaltCol += float3(0.022, 0.021, 0.020) * speckle * (1.0 - tireWear * 0.6);\n"
 			"asphaltCol = lerp(asphaltCol, asphaltCol * float3(0.76, 0.78, 0.82), tireWear * 0.55);\n"
 			"float asphaltRough = lerp(0.92, 0.76, detailCombo) - tireWear * 0.18;\n"
+			"float usePBR = saturate(UsePBRAsphalt);\n"
+			"float3 pbrCol = AsphaltAlbedo * lerp(0.72, 1.08, saturate(AsphaltAORM.r)) * lerp(0.86, 1.12, nMacro) * 0.72;\n"
+			"pbrCol = lerp(pbrCol, pbrCol * float3(0.76, 0.78, 0.82), tireWear * 0.50);\n"
+			"float pbrRough = clamp(lerp(0.56, 0.94, saturate(AsphaltAORM.b)) - tireWear * 0.16, 0.42, 0.96);\n"
+			"float3 pbrNorm = normalize(float3(AsphaltNormal.xy * 0.85, max(AsphaltNormal.z, 0.25)));\n"
+			"asphaltCol = lerp(asphaltCol, pbrCol, usePBR);\n"
+			"asphaltRough = lerp(asphaltRough, pbrRough, usePBR);\n"
 			"\n"
 			"// 写实水泥混凝土基底（4m x 车道宽 伸缩缝板块 + 拉毛肌理 + 车辙油痕）\n"
 			"float jointX = abs(fmod(abs(arcCm), 400.0) - 200.0);\n"
@@ -429,13 +499,15 @@ namespace
 			"\n"
 			"float useConcrete = saturate(surfaceType);\n"
 			"float3 baseSurface = lerp(asphaltCol, concreteBase, useConcrete);\n"
-			"float roughness = clamp(lerp(asphaltRough, concreteRough, useConcrete), 0.45, 0.96);\n"
-			"float wearMask = lerp(0.78, 1.0, detailCombo) * (1.0 - tireWear * 0.14);\n"
+			"float roughness = clamp(lerp(asphaltRough, concreteRough, useConcrete), 0.42, 0.96);\n"
+			"float grainWear = lerp(detailCombo, saturate(AsphaltAORM.r * 0.55 + AsphaltAORM.b * 0.45), usePBR);\n"
+			"float wearMask = lerp(0.80, 1.0, grainWear) * (1.0 - tireWear * 0.14);\n"
 			"\n"
-			"// 路面切线空间微法线（石子凹凸与混凝土伸缩缝凹槽）\n"
+			"// 路面切线空间微法线（Megascans 实拍颗粒法线或程序化法线，混凝土保留伸缩缝凹槽）\n"
 			"float heightVal = detailCombo * 0.65 + speckle * 0.35 - slabJointMask * useConcrete * 1.4;\n"
 			"float2 dH = float2(ddx(heightVal), ddy(heightVal));\n"
-			"float3 surfNormal = normalize(float3(-dH.x * 0.45, -dH.y * 0.45, 1.0));\n"
+			"float3 procNorm = normalize(float3(-dH.x * 0.45, -dH.y * 0.45, 1.0));\n"
+			"float3 surfNormal = normalize(lerp(lerp(procNorm, pbrNorm, usePBR), procNorm, useConcrete));\n"
 			"\n"
 			"// 公交专用道砖红微染色\n"
 			"int laneIdx = clamp((int)floor(v * slotCount), 0, 15);\n"
@@ -623,6 +695,61 @@ namespace
 		SurfaceTypeParam->Group = TEXT("RoadSurface");
 		SurfaceTypeParam->DefaultValue = 0.0f;
 
+		UTexture2D* AsphaltAlbedoTex = LoadObject<UTexture2D>(nullptr, TEXT("/Game/Megascans/Surfaces/Asphalt_Dried01_2x2/Asphalt_Dried01_C.Asphalt_Dried01_C"));
+		UTexture2D* AsphaltNormalTex = LoadObject<UTexture2D>(nullptr, TEXT("/Game/Megascans/Surfaces/Asphalt_Dried01_2x2/Asphalt_Dried01_N.Asphalt_Dried01_N"));
+		UTexture2D* AsphaltAOMRDTex = LoadObject<UTexture2D>(nullptr, TEXT("/Game/Megascans/Surfaces/Asphalt_Dried01_2x2/Asphalt_Dried01_AOMRD.Asphalt_Dried01_AOMRD"));
+		const bool bHasMegascansAsphalt = (AsphaltAlbedoTex != nullptr && AsphaltNormalTex != nullptr && AsphaltAOMRDTex != nullptr);
+
+		auto* PBRTileScale = AddMatExpr<UMaterialExpressionScalarParameter>(Mat, -900, -320);
+		PBRTileScale->ParameterName = TEXT("AsphaltPBRTileScale");
+		PBRTileScale->Group = TEXT("RoadSurface");
+		PBRTileScale->DefaultValue = 0.0045f;
+
+		auto* PBRUVMul = AddMatExpr<UMaterialExpressionMultiply>(Mat, -700, -320);
+		PBRUVMul->A.Connect(0, WorldPosXY);
+		PBRUVMul->B.Connect(0, PBRTileScale);
+
+		auto* UsePBRParam = AddMatExpr<UMaterialExpressionScalarParameter>(Mat, -480, 220);
+		UsePBRParam->ParameterName = TEXT("UsePBRAsphalt");
+		UsePBRParam->Group = TEXT("RoadSurface");
+		UsePBRParam->DefaultValue = bHasMegascansAsphalt ? 1.0f : 0.0f;
+
+		UMaterialExpression* AsphaltAlbedoExpr = MicroSample;
+		UMaterialExpression* AsphaltNormalExpr = nullptr;
+		UMaterialExpression* AsphaltAORMExpr = MicroSample;
+		if (bHasMegascansAsphalt)
+		{
+			auto* AlbedoSample = AddMatExpr<UMaterialExpressionTextureSampleParameter2D>(Mat, -480, -480);
+			AlbedoSample->ParameterName = TEXT("AsphaltAlbedo");
+			AlbedoSample->Group = TEXT("Textures");
+			AlbedoSample->Texture = AsphaltAlbedoTex;
+			AlbedoSample->SamplerType = UMaterialExpressionTextureBase::GetSamplerTypeForTexture(AsphaltAlbedoTex);
+			AlbedoSample->Coordinates.Connect(0, PBRUVMul);
+			AsphaltAlbedoExpr = AlbedoSample;
+
+			auto* NormalSample = AddMatExpr<UMaterialExpressionTextureSampleParameter2D>(Mat, -480, -340);
+			NormalSample->ParameterName = TEXT("AsphaltNormal");
+			NormalSample->Group = TEXT("Textures");
+			NormalSample->Texture = AsphaltNormalTex;
+			NormalSample->SamplerType = UMaterialExpressionTextureBase::GetSamplerTypeForTexture(AsphaltNormalTex);
+			NormalSample->Coordinates.Connect(0, PBRUVMul);
+			AsphaltNormalExpr = NormalSample;
+
+			auto* AORMSample = AddMatExpr<UMaterialExpressionTextureSampleParameter2D>(Mat, -480, -210);
+			AORMSample->ParameterName = TEXT("AsphaltAOMRD");
+			AORMSample->Group = TEXT("Textures");
+			AORMSample->Texture = AsphaltAOMRDTex;
+			AORMSample->SamplerType = UMaterialExpressionTextureBase::GetSamplerTypeForTexture(AsphaltAOMRDTex);
+			AORMSample->Coordinates.Connect(0, PBRUVMul);
+			AsphaltAORMExpr = AORMSample;
+		}
+		else
+		{
+			auto* FlatNormal = AddMatExpr<UMaterialExpressionConstant3Vector>(Mat, -480, -300);
+			FlatNormal->Constant = FLinearColor(0.0f, 0.0f, 1.0f);
+			AsphaltNormalExpr = FlatNormal;
+		}
+
 		auto* CustomShade = AddMatExpr<UMaterialExpressionCustom>(Mat, -220, -40);
 		CustomShade->Description = TEXT("IntersectionRealisticSurface");
 		CustomShade->OutputType = CMOT_Float3;
@@ -643,6 +770,10 @@ namespace
 		AddIn(TEXT("MicroSample"), MicroSample);
 		AddIn(TEXT("WorldXY"), WorldPosXY);
 		AddIn(TEXT("SurfaceType"), SurfaceTypeParam);
+		AddIn(TEXT("AsphaltAlbedo"), AsphaltAlbedoExpr);
+		AddIn(TEXT("AsphaltNormal"), AsphaltNormalExpr);
+		AddIn(TEXT("AsphaltAORM"), AsphaltAORMExpr);
+		AddIn(TEXT("UsePBRAsphalt"), UsePBRParam);
 
 		CustomShade->Code = TEXT(
 			"float microTex = dot(MicroSample.rgb, float3(0.333, 0.333, 0.334));\n"
@@ -661,15 +792,21 @@ namespace
 			"float speckle = step(0.78, frac(sin(dot(floor(WorldXY * 0.65), float2(12.9898, 78.233))) * 43758.5453));\n"
 			"float detailCombo = saturate(microTex * 0.45 + nFine * 0.35 + nMid * 0.20);\n"
 			"\n"
+			"float usePBR = saturate(UsePBRAsphalt);\n"
 			"float3 asphaltCol = lerp(float3(0.036, 0.039, 0.045), float3(0.088, 0.092, 0.102), detailCombo) * lerp(0.84, 1.15, nMacro);\n"
 			"asphaltCol += float3(0.022, 0.021, 0.020) * speckle;\n"
+			"float3 pbrCol = AsphaltAlbedo * lerp(0.72, 1.08, saturate(AsphaltAORM.r)) * lerp(0.86, 1.12, nMacro) * 0.72;\n"
+			"asphaltCol = lerp(asphaltCol, pbrCol, usePBR);\n"
 			"float3 concreteCol = lerp(float3(0.32, 0.315, 0.30), float3(0.47, 0.46, 0.435), detailCombo) * lerp(0.88, 1.08, nMacro);\n"
 			"\n"
 			"float useConcrete = saturate(SurfaceType);\n"
 			"float heightVal = detailCombo * 0.65 + speckle * 0.35;\n"
 			"float2 dH = float2(ddx(heightVal), ddy(heightVal));\n"
-			"OutRoughness = clamp(lerp(lerp(0.92, 0.76, detailCombo), lerp(0.88, 0.74, detailCombo), useConcrete), 0.5, 0.96);\n"
-			"OutNormal = normalize(float3(-dH.x * 0.45, -dH.y * 0.45, 1.0));\n"
+			"float3 procNorm = normalize(float3(-dH.x * 0.45, -dH.y * 0.45, 1.0));\n"
+			"float3 pbrNorm = normalize(float3(AsphaltNormal.xy * 0.85, max(AsphaltNormal.z, 0.25)));\n"
+			"float asphaltRough = lerp(lerp(0.92, 0.76, detailCombo), clamp(lerp(0.56, 0.94, saturate(AsphaltAORM.b)), 0.46, 0.96), usePBR);\n"
+			"OutRoughness = clamp(lerp(asphaltRough, lerp(0.88, 0.74, detailCombo), useConcrete), 0.46, 0.96);\n"
+			"OutNormal = normalize(lerp(lerp(procNorm, pbrNorm, usePBR), procNorm, useConcrete));\n"
 			"return lerp(asphaltCol, concreteCol, useConcrete);"
 		);
 
@@ -1523,6 +1660,1118 @@ namespace
 
 		return CompileAndSaveMaterial(Mat, OutError) ? Mat : nullptr;
 	}
+
+	bool IntegrateCitySampleTierAAssets(const bool bInspectOnly, FString& OutError)
+	{
+		FAssetRegistryModule& ARM = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry"));
+
+		const TCHAR* TierADirs[] = {
+			TEXT("/Game/Prop/Kit_bench_RR"),
+			TEXT("/Game/Prop/Kit_Trashcan_A"),
+			TEXT("/Game/Prop/Kit_TreeBase_A"),
+			TEXT("/Game/Prop/Kit_Tree_Alder"),
+			TEXT("/Game/Prop/Kit_Tree_Maple_Sugar"),
+			TEXT("/Game/Road/Kit_Small_Curb_A")
+		};
+
+		// 1. 扫描所有迁入的 A 级 StaticMesh，输出精确包围盒/原点/材质槽，并收集全部底层 UMaterial 与 UTexture2D
+		TSet<UMaterial*> CollectedBaseMaterials;
+		TSet<UTexture2D*> CollectedTextures;
+		int32 LoadedMeshCount = 0;
+
+		auto CollectMaterialAndTextures = [&](UMaterialInterface* MatIface)
+		{
+			if (!MatIface)
+			{
+				return;
+			}
+			if (UMaterial* BaseMat = MatIface->GetMaterial())
+			{
+				CollectedBaseMaterials.Add(BaseMat);
+			}
+			TArray<UTexture*> UsedTextures;
+			MatIface->GetUsedTextures(UsedTextures, EMaterialQualityLevel::Num, true, GMaxRHIFeatureLevel, true);
+			for (UTexture* Tex : UsedTextures)
+			{
+				if (UTexture2D* Tex2D = Cast<UTexture2D>(Tex))
+				{
+					CollectedTextures.Add(Tex2D);
+				}
+			}
+		};
+
+		for (const TCHAR* DirPath : TierADirs)
+		{
+			TArray<FAssetData> Assets;
+			ARM.Get().GetAssetsByPath(FName(DirPath), Assets, true);
+			for (const FAssetData& AD : Assets)
+			{
+				const FName ClsName = AD.AssetClassPath.GetAssetName();
+				if (ClsName == FName(TEXT("StaticMesh")))
+				{
+					if (UStaticMesh* SM = Cast<UStaticMesh>(AD.GetAsset()))
+					{
+						++LoadedMeshCount;
+						const FBox Box = SM->GetBoundingBox();
+						const FVector Size = Box.GetSize();
+						TArray<FString> SlotInfo;
+						for (const FStaticMaterial& MatSlot : SM->GetStaticMaterials())
+						{
+							CollectMaterialAndTextures(MatSlot.MaterialInterface);
+							SlotInfo.Add(FString::Printf(TEXT("%s(%s)"),
+								*MatSlot.MaterialSlotName.ToString(),
+								MatSlot.MaterialInterface ? *MatSlot.MaterialInterface->GetName() : TEXT("NULL")));
+						}
+						UE_LOG(LogRoadProceduralGen, Log,
+							TEXT("[TIER_A MESH] %-34s | Size=(%6.1f, %6.1f, %6.1f) MinZ=%6.1f MaxZ=%6.1f | Nanite=%d | Mats=%d [%s]"),
+							*SM->GetName(),
+							Size.X, Size.Y, Size.Z,
+							Box.Min.Z, Box.Max.Z,
+							SM->NaniteSettings.bEnabled ? 1 : 0,
+							SlotInfo.Num(),
+							*FString::Join(SlotInfo, TEXT(", ")));
+					}
+				}
+				else if (ClsName == FName(TEXT("Material")) || ClsName == FName(TEXT("MaterialInstanceConstant")))
+				{
+					if (UMaterialInterface* MI = Cast<UMaterialInterface>(AD.GetAsset()))
+					{
+						CollectMaterialAndTextures(MI);
+					}
+				}
+				else if (ClsName == FName(TEXT("Texture2D")))
+				{
+					if (UTexture2D* Tex2D = Cast<UTexture2D>(AD.GetAsset()))
+					{
+						CollectedTextures.Add(Tex2D);
+					}
+				}
+			}
+		}
+
+		// 对比输出既有 Blender2UE 基准网格尺寸，方便确认尺寸/轴向对齐
+		const TCHAR* BaselineMeshPaths[] = {
+			TEXT("/Game/Blender2UE/StreetPropsAndFoliageKit/Meshes/SM_Prop_Bench.SM_Prop_Bench"),
+			TEXT("/Game/Blender2UE/StreetPropsAndFoliageKit/Meshes/SM_Prop_TrashBin.SM_Prop_TrashBin"),
+			TEXT("/Game/Blender2UE/StreetPropsAndFoliageKit/Meshes/SM_Foliage_StreetTree_Round.SM_Foliage_StreetTree_Round"),
+			TEXT("/Game/Blender2UE/RoadKit/Meshes/SM_Road_Curb_1m.SM_Road_Curb_1m"),
+			TEXT("/Game/Blender2UE/RoadKit/Meshes/SM_Road_Sidewalk_1m.SM_Road_Sidewalk_1m")
+		};
+		for (const TCHAR* Path : BaselineMeshPaths)
+		{
+			if (UStaticMesh* BaseSM = LoadObject<UStaticMesh>(nullptr, Path))
+			{
+				const FBox Box = BaseSM->GetBoundingBox();
+				const FVector Size = Box.GetSize();
+				UE_LOG(LogRoadProceduralGen, Log,
+					TEXT("[BASELINE MESH] %-32s | Size=(%6.1f, %6.1f, %6.1f) Min=(%5.1f,%5.1f,%5.1f) Max=(%5.1f,%5.1f,%5.1f)"),
+					*BaseSM->GetName(),
+					Size.X, Size.Y, Size.Z,
+					Box.Min.X, Box.Min.Y, Box.Min.Z,
+					Box.Max.X, Box.Max.Y, Box.Max.Z);
+			}
+		}
+
+		if (LoadedMeshCount == 0)
+		{
+			OutError = TEXT("未找到任何已迁移的 CitySample A 级静态网格资产，请先运行迁移脚本。");
+			return false;
+		}
+
+		if (bInspectOnly)
+		{
+			UE_LOG(LogRoadProceduralGen, Log, TEXT("[TIER_A INSPECT] 扫描完成：Mesh=%d, BaseMat=%d, Tex=%d"),
+				LoadedMeshCount, CollectedBaseMaterials.Num(), CollectedTextures.Num());
+			return true;
+		}
+
+		// 2. 为全部底层 UMaterial 补齐 ISM / SplineMesh / StaticLighting 标志，防止 ISM 渲染退化为默认灰格材质
+		int32 UpdatedMatCount = 0;
+		for (UMaterial* BaseMat : CollectedBaseMaterials)
+		{
+			if (!BaseMat || BaseMat->GetOutermost()->GetName().StartsWith(TEXT("/Engine/")))
+			{
+				continue;
+			}
+			if (!BaseMat->bUsedWithInstancedStaticMeshes || !BaseMat->bUsedWithSplineMeshes || !BaseMat->bUsedWithStaticLighting)
+			{
+				BaseMat->Modify();
+				BaseMat->bUsedWithInstancedStaticMeshes = true;
+				BaseMat->bUsedWithSplineMeshes = true;
+				BaseMat->bUsedWithStaticLighting = true;
+				FString SaveErr;
+				if (!CompileAndSaveMaterial(BaseMat, SaveErr))
+				{
+					UE_LOG(LogRoadProceduralGen, Warning, TEXT("[TIER_A MAT WARN] %s: %s"), *BaseMat->GetName(), *SaveErr);
+				}
+				else
+				{
+					++UpdatedMatCount;
+				}
+			}
+		}
+
+		// 3. 将 > 2048px 的超大 CitySample 贴图通过 LODBias 收敛至 <= 2K（遵守显存控制红线）
+		int32 ConvergedTexCount = 0;
+		for (UTexture2D* Tex : CollectedTextures)
+		{
+			if (!Tex || Tex->GetOutermost()->GetName().StartsWith(TEXT("/Engine/")))
+			{
+				continue;
+			}
+			const int32 MaxDim = FMath::Max(Tex->Source.GetSizeX(), Tex->Source.GetSizeY());
+			int32 DesiredBias = 0;
+			int32 Dim = MaxDim;
+			while (Dim > 2048)
+			{
+				Dim >>= 1;
+				++DesiredBias;
+			}
+			const bool bIsRoadAsphaltTex = Tex->GetPathName().Contains(TEXT("/Asphalt_Dried01_"));
+			const bool bNeedDisableVT = bIsRoadAsphaltTex && Tex->VirtualTextureStreaming;
+			const bool bNeedBias = (DesiredBias > 0 && Tex->LODBias < DesiredBias);
+			if (bNeedBias || bNeedDisableVT)
+			{
+				Tex->Modify();
+				if (bNeedBias)
+				{
+					Tex->LODBias = DesiredBias;
+				}
+				if (bNeedDisableVT)
+				{
+					// 关闭道路沥青贴图的 VT 流送：在 2K 约束下启用完整硬件各向异性过滤，避免 3/4 斜视角模糊与切镜头流送糊块
+					Tex->VirtualTextureStreaming = false;
+				}
+				Tex->PostEditChange();
+				Tex->MarkPackageDirty();
+				FString SaveErr;
+				if (SaveGeneratedPackage(Tex, SaveErr))
+				{
+					++ConvergedTexCount;
+				}
+			}
+		}
+
+		// 4. 绑定至 DA_RoadProceduralStyle_CN
+		const FString DAPath = FString::Printf(TEXT("%s/DA_RoadProceduralStyle_CN.DA_RoadProceduralStyle_CN"), RoadProceduralBasePath);
+		URoadProceduralStyleDataAsset* StyleDA = LoadObject<URoadProceduralStyleDataAsset>(nullptr, *DAPath);
+		if (!StyleDA)
+		{
+			OutError = FString::Printf(TEXT("无法加载 DA_RoadProceduralStyle_CN: %s"), *DAPath);
+			return false;
+		}
+
+		UStaticMesh* BenchMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Prop/Kit_bench_RR/mesh/SM_street_bench.SM_street_bench"));
+		if (!BenchMesh)
+		{
+			BenchMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Prop/Kit_bench_RR/mesh/SM_park_bench_N01.SM_park_bench_N01"));
+		}
+		UStaticMesh* TrashMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Prop/Kit_Trashcan_A/Mesh/SM_Trashcan_A_01.SM_Trashcan_A_01"));
+		UStaticMesh* TreeBaseMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Prop/Kit_TreeBase_A/Mesh/SM_TreeBase_SquareGrill_A.SM_TreeBase_SquareGrill_A"));
+		UStaticMesh* TreePrimaryMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Prop/Kit_Tree_Maple_Sugar/Mesh/Tree_Maple_A.Tree_Maple_A"));
+		UStaticMesh* TreeSecondaryMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Prop/Kit_Tree_Alder/Mesh/Tree_Alder_A.Tree_Alder_A"));
+
+		if (!BenchMesh || !TrashMesh || !TreeBaseMesh || !TreePrimaryMesh || !TreeSecondaryMesh)
+		{
+			OutError = FString::Printf(TEXT("关键 A 级资产加载失败: Bench=%d Trash=%d TreeBase=%d TreePrimary=%d TreeSecondary=%d"),
+				BenchMesh != nullptr, TrashMesh != nullptr, TreeBaseMesh != nullptr,
+				TreePrimaryMesh != nullptr, TreeSecondaryMesh != nullptr);
+			return false;
+		}
+
+		StyleDA->Modify();
+		StyleDA->RoadsideDistrict.Prop_Bench = BenchMesh;
+		StyleDA->RoadsideDistrict.Prop_TrashBin = TrashMesh;
+		StyleDA->RoadsideDistrict.Prop_TreeBase = TreeBaseMesh;
+		StyleDA->RoadsideDistrict.Foliage_StreetTree_Round = TreePrimaryMesh;
+		StyleDA->RoadsideDistrict.Foliage_StreetTree_Secondary = TreeSecondaryMesh;
+
+		// 评估 Kit_Small_Curb_A 直线段是否与 1m 样条路缘石轴向/截面兼容（仅当 X 为纵向且截面 <= 45cm x 30cm 时替换，否则保留原 SM_Road_Curb_1m 避免样条拉伸变形）
+		if (UStaticMesh* CurbStraight = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Road/Kit_Small_Curb_A/Mesh/SM_Small_Curb_A_Straight_01.SM_Small_Curb_A_Straight_01")))
+		{
+			const FBox CurbBox = CurbStraight->GetBoundingBox();
+			const FVector CurbSize = CurbBox.GetSize();
+			const bool bSplineCurbCompatible = CurbBox.IsValid
+				&& CurbSize.X >= 50.0 && CurbSize.X > CurbSize.Y * 1.5
+				&& CurbSize.Y <= 45.0 && CurbSize.Z <= 30.0
+				&& FMath::Abs(CurbBox.Min.Z) <= 5.0;
+			UE_LOG(LogRoadProceduralGen, Log,
+				TEXT("[TIER_A CURB CHECK] SM_Small_Curb_A_Straight_01 Size=(%.1f, %.1f, %.1f) MinZ=%.1f -> SplineCompatible=%d"),
+				CurbSize.X, CurbSize.Y, CurbSize.Z, CurbBox.Min.Z, bSplineCurbCompatible ? 1 : 0);
+			if (bSplineCurbCompatible)
+			{
+				StyleDA->BaseMesh.Curb_1m = CurbStraight;
+			}
+		}
+
+		StyleDA->PostEditChange();
+		StyleDA->MarkPackageDirty();
+		if (!SaveGeneratedPackage(StyleDA, OutError))
+		{
+			return false;
+		}
+
+		UE_LOG(LogRoadProceduralGen, Log,
+			TEXT("=== IntegrateCitySampleTierA 完成：Mesh=%d | ISM材质更新=%d | >2K贴图收敛=%d | DA_RoadProceduralStyle_CN 已保存 ==="),
+			LoadedMeshCount, UpdatedMatCount, ConvergedTexCount);
+		return true;
+	}
+
+	bool UpgradeRoadAsphaltAndStreetLamp(FString& OutError)
+	{
+		FAssetRegistryModule& ARM = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry"));
+
+		TSet<UMaterial*> CollectedBaseMaterials;
+		TSet<UTexture2D*> CollectedTextures;
+
+		auto CollectMaterialAndTextures = [&](UMaterialInterface* MatIface)
+		{
+			if (!MatIface) return;
+			if (UMaterial* BaseMat = MatIface->GetMaterial())
+			{
+				CollectedBaseMaterials.Add(BaseMat);
+			}
+			TArray<UTexture*> UsedTextures;
+			MatIface->GetUsedTextures(UsedTextures, EMaterialQualityLevel::Num, true, GMaxRHIFeatureLevel, true);
+			for (UTexture* Tex : UsedTextures)
+			{
+				if (UTexture2D* Tex2D = Cast<UTexture2D>(Tex))
+				{
+					CollectedTextures.Add(Tex2D);
+				}
+			}
+		};
+
+		// 1. 收集并收敛 Megascans 沥青贴图与 3 套 CitySample 路灯资产（C/D/E）
+		const TCHAR* ScanDirs[] = {
+			TEXT("/Game/Megascans/Surfaces/Asphalt_Dried01_2x2"),
+			TEXT("/Game/Prop/Kit_StreetLamp_C"),
+			TEXT("/Game/Prop/Kit_StreetLamp_D"),
+			TEXT("/Game/Prop/Kit_StreetLamp_E")
+		};
+		for (const TCHAR* DirPath : ScanDirs)
+		{
+			TArray<FAssetData> Assets;
+			ARM.Get().GetAssetsByPath(FName(DirPath), Assets, true);
+			for (const FAssetData& AD : Assets)
+			{
+				const FName ClsName = AD.AssetClassPath.GetAssetName();
+				if (ClsName == FName(TEXT("StaticMesh")))
+				{
+					if (UStaticMesh* SM = Cast<UStaticMesh>(AD.GetAsset()))
+					{
+						const FBox Box = SM->GetBoundingBox();
+						const FVector Size = Box.GetSize();
+						const FVector Center = Box.GetCenter();
+						TArray<FString> SlotInfo;
+						for (const FStaticMaterial& Slot : SM->GetStaticMaterials())
+						{
+							CollectMaterialAndTextures(Slot.MaterialInterface);
+							SlotInfo.Add(FString::Printf(TEXT("%s(%s)"),
+								*Slot.MaterialSlotName.ToString(),
+								Slot.MaterialInterface ? *Slot.MaterialInterface->GetName() : TEXT("NULL")));
+						}
+						UE_LOG(LogRoadProceduralGen, Log,
+							TEXT("[LAMP MESH] %-24s | Size=(%6.1f,%6.1f,%6.1f) Center=(%5.1f,%5.1f,%5.1f) MinZ=%5.1f | Nanite=%d | Mats=%d [%s]"),
+							*SM->GetName(), Size.X, Size.Y, Size.Z, Center.X, Center.Y, Center.Z, Box.Min.Z,
+							SM->NaniteSettings.bEnabled ? 1 : 0, SlotInfo.Num(), *FString::Join(SlotInfo, TEXT(", ")));
+					}
+				}
+				else if (ClsName == FName(TEXT("Material")) || ClsName == FName(TEXT("MaterialInstanceConstant")))
+				{
+					CollectMaterialAndTextures(Cast<UMaterialInterface>(AD.GetAsset()));
+				}
+				else if (ClsName == FName(TEXT("Texture2D")))
+				{
+					if (UTexture2D* Tex2D = Cast<UTexture2D>(AD.GetAsset()))
+					{
+						CollectedTextures.Add(Tex2D);
+					}
+				}
+			}
+		}
+
+		if (UStaticMesh* OldLamp = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Blender2UE/StreetPropsAndFoliageKit/Meshes/SM_Prop_StreetLamp_Single.SM_Prop_StreetLamp_Single")))
+		{
+			const FBox Box = OldLamp->GetBoundingBox();
+			const FVector Size = Box.GetSize();
+			const FVector Center = Box.GetCenter();
+			UE_LOG(LogRoadProceduralGen, Log,
+				TEXT("[BASELINE LAMP] %-20s | Size=(%6.1f,%6.1f,%6.1f) Center=(%5.1f,%5.1f,%5.1f) MinZ=%5.1f"),
+				*OldLamp->GetName(), Size.X, Size.Y, Size.Z, Center.X, Center.Y, Center.Z, Box.Min.Z);
+		}
+
+		int32 UpdatedMatCount = 0;
+		for (UMaterial* BaseMat : CollectedBaseMaterials)
+		{
+			if (!BaseMat || BaseMat->GetOutermost()->GetName().StartsWith(TEXT("/Engine/")))
+			{
+				continue;
+			}
+			if (!BaseMat->bUsedWithInstancedStaticMeshes || !BaseMat->bUsedWithSplineMeshes || !BaseMat->bUsedWithStaticLighting)
+			{
+				BaseMat->Modify();
+				BaseMat->bUsedWithInstancedStaticMeshes = true;
+				BaseMat->bUsedWithSplineMeshes = true;
+				BaseMat->bUsedWithStaticLighting = true;
+				FString SaveErr;
+				if (CompileAndSaveMaterial(BaseMat, SaveErr))
+				{
+					++UpdatedMatCount;
+				}
+				else
+				{
+					UE_LOG(LogRoadProceduralGen, Warning, TEXT("[LAMP MAT WARN] %s: %s"), *BaseMat->GetName(), *SaveErr);
+				}
+			}
+		}
+
+		int32 ConvergedTexCount = 0;
+		for (UTexture2D* Tex : CollectedTextures)
+		{
+			if (!Tex || Tex->GetOutermost()->GetName().StartsWith(TEXT("/Engine/")))
+			{
+				continue;
+			}
+			const int32 MaxDim = FMath::Max(Tex->Source.GetSizeX(), Tex->Source.GetSizeY());
+			int32 DesiredBias = 0;
+			int32 Dim = MaxDim;
+			while (Dim > 2048)
+			{
+				Dim >>= 1;
+				++DesiredBias;
+			}
+			const bool bIsRoadAsphaltTex = Tex->GetPathName().Contains(TEXT("/Asphalt_Dried01_"));
+			const bool bNeedDisableVT = bIsRoadAsphaltTex && Tex->VirtualTextureStreaming;
+			const bool bNeedBias = (DesiredBias > 0 && Tex->LODBias < DesiredBias);
+			if (bNeedBias || bNeedDisableVT)
+			{
+				Tex->Modify();
+				if (bNeedBias)
+				{
+					Tex->LODBias = DesiredBias;
+				}
+				if (bNeedDisableVT)
+				{
+					// 关闭道路沥青贴图的 VT 流送：在 2K 约束下启用完整硬件各向异性过滤，避免 3/4 斜视角模糊与切镜头流送糊块
+					Tex->VirtualTextureStreaming = false;
+				}
+				Tex->PostEditChange();
+				Tex->MarkPackageDirty();
+				FString SaveErr;
+				if (SaveGeneratedPackage(Tex, SaveErr))
+				{
+					++ConvergedTexCount;
+				}
+			}
+		}
+
+		// 2. 重建接入 CitySample Megascans PBR 贴图的 M_Road_Asphalt_Param 与 M_Road_Intersection_Asphalt（完整保留 16 槽位 CPD 动态标线）
+		TArray<FString> MatErrors;
+		UStaticMesh* SMAsphalt = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/RoadKit/Meshes/SM_Road_AsphaltStrip_1m.SM_Road_AsphaltStrip_1m"), MatErrors);
+		UTexture2D* TexMicroDetail = LoadRequiredAsset<UTexture2D>(TEXT("/Game/Blender2UE/TexturePacks/CoreAtlases/T_Asphalt_MicroDetail.T_Asphalt_MicroDetail"), MatErrors);
+		if (!MatErrors.IsEmpty() || !SMAsphalt || !TexMicroDetail)
+		{
+			OutError = FString::Join(MatErrors, TEXT(" | "));
+			return false;
+		}
+		const bool bInvertV = FRoadMarkingCPDDriver::DetectAsphaltStripInvertV(SMAsphalt);
+		UMaterial* MatAsphaltParam = BuildAsphaltSDFMasterMaterial(TexMicroDetail, bInvertV, OutError);
+		if (!MatAsphaltParam)
+		{
+			return false;
+		}
+		UMaterial* MatIntersection = BuildIntersectionAsphaltMaterial(TexMicroDetail, OutError);
+		if (!MatIntersection)
+		{
+			return false;
+		}
+		CreateSurfaceModeMIC(MatAsphaltParam, TEXT("MI_Road_Concrete_Param"), 1.0f, OutError);
+		CreateSurfaceModeMIC(MatIntersection, TEXT("MI_Road_Intersection_Concrete"), 1.0f, OutError);
+
+		// 3. 绑定写实路灯与新沥青母材质至 DA_RoadProceduralStyle_CN
+		const FString DAPath = FString::Printf(TEXT("%s/DA_RoadProceduralStyle_CN.DA_RoadProceduralStyle_CN"), RoadProceduralBasePath);
+		URoadProceduralStyleDataAsset* StyleDA = LoadObject<URoadProceduralStyleDataAsset>(nullptr, *DAPath);
+		if (!StyleDA)
+		{
+			OutError = FString::Printf(TEXT("无法加载 DA_RoadProceduralStyle_CN: %s"), *DAPath);
+			return false;
+		}
+
+		UStaticMesh* SelectedLamp = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Prop/Kit_StreetLamp_D/Mesh/SM_StreetLamp_D.SM_StreetLamp_D"));
+		if (!SelectedLamp)
+		{
+			SelectedLamp = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Prop/Kit_StreetLamp_C/Mesh/streetLampC.streetLampC"));
+		}
+		if (!SelectedLamp)
+		{
+			SelectedLamp = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Prop/Kit_StreetLamp_E/Mesh/streetLamp_E.streetLamp_E"));
+		}
+		if (!SelectedLamp)
+		{
+			OutError = TEXT("未能加载任何已迁移的 CitySample 路灯网格 (Kit_StreetLamp_C/D/E)");
+			return false;
+		}
+
+		StyleDA->Modify();
+		StyleDA->BaseMesh.AsphaltMarkingMaterial = MatAsphaltParam;
+		StyleDA->BaseMesh.IntersectionAsphaltMaterial = MatIntersection;
+		StyleDA->RoadsideDistrict.Prop_StreetLamp_Single = SelectedLamp;
+		StyleDA->PostEditChange();
+		StyleDA->MarkPackageDirty();
+		if (!SaveGeneratedPackage(StyleDA, OutError))
+		{
+			return false;
+		}
+
+		UE_LOG(LogRoadProceduralGen, Log,
+			TEXT("=== UpgradeRoadAsphaltAndStreetLamp 完成：Lamp=%s | ISM材质更新=%d | >2K贴图收敛=%d | M_Road_Asphalt_Param/Intersection 已升级并保存 ==="),
+			*SelectedLamp->GetName(), UpdatedMatCount, ConvergedTexCount);
+		return true;
+	}
+
+	FVector MeasureHorizontalFacadeNormal(const UStaticMesh* SM)
+	{
+		if (!SM)
+		{
+			return FVector(0.0f, 1.0f, 0.0f);
+		}
+		FVector SumNormal = FVector::ZeroVector;
+		if (const FStaticMeshRenderData* RD = SM->GetRenderData())
+		{
+			if (RD->LODResources.Num() > 0)
+			{
+				const FStaticMeshVertexBuffer& VB = RD->LODResources[0].VertexBuffers.StaticMeshVertexBuffer;
+				const uint32 NumVerts = VB.GetNumVertices();
+				const uint32 Step = FMath::Max<uint32>(1u, NumVerts / 4096u);
+				for (uint32 v = 0; v < NumVerts; v += Step)
+				{
+					const FVector3f N = VB.VertexTangentZ(v);
+					if (FMath::Abs(N.Z) < 0.45f)
+					{
+						SumNormal += FVector(N.X, N.Y, 0.0f);
+					}
+				}
+			}
+		}
+		if (!SumNormal.IsNearlyZero())
+		{
+			SumNormal.Normalize();
+		}
+		return SumNormal;
+	}
+
+	bool PopulatePBRSidewalkOrPlazaMaterial(
+		UMaterial* Mat,
+		UTexture2D* AlbedoTex,
+		UTexture2D* NormalTex,
+		UTexture2D* AOTex,
+		UTexture2D* RoughnessTex,
+		const float TileWorldSizeCm,
+		const FLinearColor& TintColor,
+		const bool bAlsoSplineMesh,
+		FString& OutError)
+	{
+		if (!Mat)
+		{
+			OutError = TEXT("PopulatePBRSidewalkOrPlazaMaterial: Mat 为空");
+			return false;
+		}
+		if (!AlbedoTex || !NormalTex)
+		{
+			OutError = TEXT("缺少 Megascans 人行道/混凝土 PBR 贴图");
+			return false;
+		}
+
+		ResetExistingMaterialGraph(Mat);
+		Mat->bUsedWithInstancedStaticMeshes = true;
+		Mat->bUsedWithSplineMeshes = bAlsoSplineMesh;
+		Mat->bUsedWithStaticLighting = true;
+
+		auto* WorldPos = AddMatExpr<UMaterialExpressionWorldPosition>(Mat, -1080, -140);
+		auto* WorldPosXY = AddMatExpr<UMaterialExpressionComponentMask>(Mat, -900, -140);
+		WorldPosXY->R = true;
+		WorldPosXY->G = true;
+		WorldPosXY->B = false;
+		WorldPosXY->A = false;
+		WorldPosXY->Input.Connect(0, WorldPos);
+
+		auto* InvTileParam = AddMatExpr<UMaterialExpressionScalarParameter>(Mat, -900, -20);
+		InvTileParam->ParameterName = TEXT("TileScale");
+		InvTileParam->Group = TEXT("Surface");
+		InvTileParam->DefaultValue = 1.0f / FMath::Max(25.0f, TileWorldSizeCm);
+
+		auto* UVMul = AddMatExpr<UMaterialExpressionMultiply>(Mat, -720, -100);
+		UVMul->A.Connect(0, WorldPosXY);
+		UVMul->B.Connect(0, InvTileParam);
+
+		auto* AlbedoSample = AddMatExpr<UMaterialExpressionTextureSampleParameter2D>(Mat, -480, -260);
+		AlbedoSample->ParameterName = TEXT("SurfaceAlbedo");
+		AlbedoSample->Group = TEXT("Textures");
+		AlbedoSample->Texture = AlbedoTex;
+		AlbedoSample->SamplerType = UMaterialExpressionTextureBase::GetSamplerTypeForTexture(AlbedoTex);
+		AlbedoSample->Coordinates.Connect(0, UVMul);
+
+		auto* NormalSample = AddMatExpr<UMaterialExpressionTextureSampleParameter2D>(Mat, -480, -60);
+		NormalSample->ParameterName = TEXT("SurfaceNormal");
+		NormalSample->Group = TEXT("Textures");
+		NormalSample->Texture = NormalTex;
+		NormalSample->SamplerType = UMaterialExpressionTextureBase::GetSamplerTypeForTexture(NormalTex);
+		NormalSample->Coordinates.Connect(0, UVMul);
+
+		auto* TintConst = AddMatExpr<UMaterialExpressionConstant3Vector>(Mat, -480, -400);
+		TintConst->Constant = TintColor;
+
+		auto* BaseMul = AddMatExpr<UMaterialExpressionMultiply>(Mat, -200, -280);
+		BaseMul->A.Connect(0, AlbedoSample);
+		BaseMul->B.Connect(0, TintConst);
+
+		UMaterialEditorOnlyData* EditorData = Mat->GetEditorOnlyData();
+		EditorData->BaseColor.Connect(0, BaseMul);
+		EditorData->Normal.Connect(0, NormalSample);
+
+		if (RoughnessTex)
+		{
+			auto* RoughSample = AddMatExpr<UMaterialExpressionTextureSampleParameter2D>(Mat, -480, 140);
+			RoughSample->ParameterName = TEXT("SurfaceRoughness");
+			RoughSample->Group = TEXT("Textures");
+			RoughSample->Texture = RoughnessTex;
+			RoughSample->SamplerType = UMaterialExpressionTextureBase::GetSamplerTypeForTexture(RoughnessTex);
+			RoughSample->Coordinates.Connect(0, UVMul);
+			EditorData->Roughness.Connect(1, RoughSample);
+		}
+		else
+		{
+			auto* RoughConst = AddMatExpr<UMaterialExpressionConstant>(Mat, -200, 140);
+			RoughConst->R = 0.86f;
+			EditorData->Roughness.Connect(0, RoughConst);
+		}
+
+		if (AOTex)
+		{
+			auto* AOSample = AddMatExpr<UMaterialExpressionTextureSampleParameter2D>(Mat, -480, 340);
+			AOSample->ParameterName = TEXT("SurfaceAO");
+			AOSample->Group = TEXT("Textures");
+			AOSample->Texture = AOTex;
+			AOSample->SamplerType = UMaterialExpressionTextureBase::GetSamplerTypeForTexture(AOTex);
+			AOSample->Coordinates.Connect(0, UVMul);
+			EditorData->AmbientOcclusion.Connect(1, AOSample);
+		}
+
+		return CompileAndSaveMaterial(Mat, OutError);
+	}
+
+	bool UpgradePBRSidewalkOrPlazaMaterial(
+		const TCHAR* AssetObjectPath,
+		UTexture2D* AlbedoTex,
+		UTexture2D* NormalTex,
+		UTexture2D* AOTex,
+		UTexture2D* RoughnessTex,
+		const float TileWorldSizeCm,
+		const FLinearColor& TintColor,
+		const bool bAlsoSplineMesh,
+		FString& OutError)
+	{
+		UMaterial* Mat = LoadObject<UMaterial>(nullptr, AssetObjectPath);
+		if (!Mat)
+		{
+			OutError = FString::Printf(TEXT("未找到人行道/地基材质: %s"), AssetObjectPath);
+			return false;
+		}
+		return PopulatePBRSidewalkOrPlazaMaterial(
+			Mat, AlbedoTex, NormalTex, AOTex, RoughnessTex,
+			TileWorldSizeCm, TintColor, bAlsoSplineMesh, OutError);
+	}
+
+	bool UpgradeRealisticTurfMaterial(const TCHAR* AssetObjectPath, FString& OutError)
+	{
+		UMaterial* Mat = LoadObject<UMaterial>(nullptr, AssetObjectPath);
+		if (!Mat)
+		{
+			OutError = FString::Printf(TEXT("未找到草坪材质: %s"), AssetObjectPath);
+			return false;
+		}
+		ResetExistingMaterialGraph(Mat);
+		Mat->bUsedWithInstancedStaticMeshes = true;
+		Mat->bUsedWithStaticLighting = true;
+
+		auto* WorldPos = AddMatExpr<UMaterialExpressionWorldPosition>(Mat, -760, -80);
+		auto* WorldPosXY = AddMatExpr<UMaterialExpressionComponentMask>(Mat, -580, -80);
+		WorldPosXY->R = true;
+		WorldPosXY->G = true;
+		WorldPosXY->B = false;
+		WorldPosXY->A = false;
+		WorldPosXY->Input.Connect(0, WorldPos);
+
+		auto* Custom = AddMatExpr<UMaterialExpressionCustom>(Mat, -260, -80);
+		Custom->Description = TEXT("RealisticParkTurf");
+		Custom->OutputType = CMOT_Float3;
+		FCustomOutput& RoughOut = Custom->AdditionalOutputs.AddDefaulted_GetRef();
+		RoughOut.OutputName = TEXT("OutRoughness");
+		RoughOut.OutputType = CMOT_Float1;
+		RebuildCustomOutputsLocal(Custom);
+
+		FCustomInput& InXY = Custom->Inputs.AddDefaulted_GetRef();
+		InXY.InputName = TEXT("WorldXY");
+		InXY.Input.Connect(0, WorldPosXY);
+
+		Custom->Code = TEXT(
+			"float2 p1 = WorldXY * 0.012;\n"
+			"float2 p2 = WorldXY * 0.16;\n"
+			"float n1 = sin(p1.x) * cos(p1.y) * 0.5 + 0.5;\n"
+			"float2 ip = floor(p2); float2 fp = frac(p2); float2 up = fp * fp * (3.0 - 2.0 * fp);\n"
+			"float n2 = lerp(lerp(frac(sin(dot(ip + float2(0,0), float2(127.1, 311.7))) * 43758.5453), frac(sin(dot(ip + float2(1,0), float2(127.1, 311.7))) * 43758.5453), up.x),\n"
+			"                lerp(frac(sin(dot(ip + float2(0,1), float2(127.1, 311.7))) * 43758.5453), frac(sin(dot(ip + float2(1,1), float2(127.1, 311.7))) * 43758.5453), up.x), up.y);\n"
+			"float3 grassDark = float3(0.065, 0.105, 0.042);\n"
+			"float3 grassWarm = float3(0.115, 0.155, 0.062);\n"
+			"float3 col = lerp(grassDark, grassWarm, saturate(n1 * 0.45 + n2 * 0.55));\n"
+			"OutRoughness = lerp(0.92, 0.80, n2);\n"
+			"return col;"
+		);
+
+		UMaterialEditorOnlyData* EditorData = Mat->GetEditorOnlyData();
+		EditorData->BaseColor.Connect(0, Custom);
+		EditorData->Roughness.Connect(1, Custom);
+		return CompileAndSaveMaterial(Mat, OutError);
+	}
+
+	bool IntegrateCitySampleBuildingsAssets(const bool bInspectOnly, FString& OutError)
+	{
+		FAssetRegistryModule& ARM = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry"));
+
+		TSet<UMaterial*> CollectedBaseMaterials;
+		TSet<UTexture2D*> CollectedTextures;
+
+		auto CollectMaterialAndTextures = [&](UMaterialInterface* MatIface)
+		{
+			if (!MatIface) return;
+			if (UMaterial* BaseMat = MatIface->GetMaterial())
+			{
+				CollectedBaseMaterials.Add(BaseMat);
+			}
+			TArray<UTexture*> UsedTextures;
+			MatIface->GetUsedTextures(UsedTextures, EMaterialQualityLevel::Num, true, GMaxRHIFeatureLevel, true);
+			for (UTexture* Tex : UsedTextures)
+			{
+				if (UTexture2D* Tex2D = Cast<UTexture2D>(Tex))
+				{
+					CollectedTextures.Add(Tex2D);
+				}
+			}
+		};
+
+		const TCHAR* ScanDirs[] = {
+			TEXT("/Game/Building/SF/C"),
+			TEXT("/Game/Building/SF/D"),
+			TEXT("/Game/Building/NY/A"),
+			TEXT("/Game/Prop/CITY/Kit_BusStop"),
+			TEXT("/Game/Prop/Kit_roof_AC_Unit_B"),
+			TEXT("/Game/Prop/Kit_roof_door_stair_RR"),
+			TEXT("/Game/Prop/Kit_roof_border_RR"),
+			TEXT("/Game/Prop/Kit_roof_exhaust_RR"),
+			TEXT("/Game/Megascans/Surfaces/Dirty_Sidewalk_2x2_M_00"),
+			TEXT("/Game/Megascans/Surfaces/Rough_Concrete_Floor_2x2")
+		};
+
+		int32 MeshCount = 0;
+		for (const TCHAR* DirPath : ScanDirs)
+		{
+			TArray<FAssetData> Assets;
+			ARM.Get().GetAssetsByPath(FName(DirPath), Assets, true);
+			for (const FAssetData& AD : Assets)
+			{
+				const FName ClsName = AD.AssetClassPath.GetAssetName();
+				if (ClsName == FName(TEXT("StaticMesh")))
+				{
+					if (UStaticMesh* SM = Cast<UStaticMesh>(AD.GetAsset()))
+					{
+						++MeshCount;
+						const FBox Box = SM->GetBoundingBox();
+						const FVector Size = Box.GetSize();
+						const FVector AvgN = MeasureHorizontalFacadeNormal(SM);
+						TArray<FString> SlotInfo;
+						for (const FStaticMaterial& Slot : SM->GetStaticMaterials())
+						{
+							CollectMaterialAndTextures(Slot.MaterialInterface);
+							const UMaterial* BM = Slot.MaterialInterface ? Slot.MaterialInterface->GetMaterial() : nullptr;
+							SlotInfo.Add(FString::Printf(TEXT("%s[BM=%d]"),
+								Slot.MaterialInterface ? *Slot.MaterialInterface->GetName() : TEXT("NULL"),
+								BM ? static_cast<int32>(BM->BlendMode) : -1));
+						}
+						UE_LOG(LogRoadProceduralGen, Log,
+							TEXT("[BLDG MESH] %-38s | Size=(%6.1f,%6.1f,%6.1f) Min=(%6.1f,%6.1f,%6.1f) Max=(%6.1f,%6.1f,%6.1f) | HorizN=(%5.2f,%5.2f) | Nanite=%d | Mats=%d [%s]"),
+							*SM->GetName(),
+							Size.X, Size.Y, Size.Z,
+							Box.Min.X, Box.Min.Y, Box.Min.Z,
+							Box.Max.X, Box.Max.Y, Box.Max.Z,
+							AvgN.X, AvgN.Y,
+							SM->NaniteSettings.bEnabled ? 1 : 0,
+							SlotInfo.Num(),
+							*FString::Join(SlotInfo, TEXT(", ")));
+					}
+				}
+				else if (ClsName == FName(TEXT("Material")) || ClsName == FName(TEXT("MaterialInstanceConstant")))
+				{
+					CollectMaterialAndTextures(Cast<UMaterialInterface>(AD.GetAsset()));
+				}
+				else if (ClsName == FName(TEXT("Texture2D")))
+				{
+					if (UTexture2D* Tex2D = Cast<UTexture2D>(AD.GetAsset()))
+					{
+						CollectedTextures.Add(Tex2D);
+					}
+				}
+			}
+		}
+
+		// 同步扫描 Building 共享母材质与贴图目录，确保依赖链上的所有 BaseMaterial 与 >2K 贴图都被收敛
+		for (const TCHAR* SharedDir : { TEXT("/Game/Building/Material"), TEXT("/Game/Building/Texture"), TEXT("/Game/Prop/Material"), TEXT("/Game/Textures") })
+		{
+			TArray<FAssetData> Assets;
+			ARM.Get().GetAssetsByPath(FName(SharedDir), Assets, true);
+			for (const FAssetData& AD : Assets)
+			{
+				const FName ClsName = AD.AssetClassPath.GetAssetName();
+				if (ClsName == FName(TEXT("Material")))
+				{
+					if (UMaterial* BaseMat = Cast<UMaterial>(AD.GetAsset()))
+					{
+						CollectedBaseMaterials.Add(BaseMat);
+					}
+				}
+				else if (ClsName == FName(TEXT("Texture2D")))
+				{
+					if (UTexture2D* Tex2D = Cast<UTexture2D>(AD.GetAsset()))
+					{
+						CollectedTextures.Add(Tex2D);
+					}
+				}
+			}
+		}
+
+		// 打印原有对比基准网格尺寸与材质
+		for (const TCHAR* BaselinePath : {
+			TEXT("/Game/Blender2UE/StreetPropsAndFoliageKit/Meshes/SM_Prop_BusShelter.SM_Prop_BusShelter"),
+			TEXT("/Game/Blender2UE/DioramaBoxKit/Meshes/SM_Diorama_PlotPlaza_10x10.SM_Diorama_PlotPlaza_10x10"),
+			TEXT("/Game/Blender2UE/DioramaBoxKit/Meshes/SM_Diorama_PlotGrass_10x10.SM_Diorama_PlotGrass_10x10"),
+			TEXT("/Game/Blender2UE/RoadKit/Meshes/SM_Road_Sidewalk_1m.SM_Road_Sidewalk_1m")
+		})
+		{
+			if (UStaticMesh* BaseSM = LoadObject<UStaticMesh>(nullptr, BaselinePath))
+			{
+				const FBox Box = BaseSM->GetBoundingBox();
+				const FVector Size = Box.GetSize();
+				const FVector AvgN = MeasureHorizontalFacadeNormal(BaseSM);
+				UE_LOG(LogRoadProceduralGen, Log,
+					TEXT("[BASELINE] %-34s | Size=(%6.1f,%6.1f,%6.1f) Min=(%6.1f,%6.1f,%6.1f) Max=(%6.1f,%6.1f,%6.1f) | HorizN=(%5.2f,%5.2f)"),
+					*BaseSM->GetName(),
+					Size.X, Size.Y, Size.Z,
+					Box.Min.X, Box.Min.Y, Box.Min.Z,
+					Box.Max.X, Box.Max.Y, Box.Max.Z,
+					AvgN.X, AvgN.Y);
+			}
+		}
+
+		UE_LOG(LogRoadProceduralGen, Log,
+			TEXT("=== CitySample 建筑资产实测汇总：Meshes=%d | BaseMaterials=%d | Textures=%d ==="),
+			MeshCount, CollectedBaseMaterials.Num(), CollectedTextures.Num());
+
+		if (bInspectOnly)
+		{
+			return true;
+		}
+
+		// 1. 补齐所有底层材质的 ISM 渲染标志
+		int32 UpdatedMatCount = 0;
+		for (UMaterial* BaseMat : CollectedBaseMaterials)
+		{
+			if (!BaseMat || BaseMat->GetOutermost()->GetName().StartsWith(TEXT("/Engine/")))
+			{
+				continue;
+			}
+			if (!BaseMat->bUsedWithInstancedStaticMeshes || !BaseMat->bUsedWithStaticLighting)
+			{
+				BaseMat->Modify();
+				BaseMat->bUsedWithInstancedStaticMeshes = true;
+				BaseMat->bUsedWithStaticLighting = true;
+				FString SaveErr;
+				if (CompileAndSaveMaterial(BaseMat, SaveErr))
+				{
+					++UpdatedMatCount;
+				}
+				else
+				{
+					UE_LOG(LogRoadProceduralGen, Warning, TEXT("[BLDG MAT WARN] %s: %s"), *BaseMat->GetName(), *SaveErr);
+				}
+			}
+		}
+
+		// 2. 收敛超 2K 贴图 LODBias <= 2K，并关闭 Dirty_Sidewalk / Rough_Concrete 的 VT 保证 3/4 斜视角清晰度
+		int32 ConvergedTexCount = 0;
+		for (UTexture2D* Tex : CollectedTextures)
+		{
+			if (!Tex || Tex->GetOutermost()->GetName().StartsWith(TEXT("/Engine/")))
+			{
+				continue;
+			}
+			const int32 MaxDim = FMath::Max(Tex->Source.GetSizeX(), Tex->Source.GetSizeY());
+			int32 DesiredBias = 0;
+			int32 Dim = MaxDim;
+			while (Dim > 2048)
+			{
+				Dim >>= 1;
+				++DesiredBias;
+			}
+			const FString TexPath = Tex->GetPathName();
+			const bool bIsSurfaceTex = TexPath.Contains(TEXT("/Dirty_Sidewalk_2x2_M_00/"))
+				|| TexPath.Contains(TEXT("/Rough_Concrete_Floor_2x2/"));
+			const bool bNeedDisableVT = bIsSurfaceTex && Tex->VirtualTextureStreaming;
+			const bool bNeedBias = (DesiredBias > 0 && Tex->LODBias < DesiredBias);
+			if (bNeedBias || bNeedDisableVT)
+			{
+				Tex->Modify();
+				if (bNeedBias)
+				{
+					Tex->LODBias = DesiredBias;
+				}
+				if (bNeedDisableVT)
+				{
+					Tex->VirtualTextureStreaming = false;
+				}
+				Tex->PostEditChange();
+				Tex->MarkPackageDirty();
+				FString SaveErr;
+				if (SaveGeneratedPackage(Tex, SaveErr))
+				{
+					++ConvergedTexCount;
+				}
+			}
+		}
+
+		// 3. 升级人行道、退界广场、公园草坪与屋顶混凝土封板 PBR 材质
+		UTexture2D* SidewalkAlbedo = LoadObject<UTexture2D>(nullptr, TEXT("/Game/Megascans/Surfaces/Dirty_Sidewalk_2x2_M_00/ugxjcdpn_4K_Albedo_noEdge.ugxjcdpn_4K_Albedo_noEdge"));
+		UTexture2D* SidewalkNormal = LoadObject<UTexture2D>(nullptr, TEXT("/Game/Megascans/Surfaces/Dirty_Sidewalk_2x2_M_00/ugxjcdpn_4K_Normal.ugxjcdpn_4K_Normal"));
+		UTexture2D* SidewalkAO = LoadObject<UTexture2D>(nullptr, TEXT("/Game/Megascans/Surfaces/Dirty_Sidewalk_2x2_M_00/ugxjcdpn_4K_AO.ugxjcdpn_4K_AO"));
+		UTexture2D* SidewalkRough = LoadObject<UTexture2D>(nullptr, TEXT("/Game/Megascans/Surfaces/Dirty_Sidewalk_2x2_M_00/ugxjcdpn_4K_Roughness.ugxjcdpn_4K_Roughness"));
+		UTexture2D* RoofConcreteC = LoadObject<UTexture2D>(nullptr, TEXT("/Game/Megascans/Surfaces/Rough_Concrete_Floor_2x2/Rough_Concrete_Floor_2x2_C.Rough_Concrete_Floor_2x2_C"));
+		UTexture2D* RoofConcreteN = LoadObject<UTexture2D>(nullptr, TEXT("/Game/Megascans/Surfaces/Rough_Concrete_Floor_2x2/Rough_Concrete_Floor_2x2_N.Rough_Concrete_Floor_2x2_N"));
+
+		if (SidewalkAlbedo && SidewalkNormal)
+		{
+			FString MatErr;
+			UpgradePBRSidewalkOrPlazaMaterial(
+				TEXT("/Game/Blender2UE/RoadKit/Meshes/M_Road_Sidewalk_Concrete.M_Road_Sidewalk_Concrete"),
+				SidewalkAlbedo, SidewalkNormal, SidewalkAO, SidewalkRough,
+				220.0f, FLinearColor(1.08f, 1.07f, 1.05f), true, MatErr);
+			UpgradePBRSidewalkOrPlazaMaterial(
+				TEXT("/Game/Blender2UE/RoadExtendedKit/Meshes/M_Road_Sidewalk_Concrete.M_Road_Sidewalk_Concrete"),
+				SidewalkAlbedo, SidewalkNormal, SidewalkAO, SidewalkRough,
+				220.0f, FLinearColor(1.08f, 1.07f, 1.05f), true, MatErr);
+			UpgradePBRSidewalkOrPlazaMaterial(
+				TEXT("/Game/Blender2UE/DioramaBoxKit/Meshes/M_Diorama_PlazaStone.M_Diorama_PlazaStone"),
+				SidewalkAlbedo, SidewalkNormal, SidewalkAO, SidewalkRough,
+				260.0f, FLinearColor(0.95f, 0.94f, 0.92f), false, MatErr);
+		}
+		{
+			FString TurfErr;
+			UpgradeRealisticTurfMaterial(TEXT("/Game/Blender2UE/DioramaBoxKit/Meshes/M_Diorama_TurfTop.M_Diorama_TurfTop"), TurfErr);
+		}
+
+		UMaterial* RoofConcreteMat = nullptr;
+		if (RoofConcreteC && RoofConcreteN)
+		{
+			RoofConcreteMat = CreateOrResetMaterialAsset(RoadProceduralMatPath, TEXT("M_Road_Roof_Concrete"));
+			FString RoofErr;
+			if (!PopulatePBRSidewalkOrPlazaMaterial(
+				RoofConcreteMat,
+				RoofConcreteC, RoofConcreteN, nullptr, nullptr,
+				240.0f, FLinearColor(0.72f, 0.71f, 0.70f), false, RoofErr))
+			{
+				UE_LOG(LogRoadProceduralGen, Warning, TEXT("[ROOF MAT WARN] %s"), *RoofErr);
+			}
+		}
+
+		// 3b. 生成独立屋顶混凝土封板 StaticMesh（克隆 PlotPlaza 几何但绑定 M_Road_Roof_Concrete，避免与地面广场 ISM 冲突）
+		auto LoadMeshOpt = [](const TCHAR* Path) -> UStaticMesh*
+		{
+			return LoadObject<UStaticMesh>(nullptr, Path);
+		};
+
+		UStaticMesh* RoofSlabMesh = nullptr;
+		if (UStaticMesh* SrcPlazaMesh = LoadMeshOpt(TEXT("/Game/Blender2UE/DioramaBoxKit/Meshes/SM_Diorama_PlotPlaza_10x10.SM_Diorama_PlotPlaza_10x10")))
+		{
+			const FString RoofSlabPkgPath = FString::Printf(TEXT("%s/SM_Road_RoofSlab_10x10"), RoadProceduralBasePath);
+			UPackage* RoofPkg = CreatePackage(*RoofSlabPkgPath);
+			RoofPkg->FullyLoad();
+			RoofSlabMesh = DuplicateObject<UStaticMesh>(SrcPlazaMesh, RoofPkg, TEXT("SM_Road_RoofSlab_10x10"));
+			if (RoofSlabMesh)
+			{
+				RoofSlabMesh->SetFlags(RF_Public | RF_Standalone);
+				if (RoofConcreteMat)
+				{
+					TArray<FStaticMaterial>& RoofMats = RoofSlabMesh->GetStaticMaterials();
+					if (RoofMats.Num() > 0)
+					{
+						RoofMats[0].MaterialInterface = RoofConcreteMat;
+					}
+					else
+					{
+						RoofMats.Add(FStaticMaterial(RoofConcreteMat));
+					}
+				}
+				RoofSlabMesh->PostEditChange();
+				RoofSlabMesh->MarkPackageDirty();
+				FAssetRegistryModule::AssetCreated(RoofSlabMesh);
+				FString SlabErr;
+				if (!SaveGeneratedPackage(RoofSlabMesh, SlabErr))
+				{
+					UE_LOG(LogRoadProceduralGen, Warning, TEXT("[ROOF SLAB WARN] %s"), *SlabErr);
+				}
+			}
+		}
+
+		// 4. 按实测精确尺寸绑定 3 套写实建筑套件、写实公交站亭与屋顶设备至 DA_RoadProceduralStyle_CN
+		const FString DAPath = FString::Printf(TEXT("%s/DA_RoadProceduralStyle_CN.DA_RoadProceduralStyle_CN"), RoadProceduralBasePath);
+		URoadProceduralStyleDataAsset* StyleDA = LoadObject<URoadProceduralStyleDataAsset>(nullptr, *DAPath);
+		if (!StyleDA)
+		{
+			OutError = FString::Printf(TEXT("无法加载 DA_RoadProceduralStyle_CN: %s"), *DAPath);
+			return false;
+		}
+
+		// Suite 1: SF_C (旧金山暖米色石灰岩立面 — 实测 Wall 150cm, CornerEx 200x200cm, L1=500 L2=400 L3=400, +X朝外, -Y延展)
+		FModularRealisticBuildingKit KitSFC;
+		KitSFC.KitName = TEXT("CitySample_SF_C");
+		KitSFC.BayWidthCm = 150.0f;
+		KitSFC.CornerArmXCm = 200.0f;
+		KitSFC.CornerArmYCm = 200.0f;
+		KitSFC.L1HeightCm = 500.0f;
+		KitSFC.L2HeightCm = 400.0f;
+		KitSFC.L3HeightCm = 400.0f;
+		KitSFC.KitScale = 0.72f;
+		KitSFC.bL3IsParapetCrown = false;
+		KitSFC.MinBaysW = 5;
+		KitSFC.MaxBaysW = 7;
+		KitSFC.MinBaysD = 3;
+		KitSFC.MaxBaysD = 4;
+		KitSFC.MinFloors = 2;
+		KitSFC.MaxFloors = 3;
+		if (UStaticMesh* M = LoadMeshOpt(TEXT("/Game/Building/SF/C/Kit_Bldg_SFC_L1_A/Mesh/SM_BLDG_SFC_L1_A1_Wall_01_N1.SM_BLDG_SFC_L1_A1_Wall_01_N1"))) KitSFC.L1_Walls.Add(M);
+		if (UStaticMesh* M = LoadMeshOpt(TEXT("/Game/Building/SF/C/Kit_Bldg_SFC_L1_A/Mesh/SM_BLDG_SFC_L1_A1_Wall_02_N1.SM_BLDG_SFC_L1_A1_Wall_02_N1")))
+		{
+			KitSFC.L1_Walls.Add(M);
+			KitSFC.L1_Entrances.Add(M);
+		}
+		KitSFC.L1_CornerEx = LoadMeshOpt(TEXT("/Game/Building/SF/C/Kit_Bldg_SFC_L1_A/Mesh/SM_BLDG_SFC_L1_A1_CornerEx_01_N1.SM_BLDG_SFC_L1_A1_CornerEx_01_N1"));
+		if (UStaticMesh* M = LoadMeshOpt(TEXT("/Game/Building/SF/C/Kit_Bldg_SFC_L2_A/Mesh/SM_BLDG_SFC_L2_A1_Wall_01_N1.SM_BLDG_SFC_L2_A1_Wall_01_N1"))) KitSFC.L2_Walls.Add(M);
+		KitSFC.L2_CornerEx = LoadMeshOpt(TEXT("/Game/Building/SF/C/Kit_Bldg_SFC_L2_A/Mesh/SM_BLDG_SFC_L2_A1_CornerEx_01_N1.SM_BLDG_SFC_L2_A1_CornerEx_01_N1"));
+		if (UStaticMesh* M = LoadMeshOpt(TEXT("/Game/Building/SF/C/Kit_Bldg_SFC_L3_A/Mesh/SM_BLDG_SFC_L3_A1_Wall_01_N1.SM_BLDG_SFC_L3_A1_Wall_01_N1"))) KitSFC.L3_Walls.Add(M);
+		KitSFC.L3_CornerEx = LoadMeshOpt(TEXT("/Game/Building/SF/C/Kit_Bldg_SFC_L3_A/Mesh/SM_BLDG_SFC_L3_A1_CornerEx_01_N1.SM_BLDG_SFC_L3_A1_CornerEx_01_N1"));
+
+		// Suite 2: SF_D (旧金山明快白石材+棕金属框 — 实测 Wall 545cm, CornerEx ArmX=545 ArmY=450, L1=550 L2=500 L3女儿墙=172; 剔除含WorldGrid的L01_Wall_02)
+		FModularRealisticBuildingKit KitSFD;
+		KitSFD.KitName = TEXT("CitySample_SF_D");
+		KitSFD.BayWidthCm = 545.0f;
+		KitSFD.CornerArmXCm = 545.0f;
+		KitSFD.CornerArmYCm = 450.0f;
+		KitSFD.L1HeightCm = 550.0f;
+		KitSFD.L2HeightCm = 500.0f;
+		KitSFD.L3HeightCm = 172.0f;
+		KitSFD.KitScale = 0.62f;
+		KitSFD.bL3IsParapetCrown = true;
+		KitSFD.MinBaysW = 1;
+		KitSFD.MaxBaysW = 1;
+		KitSFD.MinBaysD = 0;
+		KitSFD.MaxBaysD = 0;
+		KitSFD.MinFloors = 2;
+		KitSFD.MaxFloors = 2;
+		if (UStaticMesh* M = LoadMeshOpt(TEXT("/Game/Building/SF/D/Kit_Bldg_SFD_L1_A/Mesh/SM_BLDG_SFD_L01_A_Wall_01_N1.SM_BLDG_SFD_L01_A_Wall_01_N1"))) KitSFD.L1_Walls.Add(M);
+		if (UStaticMesh* M = LoadMeshOpt(TEXT("/Game/Building/SF/D/Kit_Bldg_SFD_L1_A/Mesh/SM_BLDG_SFD_L01_A_Entrance_01_N1.SM_BLDG_SFD_L01_A_Entrance_01_N1"))) KitSFD.L1_Entrances.Add(M);
+		KitSFD.L1_CornerEx = LoadMeshOpt(TEXT("/Game/Building/SF/D/Kit_Bldg_SFD_L1_A/Mesh/SM_BLDG_SFD_L01_A_CornerEx_N1.SM_BLDG_SFD_L01_A_CornerEx_N1"));
+		if (UStaticMesh* M = LoadMeshOpt(TEXT("/Game/Building/SF/D/Kit_Bldg_SFD_L2_A/Mesh/SM_BLDG_SFD_L02_A_Wall_01_N1.SM_BLDG_SFD_L02_A_Wall_01_N1"))) KitSFD.L2_Walls.Add(M);
+		if (UStaticMesh* M = LoadMeshOpt(TEXT("/Game/Building/SF/D/Kit_Bldg_SFD_L2_A/Mesh/SM_BLDG_SFD_L02_A_Wall_02_N1.SM_BLDG_SFD_L02_A_Wall_02_N1"))) KitSFD.L2_Walls.Add(M);
+		KitSFD.L2_CornerEx = LoadMeshOpt(TEXT("/Game/Building/SF/D/Kit_Bldg_SFD_L2_A/Mesh/SM_BLDG_SFD_L02_A_CornerEx_N1.SM_BLDG_SFD_L02_A_CornerEx_N1"));
+		if (UStaticMesh* M = LoadMeshOpt(TEXT("/Game/Building/SF/D/Kit_Bldg_SFD_L3_A/Mesh/SM_BLDG_SFD_L03_A_Wall_09_N1.SM_BLDG_SFD_L03_A_Wall_09_N1"))) KitSFD.L3_Walls.Add(M);
+		KitSFD.L3_CornerEx = LoadMeshOpt(TEXT("/Game/Building/SF/D/Kit_Bldg_SFD_L3_A/Mesh/SM_BLDG_SFD_L03_A_CornerEx_N1.SM_BLDG_SFD_L03_A_CornerEx_N1"));
+
+		// Suite 3: NY_A (纽约砖墙+红金属底商 — 实测 Wall 175cm, CornerEx 50x50cm, L1=475 L2=325 L3=325带檐口; 仅用等宽175cm且MinZ=0构件)
+		FModularRealisticBuildingKit KitNYA;
+		KitNYA.KitName = TEXT("CitySample_NY_A");
+		KitNYA.BayWidthCm = 175.0f;
+		KitNYA.CornerArmXCm = 50.0f;
+		KitNYA.CornerArmYCm = 50.0f;
+		KitNYA.L1HeightCm = 475.0f;
+		KitNYA.L2HeightCm = 325.0f;
+		KitNYA.L3HeightCm = 325.0f;
+		KitNYA.KitScale = 0.80f;
+		KitNYA.bL3IsParapetCrown = false;
+		KitNYA.MinBaysW = 5;
+		KitNYA.MaxBaysW = 7;
+		KitNYA.MinBaysD = 4;
+		KitNYA.MaxBaysD = 5;
+		KitNYA.MinFloors = 2;
+		KitNYA.MaxFloors = 3;
+		if (UStaticMesh* M = LoadMeshOpt(TEXT("/Game/Building/NY/A/Kit_Bldg_NYA_L1_A/Mesh/SM_BLDG_NYA_L1_A_Wall_02_N1.SM_BLDG_NYA_L1_A_Wall_02_N1")))
+		{
+			KitNYA.L1_Walls.Add(M);
+			KitNYA.L1_Entrances.Add(M);
+		}
+		KitNYA.L1_CornerEx = LoadMeshOpt(TEXT("/Game/Building/NY/A/Kit_Bldg_NYA_L1_A/Mesh/SM_BLDG_NYA_L1_A_CornerEx_01_N1.SM_BLDG_NYA_L1_A_CornerEx_01_N1"));
+		if (UStaticMesh* M = LoadMeshOpt(TEXT("/Game/Building/NY/A/Kit_Bldg_NYA_L2_A/Mesh/SM_BLDG_NYA_L2_A_Wall_01_N1.SM_BLDG_NYA_L2_A_Wall_01_N1"))) KitNYA.L2_Walls.Add(M);
+		if (UStaticMesh* M = LoadMeshOpt(TEXT("/Game/Building/NY/A/Kit_Bldg_NYA_L2_A/Mesh/SM_BLDG_NYA_L2_A_Wall_02_N1.SM_BLDG_NYA_L2_A_Wall_02_N1"))) KitNYA.L2_Walls.Add(M);
+		KitNYA.L2_CornerEx = LoadMeshOpt(TEXT("/Game/Building/NY/A/Kit_Bldg_NYA_L2_A/Mesh/SM_BLDG_NYA_L2_A_CornerEx_01_N1.SM_BLDG_NYA_L2_A_CornerEx_01_N1"));
+		if (UStaticMesh* M = LoadMeshOpt(TEXT("/Game/Building/NY/A/Kit_Bldg_NYA_L3_A/Mesh/SM_BLDG_NYA_L3_A_Wall_01_N1.SM_BLDG_NYA_L3_A_Wall_01_N1"))) KitNYA.L3_Walls.Add(M);
+		if (UStaticMesh* M = LoadMeshOpt(TEXT("/Game/Building/NY/A/Kit_Bldg_NYA_L3_A/Mesh/SM_BLDG_NYA_L3_A_Wall_02_N1.SM_BLDG_NYA_L3_A_Wall_02_N1"))) KitNYA.L3_Walls.Add(M);
+		KitNYA.L3_CornerEx = LoadMeshOpt(TEXT("/Game/Building/NY/A/Kit_Bldg_NYA_L3_A/Mesh/SM_BLDG_NYA_L3_A_CornerEx_01_N1.SM_BLDG_NYA_L3_A_CornerEx_01_N1"));
+
+		StyleDA->Modify();
+		StyleDA->RoadsideDistrict.bPreferRealisticCitySampleBuildings = true;
+		StyleDA->RoadsideDistrict.RealisticResidentialKits.Reset();
+		if (KitSFC.IsValidKit()) StyleDA->RoadsideDistrict.RealisticResidentialKits.Add(KitSFC);
+		if (KitSFD.IsValidKit()) StyleDA->RoadsideDistrict.RealisticResidentialKits.Add(KitSFD);
+
+		StyleDA->RoadsideDistrict.RealisticCommercialKits.Reset();
+		if (KitNYA.IsValidKit()) StyleDA->RoadsideDistrict.RealisticCommercialKits.Add(KitNYA);
+		if (KitSFC.IsValidKit()) StyleDA->RoadsideDistrict.RealisticCommercialKits.Add(KitSFC);
+
+		StyleDA->RoadsideDistrict.RealisticIndustrialKits.Reset();
+		if (KitNYA.IsValidKit())
+		{
+			FModularRealisticBuildingKit KitInd = KitNYA;
+			KitInd.KitName = TEXT("CitySample_NY_A_Industrial");
+			KitInd.MinFloors = 1;
+			KitInd.MaxFloors = 2;
+			StyleDA->RoadsideDistrict.RealisticIndustrialKits.Add(KitInd);
+		}
+
+		if (UStaticMesh* CSBusStop = LoadMeshOpt(TEXT("/Game/Prop/CITY/Kit_BusStop/Mesh/SM_CTY_BusStop_A01_N1.SM_CTY_BusStop_A01_N1")))
+		{
+			StyleDA->RoadsideDistrict.Prop_BusShelter = CSBusStop;
+		}
+		StyleDA->RoadsideDistrict.Roof_FlatCapSlab = RoofSlabMesh;
+		StyleDA->RoadsideDistrict.RoofConcreteMaterial = RoofConcreteMat;
+		StyleDA->RoadsideDistrict.Roof_ACUnit = LoadMeshOpt(TEXT("/Game/Prop/Kit_roof_AC_Unit_B/Mesh/SM_roof_AC_Unit_B_01_N1.SM_roof_AC_Unit_B_01_N1"));
+		StyleDA->RoadsideDistrict.Roof_DoorStair = LoadMeshOpt(TEXT("/Game/Prop/Kit_roof_door_stair_RR/Mesh/SM_roof_door_stair_N1.SM_roof_door_stair_N1"));
+		StyleDA->RoadsideDistrict.Roof_Exhaust = LoadMeshOpt(TEXT("/Game/Prop/Kit_roof_exhaust_RR/Mesh/SM_roof_exhaust_a_N1.SM_roof_exhaust_a_N1"));
+		StyleDA->RoadsideDistrict.Roof_Border = LoadMeshOpt(TEXT("/Game/Prop/Kit_roof_border_RR/Mesh/SM_roof_border_N1.SM_roof_border_N1"));
+
+		StyleDA->PostEditChange();
+		StyleDA->MarkPackageDirty();
+		if (!SaveGeneratedPackage(StyleDA, OutError))
+		{
+			return false;
+		}
+
+		UE_LOG(LogRoadProceduralGen, Log,
+			TEXT("=== IntegrateCitySampleBuildings 完成：ResKits=%d ComKits=%d IndKits=%d | BusStop=%s | ISM材质更新=%d | >2K贴图收敛=%d ==="),
+			StyleDA->RoadsideDistrict.RealisticResidentialKits.Num(),
+			StyleDA->RoadsideDistrict.RealisticCommercialKits.Num(),
+			StyleDA->RoadsideDistrict.RealisticIndustrialKits.Num(),
+			StyleDA->RoadsideDistrict.Prop_BusShelter ? *StyleDA->RoadsideDistrict.Prop_BusShelter->GetName() : TEXT("NULL"),
+			UpdatedMatCount,
+			ConvergedTexCount);
+		return true;
+	}
 }
 
 int32 URoadProceduralAssetsBuilderCommandlet::Main(const FString& Params)
@@ -1530,6 +2779,35 @@ int32 URoadProceduralAssetsBuilderCommandlet::Main(const FString& Params)
 	UE_LOG(LogRoadProceduralGen, Log, TEXT("=== Phase 0: 开始生成程序化道路材质与默认样式 DataAsset ==="));
 
 	FString BuildErr;
+	if (Params.Contains(TEXT("IntegrateCitySampleBuildings")) || FParse::Param(FCommandLine::Get(), TEXT("IntegrateCitySampleBuildings")))
+	{
+		const bool bInspectOnly = Params.Contains(TEXT("InspectOnly")) || FParse::Param(FCommandLine::Get(), TEXT("InspectOnly"));
+		if (!IntegrateCitySampleBuildingsAssets(bInspectOnly, BuildErr))
+		{
+			UE_LOG(LogRoadProceduralGen, Error, TEXT("CitySample 写实建筑与街区资产接入失败: %s"), *BuildErr);
+			return 1;
+		}
+		return 0;
+	}
+	if (Params.Contains(TEXT("UpgradeRoadAsphaltAndStreetLamp")) || FParse::Param(FCommandLine::Get(), TEXT("UpgradeRoadAsphaltAndStreetLamp")))
+	{
+		if (!UpgradeRoadAsphaltAndStreetLamp(BuildErr))
+		{
+			UE_LOG(LogRoadProceduralGen, Error, TEXT("沥青材质与路灯模型升级失败: %s"), *BuildErr);
+			return 1;
+		}
+		return 0;
+	}
+	if (Params.Contains(TEXT("IntegrateCitySampleTierA")) || FParse::Param(FCommandLine::Get(), TEXT("IntegrateCitySampleTierA")))
+	{
+		const bool bInspectOnly = Params.Contains(TEXT("InspectOnly")) || FParse::Param(FCommandLine::Get(), TEXT("InspectOnly"));
+		if (!IntegrateCitySampleTierAAssets(bInspectOnly, BuildErr))
+		{
+			UE_LOG(LogRoadProceduralGen, Error, TEXT("CitySample A 级资产接入失败: %s"), *BuildErr);
+			return 1;
+		}
+		return 0;
+	}
 	if (Params.Contains(TEXT("OnlySignalLensMaterials")) || FParse::Param(FCommandLine::Get(), TEXT("OnlySignalLensMaterials")))
 	{
 		if (!UpgradeAllTrafficSignalLensMaterials(BuildErr))
@@ -1813,12 +3091,46 @@ int32 URoadProceduralAssetsBuilderCommandlet::Main(const FString& Params)
 	StyleDA->RoadsideDistrict.Plot_Grass_10x10 = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/DioramaBoxKit/Meshes/SM_Diorama_PlotGrass_10x10.SM_Diorama_PlotGrass_10x10"), Errors);
 	StyleDA->RoadsideDistrict.Plot_Plaza_10x10 = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/DioramaBoxKit/Meshes/SM_Diorama_PlotPlaza_10x10.SM_Diorama_PlotPlaza_10x10"), Errors);
 
-	StyleDA->RoadsideDistrict.Prop_StreetLamp_Single = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/StreetPropsAndFoliageKit/Meshes/SM_Prop_StreetLamp_Single.SM_Prop_StreetLamp_Single"), Errors);
+	if (UStaticMesh* CSLamp = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Prop/Kit_StreetLamp_D/Mesh/SM_StreetLamp_D.SM_StreetLamp_D")))
+	{
+		StyleDA->RoadsideDistrict.Prop_StreetLamp_Single = CSLamp;
+	}
+	else if (UStaticMesh* CSLampC = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Prop/Kit_StreetLamp_C/Mesh/streetLampC.streetLampC")))
+	{
+		StyleDA->RoadsideDistrict.Prop_StreetLamp_Single = CSLampC;
+	}
+	else
+	{
+		StyleDA->RoadsideDistrict.Prop_StreetLamp_Single = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/StreetPropsAndFoliageKit/Meshes/SM_Prop_StreetLamp_Single.SM_Prop_StreetLamp_Single"), Errors);
+	}
 	StyleDA->RoadsideDistrict.Prop_BusShelter = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/StreetPropsAndFoliageKit/Meshes/SM_Prop_BusShelter.SM_Prop_BusShelter"), Errors);
-	StyleDA->RoadsideDistrict.Prop_Bench = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/StreetPropsAndFoliageKit/Meshes/SM_Prop_Bench.SM_Prop_Bench"), Errors);
-	StyleDA->RoadsideDistrict.Prop_TrashBin = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/StreetPropsAndFoliageKit/Meshes/SM_Prop_TrashBin.SM_Prop_TrashBin"), Errors);
+	if (UStaticMesh* CSBench = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Prop/Kit_bench_RR/mesh/SM_street_bench.SM_street_bench")))
+	{
+		StyleDA->RoadsideDistrict.Prop_Bench = CSBench;
+	}
+	else
+	{
+		StyleDA->RoadsideDistrict.Prop_Bench = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/StreetPropsAndFoliageKit/Meshes/SM_Prop_Bench.SM_Prop_Bench"), Errors);
+	}
+	if (UStaticMesh* CSTrash = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Prop/Kit_Trashcan_A/Mesh/SM_Trashcan_A_01.SM_Trashcan_A_01")))
+	{
+		StyleDA->RoadsideDistrict.Prop_TrashBin = CSTrash;
+	}
+	else
+	{
+		StyleDA->RoadsideDistrict.Prop_TrashBin = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/StreetPropsAndFoliageKit/Meshes/SM_Prop_TrashBin.SM_Prop_TrashBin"), Errors);
+	}
 	StyleDA->RoadsideDistrict.Prop_FireHydrant = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/StreetPropsAndFoliageKit/Meshes/SM_Prop_FireHydrant.SM_Prop_FireHydrant"), Errors);
-	StyleDA->RoadsideDistrict.Foliage_StreetTree_Round = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/StreetPropsAndFoliageKit/Meshes/SM_Foliage_StreetTree_Round.SM_Foliage_StreetTree_Round"), Errors);
+	StyleDA->RoadsideDistrict.Prop_TreeBase = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Prop/Kit_TreeBase_A/Mesh/SM_TreeBase_SquareGrill_A.SM_TreeBase_SquareGrill_A"));
+	if (UStaticMesh* CSMaple = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Prop/Kit_Tree_Maple_Sugar/Mesh/Tree_Maple_A.Tree_Maple_A")))
+	{
+		StyleDA->RoadsideDistrict.Foliage_StreetTree_Round = CSMaple;
+	}
+	else
+	{
+		StyleDA->RoadsideDistrict.Foliage_StreetTree_Round = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/StreetPropsAndFoliageKit/Meshes/SM_Foliage_StreetTree_Round.SM_Foliage_StreetTree_Round"), Errors);
+	}
+	StyleDA->RoadsideDistrict.Foliage_StreetTree_Secondary = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Prop/Kit_Tree_Alder/Mesh/Tree_Alder_A.Tree_Alder_A"));
 	StyleDA->RoadsideDistrict.Foliage_PalmTree_WestCoast = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/StreetPropsAndFoliageKit/Meshes/SM_Foliage_PalmTree_WestCoast.SM_Foliage_PalmTree_WestCoast"), Errors);
 	StyleDA->RoadsideDistrict.Foliage_Hedge_2m = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/StreetPropsAndFoliageKit/Meshes/SM_Foliage_Hedge_2m.SM_Foliage_Hedge_2m"), Errors);
 	StyleDA->RoadsideDistrict.Foliage_PlanterBush = LoadRequiredAsset<UStaticMesh>(TEXT("/Game/Blender2UE/StreetPropsAndFoliageKit/Meshes/SM_Foliage_PlanterBush.SM_Foliage_PlanterBush"), Errors);

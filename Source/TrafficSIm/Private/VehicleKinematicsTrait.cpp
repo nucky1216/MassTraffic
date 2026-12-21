@@ -3,6 +3,7 @@
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "HAL/PlatformCrt.h"
+#include "IntersectionConflictSolver.h"
 #include "MassEntityManager.h"
 #include "MassEntityTemplateRegistry.h"
 #include "MassEntityUtils.h"
@@ -48,6 +49,12 @@ namespace
 		{
 			Hash = HashCombine(Hash, GetTypeHash(Part.PartName));
 			Hash = HashCombine(Hash, PointerHash(Part.PartMesh.Get()));
+		}
+		Hash = HashCombine(Hash, GetTypeHash(Rig.CollisionBoundingRadiusCm));
+		Hash = HashCombine(Hash, GetTypeHash(Rig.CollisionHull2D.Num()));
+		for (const FVector2D& Pt : Rig.CollisionHull2D)
+		{
+			Hash = HashCombine(Hash, GetTypeHash(Pt));
 		}
 		return Hash;
 	}
@@ -274,7 +281,7 @@ void UVehicleKinematicsTrait::BuildTemplate(FMassEntityTemplateBuildContext& Bui
 	}
 	Frag.WheelStaticMeshDescIndex = RegisteredWheelDescIndex;
 
-	if (!WheelMounts.IsEmpty() || IsValid(CrashProfile.DestructibleMesh) || IsValid(CrashProfile.FallbackStaticMesh))
+	if (!WheelMounts.IsEmpty() || !CollisionHull2D.IsEmpty() || IsValid(CrashProfile.DestructibleMesh) || IsValid(CrashProfile.FallbackStaticMesh))
 	{
 		FMassEntityManager& EntityManager = UE::Mass::Utils::GetEntityManagerChecked(World);
 		FVehicleWheelRigSharedFragment Rig;
@@ -287,6 +294,10 @@ void UVehicleKinematicsTrait::BuildTemplate(FMassEntityTemplateBuildContext& Bui
 		Rig.bCastWheelShadows = bCastWheelShadows;
 		Rig.bEnableBodySuspension = bEnableBodySuspension;
 		Rig.CrashProfile = CrashProfile;
+		Rig.CollisionHull2D = CollisionHull2D;
+		Rig.CollisionBoundingRadiusCm = (CollisionBoundingRadiusCm > 10.0f)
+			? CollisionBoundingRadiusCm
+			: FIntersectionConflictSolver::ComputeHullBoundingRadius2D(CollisionHull2D);
 
 		const uint32 RigHash = ComputeWheelRigHash(Rig);
 		const FConstSharedStruct SharedRig = EntityManager.GetOrCreateConstSharedFragmentByHash(RigHash, Rig);

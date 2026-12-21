@@ -2,8 +2,10 @@
 
 #include "CoreMinimal.h"
 #include "Engine/DataAsset.h"
+#include "IntersectionConflictTypes.h"
 #include "MassSpawnerTypes.h"
 #include "TrafficCrashVehicleTypes.h"
+#include "TrafficStagingTypes.h"
 #include "TrafficTypes.h"
 #include "ZoneGraphTypes.h"
 #include "TrafficSimulationConfig.generated.h"
@@ -72,6 +74,30 @@ struct TRAFFICSIM_API FManagedVehicleSpawnSpec
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Spawn", meta = (DisplayName = "指定车辆ID"))
 	FName VehID = NAME_None;
+
+	/** 关联确定性 OD 排班编号（INDEX_NONE 表示自由沙盒车辆） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|OD", meta = (DisplayName = "排班运行编号"))
+	int32 VehicleRunId = INDEX_NONE;
+
+	/** 是否为本关专属主角通勤车 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Hero", meta = (DisplayName = "是否主角通勤车"))
+	bool bIsPlayerHeroVehicle = false;
+
+	/** 起点红框出入口索引（INDEX_NONE 表示无固定 OD） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|OD", meta = (DisplayName = "起点出入口索引"))
+	int32 OriginGateIndex = INDEX_NONE;
+
+	/** 目标红框出口索引（INDEX_NONE 表示无固定 OD） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|OD", meta = (DisplayName = "目标出口索引"))
+	int32 TargetGateIndex = INDEX_NONE;
+
+	/** 初始前瞻期望转向掩码（EZoneLaneTurnFlags 位组合，0 表示不限） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|OD", meta = (DisplayName = "期望转向掩码"))
+	int32 DesiredTurnMask = 0;
+
+	/** 确定性车漆色阶 [0.05..0.95]（与编辑态预置车 100% 一致） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Visual", meta = (DisplayName = "固定车漆色阶"))
+	float PaintRandomFraction = 0.5f;
 };
 
 /**
@@ -86,6 +112,18 @@ public:
 	/** 车型与生成权重列表（引用 DA_MassTraffic_* 等 MassEntityConfigAsset） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Vehicles", meta = (DisplayName = "车型配置列表"))
 	TArray<FMassSpawnedEntityType> VehicleTypes;
+
+	/** 车型面向发车台与队列面板的可选展示元数据（按 EntityConfig 优先匹配，缺省按数组下标回退） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Staging", meta = (DisplayName = "车型展示元数据表"))
+	TArray<FTrafficVehicleDisplayMeta> VehicleDisplayMetas;
+
+	/** 运行态 3D 发车台行为模式（默认实时滚动展示接下来待发车辆） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Staging", meta = (DisplayName = "运行态发车台模式"))
+	EStagingDockRuntimeMode StagingDockRuntimeMode = EStagingDockRuntimeMode::LiveDispatchQueue;
+
+	/** 每座 3D 发车台最多同屏展示的排队车辆槽位数 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Staging", meta = (DisplayName = "发车台单口最大可视车位", ClampMin = "1", ClampMax = "12"))
+	int32 MaxVisibleStagingSlotsPerGate = 5;
 
 	/** 是否自动读取车型 Visualization 静态网格体（经 TransformOffset 变换后）的 X 方向包围盒覆盖车长（无模型时回退手填 VehicleLength） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Vehicles", meta = (DisplayName = "按模型包围盒自动校准车长"))
@@ -131,11 +169,15 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Behavior", meta = (DisplayName = "启用交叉口冲突礼让"))
 	bool bEnableIntersectionConflictYield = true;
 
-	/** 是否启用路口内 2D OBB 碰撞事故检测（冲突相位导致两车重叠时触发锁停与事故上报） */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Behavior", meta = (DisplayName = "启用路口碰撞事故检测"))
+	/** 是否启用路口内 2D 碰撞事故检测总开关（设为 false 时强制关闭，0 开销） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Collision", meta = (DisplayName = "启用路口碰撞事故检测"))
 	bool bEnableIntersectionCollisionDetection = true;
 
-	/** 车辆碰撞破坏严重程度配置（控制凹陷深度、引擎盖卷曲、脱件速度阈值与物理弹开冲量） */
+	/** 路口逻辑碰撞检测按需开关模式（推荐 AutoOnConflict：无冲突合法相位路口 0 开销早退；仅冲突/无信号路口开启精判） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Collision", meta = (DisplayName = "路口碰撞检测按需模式", EditCondition = "bEnableIntersectionCollisionDetection"))
+	ETrafficCollisionDetectionMode CollisionDetectionMode = ETrafficCollisionDetectionMode::AutoOnConflict;
+
+	/** 车辆碰撞破坏严重程度配置（控制凹陷深度、引擎盖卷曲、脱件速度阈值、物理冲量与近景相机距离门控） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Collision", meta = (DisplayName = "车辆碰撞破坏配置"))
 	FTrafficCrashSeverityConfig CrashSeverityConfig;
 

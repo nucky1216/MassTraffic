@@ -74,6 +74,36 @@ namespace
 	 * 当偏移方向为 -Right（与 -Y 反向）时按 End->Start 反向铺设，确保外扩朝外、倒角朝内、+Z 永远朝上。
 	 * 可选 SkipWindowsM 支持为路口人行道 CurbCut 缓坡让出窗口，避免重叠 Z-Fighting。
 	 */
+	/** 根据路缘石网格实际包围盒计算匹配 TargetWidthCm 的横向缩放与外推纠偏，保证内缘紧贴沥青、外缘紧贴人行道零缝隙 */
+	void ComputeAlignedCurbSplineFit(
+		const UStaticMesh* CurbMesh,
+		const float TargetWidthCm,
+		float& OutCurbSign,
+		float& OutScaleY,
+		float& OutInnerEdgePivotShiftCm)
+	{
+		OutCurbSign = FRoadBaseMeshBuilder::DetectSideProfileOutwardSign(CurbMesh);
+		OutScaleY = 1.0f;
+		OutInnerEdgePivotShiftCm = 0.0f;
+		if (!CurbMesh || TargetWidthCm <= 1.0f)
+		{
+			return;
+		}
+		const FBox Box = CurbMesh->GetBoundingBox();
+		if (!Box.IsValid)
+		{
+			return;
+		}
+		const float RawWidthY = static_cast<float>(Box.GetSize().Y);
+		if (RawWidthY > 1.0f)
+		{
+			OutScaleY = FMath::Clamp(TargetWidthCm / RawWidthY, 0.25f, 4.0f);
+		}
+		OutInnerEdgePivotShiftCm = (OutCurbSign >= 0.0f)
+			? static_cast<float>(-Box.Min.Y) * OutScaleY
+			: static_cast<float>(Box.Max.Y) * OutScaleY;
+	}
+
 	int32 BuildSideStripSplineMeshes(
 		AActor* Owner,
 		USceneComponent* RootComp,
@@ -84,7 +114,8 @@ namespace
 		const bool bCastShadow,
 		TConstArrayView<FVector2D> SkipWindowsM,
 		FRoadSegmentBuiltComponents& OutBuiltSegment,
-		TArray<TObjectPtr<UActorComponent>>& InOutAllGeneratedComponents)
+		TArray<TObjectPtr<UActorComponent>>& InOutAllGeneratedComponents,
+		const float ScaleAcrossY = 1.0f)
 	{
 		if (!Mesh || Samples.Num() < 2)
 		{
@@ -120,8 +151,8 @@ namespace
 			const FVector Tan1 = S1.Forward * SegLenCm;
 
 			USplineMeshComponent* Comp = bMatchesPositiveYSide
-				? SpawnConfiguredSplineMesh(Owner, RootComp, Mesh, nullptr, P0, Tan0, P1, Tan1, FVector2D(1.0f, 1.0f), false, bCastShadow)
-				: SpawnConfiguredSplineMesh(Owner, RootComp, Mesh, nullptr, P1, -Tan1, P0, -Tan0, FVector2D(1.0f, 1.0f), false, bCastShadow);
+				? SpawnConfiguredSplineMesh(Owner, RootComp, Mesh, nullptr, P0, Tan0, P1, Tan1, FVector2D(ScaleAcrossY, 1.0f), false, bCastShadow)
+				: SpawnConfiguredSplineMesh(Owner, RootComp, Mesh, nullptr, P1, -Tan1, P0, -Tan0, FVector2D(ScaleAcrossY, 1.0f), false, bCastShadow);
 
 			if (Comp)
 			{
@@ -277,9 +308,11 @@ void FRoadBaseMeshBuilder::BuildSegmentBase(
 
 		if (UStaticMesh* CurbMesh = Style->BaseMesh.Curb_1m.Get())
 		{
-			const float CurbSign = DetectSideProfileOutwardSign(CurbMesh);
-			BuildSideStripSplineMeshes(Owner, RootComp, CurbMesh, Segment.Samples, +HalfWidthCm, CurbSign, true, CurbCutSkipWindowsM, OutBuiltSegment, InOutAllGeneratedComponents);
-			BuildSideStripSplineMeshes(Owner, RootComp, CurbMesh, Segment.Samples, -HalfWidthCm, CurbSign, true, CurbCutSkipWindowsM, OutBuiltSegment, InOutAllGeneratedComponents);
+			float CurbSign = 1.0f, CurbScaleY = 1.0f, CurbShiftCm = 0.0f;
+			ComputeAlignedCurbSplineFit(CurbMesh, Layout.CurbWidthCm, CurbSign, CurbScaleY, CurbShiftCm);
+			const float AlignedOffsetCm = HalfWidthCm + CurbShiftCm;
+			BuildSideStripSplineMeshes(Owner, RootComp, CurbMesh, Segment.Samples, +AlignedOffsetCm, CurbSign, true, CurbCutSkipWindowsM, OutBuiltSegment, InOutAllGeneratedComponents, CurbScaleY);
+			BuildSideStripSplineMeshes(Owner, RootComp, CurbMesh, Segment.Samples, -AlignedOffsetCm, CurbSign, true, CurbCutSkipWindowsM, OutBuiltSegment, InOutAllGeneratedComponents, CurbScaleY);
 		}
 
 		if (UStaticMesh* SidewalkMesh = Style->BaseMesh.Sidewalk_1m.Get())
@@ -533,10 +566,11 @@ UProceduralMeshComponent* FRoadBaseMeshBuilder::BuildIntersectionDeck(
 	ProcMesh->RegisterComponent();
 	InOutAllGeneratedComponents.Add(ProcMesh);
 
-	// 沿每个圆角过渡段铺设固定截面转角路缘石（确保外侧缘石在路口外侧）
+	// 沿每个圆角过渡段铺设固定截面转角路缘石（确保外侧缘石在路口外侧且内缘紧贴沥青）
 	if (UStaticMesh* CurbMesh = Style->BaseMesh.Curb_1m.Get())
 	{
-		const float CurbSign = DetectSideProfileOutwardSign(CurbMesh);
+		float CurbSign = 1.0f, CurbScaleY = 1.0f, CurbShiftCm = 0.0f;
+		ComputeAlignedCurbSplineFit(CurbMesh, Style->LayoutParams.CurbWidthCm, CurbSign, CurbScaleY, CurbShiftCm);
 		for (const FIntersectionCornerArc& Arc : Intersection.CornerArcs)
 		{
 			if (Arc.ArcPoints.Num() < 2)
@@ -545,18 +579,21 @@ UProceduralMeshComponent* FRoadBaseMeshBuilder::BuildIntersectionDeck(
 			}
 			for (int32 i = 0; i < Arc.ArcPoints.Num() - 1; ++i)
 			{
-				const FVector P0 = Arc.ArcPoints[i];
-				const FVector P1 = Arc.ArcPoints[i + 1];
-				const FVector SegDir = (P1 - P0).GetSafeNormal();
-				const float SegLenCm = FMath::Max(10.0f, FVector::Dist(P0, P1));
+				const FVector RawP0 = Arc.ArcPoints[i];
+				const FVector RawP1 = Arc.ArcPoints[i + 1];
+				const FVector SegDir = (RawP1 - RawP0).GetSafeNormal();
+				const float SegLenCm = FMath::Max(10.0f, FVector::Dist(RawP0, RawP1));
 				// 检查路段右向相对路口中心的点积，确保 Curb 正面朝内、厚度向外
 				const FVector MidRight = FVector::CrossProduct(FVector::UpVector, SegDir).GetSafeNormal();
-				const FVector MidToOutside = ((P0 + P1) * 0.5f - Intersection.CenterPos).GetSafeNormal2D();
+				const FVector MidToOutside = ((RawP0 + RawP1) * 0.5f - Intersection.CenterPos).GetSafeNormal2D();
 				const bool bFlipDirection = (FVector::DotProduct(MidRight, MidToOutside) * CurbSign) < 0.0f;
+				const FVector OutwardShift = MidToOutside * CurbShiftCm;
+				const FVector P0 = RawP0 + OutwardShift;
+				const FVector P1 = RawP1 + OutwardShift;
 
 				USplineMeshComponent* CornerCurb = bFlipDirection
-					? SpawnConfiguredSplineMesh(Owner, RootComp, CurbMesh, nullptr, P1, -SegDir * SegLenCm, P0, -SegDir * SegLenCm, FVector2D(1.0f, 1.0f), false, true)
-					: SpawnConfiguredSplineMesh(Owner, RootComp, CurbMesh, nullptr, P0, SegDir * SegLenCm, P1, SegDir * SegLenCm, FVector2D(1.0f, 1.0f), false, true);
+					? SpawnConfiguredSplineMesh(Owner, RootComp, CurbMesh, nullptr, P1, -SegDir * SegLenCm, P0, -SegDir * SegLenCm, FVector2D(CurbScaleY, 1.0f), false, true)
+					: SpawnConfiguredSplineMesh(Owner, RootComp, CurbMesh, nullptr, P0, SegDir * SegLenCm, P1, SegDir * SegLenCm, FVector2D(CurbScaleY, 1.0f), false, true);
 
 				if (CornerCurb)
 				{
@@ -1022,9 +1059,11 @@ UProceduralMeshComponent* FRoadBaseMeshBuilder::BuildTransitionDeck(
 	{
 		if (UStaticMesh* CurbMesh = Style->BaseMesh.Curb_1m.Get())
 		{
-			const float CurbSign = DetectSideProfileOutwardSign(CurbMesh);
-			BuildSideStripSplineMeshes(Owner, RootComp, CurbMesh, Transition.Samples, +HalfWidthCm, CurbSign, true, {}, DummyBuilt, InOutAllGeneratedComponents);
-			BuildSideStripSplineMeshes(Owner, RootComp, CurbMesh, Transition.Samples, -HalfWidthCm, CurbSign, true, {}, DummyBuilt, InOutAllGeneratedComponents);
+			float CurbSign = 1.0f, CurbScaleY = 1.0f, CurbShiftCm = 0.0f;
+			ComputeAlignedCurbSplineFit(CurbMesh, Style->LayoutParams.CurbWidthCm, CurbSign, CurbScaleY, CurbShiftCm);
+			const float AlignedOffsetCm = HalfWidthCm + CurbShiftCm;
+			BuildSideStripSplineMeshes(Owner, RootComp, CurbMesh, Transition.Samples, +AlignedOffsetCm, CurbSign, true, {}, DummyBuilt, InOutAllGeneratedComponents, CurbScaleY);
+			BuildSideStripSplineMeshes(Owner, RootComp, CurbMesh, Transition.Samples, -AlignedOffsetCm, CurbSign, true, {}, DummyBuilt, InOutAllGeneratedComponents, CurbScaleY);
 		}
 		if (UStaticMesh* SidewalkMesh = Style->BaseMesh.Sidewalk_1m.Get())
 		{

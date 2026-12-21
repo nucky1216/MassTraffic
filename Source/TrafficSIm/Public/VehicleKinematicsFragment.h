@@ -90,6 +90,14 @@ struct TRAFFICSIM_API FVehicleWheelRigSharedFragment : public FMassSharedFragmen
 	/** 该车型碰撞后的物理刚体/骨骼形变/脱落部件档案 */
 	UPROPERTY()
 	FVehicleCrashProfile CrashProfile;
+
+	/** 离线从腰线高度带烘焙的 8~10 顶点 2D CCW 贴身碰撞凸包（本地坐标系 cm，已剔除后视镜外扩） */
+	UPROPERTY()
+	TArray<FVector2D> CollisionHull2D;
+
+	/** 2D 碰撞凸包相对于本地原点 (0,0) 的最小外接圆半径 (cm)，用于 L1 O(1) 宽相快速剔除 */
+	UPROPERTY()
+	float CollisionBoundingRadiusCm = 0.0f;
 };
 
 /**

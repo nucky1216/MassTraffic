@@ -8,6 +8,7 @@ DEFINE_LOG_CATEGORY_STATIC(LogVehicleKinematicsSetup, Log, All);
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
 #include "HAL/FileManager.h"
+#include "IntersectionConflictSolver.h"
 #include "MassCrowdFragments.h"
 #include "MassEntityConfigAsset.h"
 #include "MassLODTypes.h"
@@ -1809,9 +1810,47 @@ int32 UVehicleKinematicsSetupCommandlet::SetupCitySampleVehicles()
 			}
 		}
 
-		// 6. 自动构建物理破坏/骨骼形变/脱落部件档案
+		// 6. 离线从整车腰线高度带 (Z ∈ [24%H, 54%H]) 烘焙 8 顶点 2D 碰撞凸包（自动剔除高位后视镜与圆角空气）
+		TArray<FVector2D> BakedHull2D;
+		float BakedRadiusCm = 0.0f;
+		double HullMinX = CombinedBox.Min.X, HullMaxX = CombinedBox.Max.X;
+		double HullMinY = CombinedBox.Min.Y, HullMaxY = CombinedBox.Max.Y;
+		if (const FMeshDescription* CombinedDesc = CombinedMesh->GetMeshDescription(0))
+		{
+			FStaticMeshConstAttributes CombinedAttrs(*CombinedDesc);
+			TVertexAttributesConstRef<FVector3f> CombinedVerts = CombinedAttrs.GetVertexPositions();
+			TArray<FVector> VertPositions;
+			VertPositions.Reserve(CombinedDesc->Vertices().Num());
+			for (const FVertexID VertID : CombinedDesc->Vertices().GetElementIDs())
+			{
+				VertPositions.Add(FVector(CombinedVerts[VertID]));
+			}
+			if (FIntersectionConflictSolver::BuildWaistSliceConvexHull2D(VertPositions, BakedHull2D, BakedRadiusCm, 8, 2.5f))
+			{
+				HullMinX = DBL_MAX; HullMaxX = -DBL_MAX;
+				HullMinY = DBL_MAX; HullMaxY = -DBL_MAX;
+				for (const FVector2D& Pt : BakedHull2D)
+				{
+					HullMinX = FMath::Min(HullMinX, Pt.X);
+					HullMaxX = FMath::Max(HullMaxX, Pt.X);
+					HullMinY = FMath::Min(HullMinY, Pt.Y);
+					HullMaxY = FMath::Max(HullMaxY, Pt.Y);
+				}
+			}
+		}
+
+		// 6b. 自动构建物理破坏/骨骼形变/脱落部件档案（底盘刚体宽度与长度对齐腰线凸包，避免后视镜撑宽 Chaos 刚体）
 		FVehicleCrashProfile CrashProfile = BuildCitySampleCrashProfile(
 			Spec.FolderName, DestructibleMesh, CombinedMesh, WheelMounts, Spec.MassKg);
+		if (BakedHull2D.Num() >= 3)
+		{
+			const double HullHalfX = FMath::Max(80.0, (HullMaxX - HullMinX) * 0.5);
+			const double HullHalfY = FMath::Max(55.0, (HullMaxY - HullMinY) * 0.5);
+			const double HullCenterX = (HullMinX + HullMaxX) * 0.5;
+			CrashProfile.ChassisBoxExtent.X = HullHalfX * 0.98;
+			CrashProfile.ChassisBoxExtent.Y = HullHalfY * 0.97;
+			CrashProfile.ChassisBoxCenterOffset.X = HullCenterX;
+		}
 		CrashProfile.ExteriorDestructibleMesh = ExteriorDestructibleMesh;
 		CrashProfile.TransparentGlassMesh = TransparentGlassMesh;
 
@@ -1943,6 +1982,8 @@ int32 UVehicleKinematicsSetupCommandlet::SetupCitySampleVehicles()
 		KinTrait->bCastWheelShadows = true;
 		KinTrait->bEnableBodySuspension = true;
 		KinTrait->CrashProfile = CrashProfile;
+		KinTrait->CollisionHull2D = BakedHull2D;
+		KinTrait->CollisionBoundingRadiusCm = BakedRadiusCm;
 
 		VehConfig->MarkPackageDirty();
 		FAssetRegistryModule::AssetCreated(VehConfig);
@@ -1957,9 +1998,10 @@ int32 UVehicleKinematicsSetupCommandlet::SetupCitySampleVehicles()
 		Entry.Proportion = Spec.SpawnProportion;
 
 		UE_LOG(LogVehicleKinematicsSetup, Log,
-			TEXT("[CITYSAMPLE OK] %-18s | L=%.0fcm W=%.0fcm | 测轮=%s (%.1f, %.1f, R=%.1f) | 形变骨=%2d | 脱落件=%2d | 补轮=%d"),
+			TEXT("[CITYSAMPLE OK] %-18s | Raw(L=%.0f W=%.0f) -> Hull2D[%d](X=[%.0f,%.0f] W=%.0f R=%.0f) | 测轮=%s (%.1f, %.1f, R=%.1f) | 形变骨=%2d | 脱落件=%2d | 补轮=%d"),
 			Spec.FolderName,
 			CombinedSize.X, CombinedSize.Y,
+			BakedHull2D.Num(), HullMinX, HullMaxX, (HullMaxY - HullMinY), BakedRadiusCm,
 			*WheelMeasureStrategy,
 			WheelMounts[0].LocalOffset.X,
 			WheelMounts[2].LocalOffset.X,

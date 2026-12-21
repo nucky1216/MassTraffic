@@ -150,7 +150,7 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 				float CurLaneDistance = 0.0f;
 
 				// д�� Per-Instance Custom Data������ʵ�� SerialNumber �ȣ�
-				if (VehicleMovementFragment.bPendingDestroy || VehicleMovementFragment.bHasCollided)
+				if (VehicleMovementFragment.bPendingDestroy || VehicleMovementFragment.bHasCollided || VehicleMovementFragment.bRouteBrokenAtStopLine)
 				{
 					if (VehicleMovementFragment.bDetachedToCrashActor)
 					{
@@ -164,6 +164,19 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 				{
 					VehicleMovementFragment.bPendingDestroy = true;
 					DestroyedEntities.Add(Context.GetEntity(EntityIndex));
+					TrafficSimSubsystem->UnRegisterVehiPlateID(VehicleMovementFragment.VehID);
+					if (VehicleMovementFragment.VehicleRunId != INDEX_NONE)
+					{
+						TrafficSimSubsystem->ReportVehicleFinished(
+							VehicleMovementFragment.VehicleRunId,
+							VehicleMovementFragment.bIsPlayerHeroVehicle,
+							VehicleMovementFragment.VehID,
+							static_cast<int32>(VehicleMovementFragment.OriginGateIndex),
+							static_cast<int32>(VehicleMovementFragment.TargetGateIndex),
+							ETrafficVehicleFinishReason::DeadlockedStall,
+							TransformFragment.GetTransform().GetLocation(),
+							QueryLaneIndex);
+					}
 					continue;
 				}
 
@@ -181,6 +194,61 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 				{
 					if (VehicleMovementFragment.NextLane < 0 || !Storage.Lanes.IsValidIndex(VehicleMovementFragment.NextLane))
 					{
+						const bool bHasODTarget = (VehicleMovementFragment.TargetGateIndex != INDEX_NONE)
+							&& TrafficSimSubsystem->HasActiveDemandSchedule();
+						if (bHasODTarget)
+						{
+							const int32 ExitGateIdx = TrafficSimSubsystem->GetODRoutingTable().GetExitGateIndexForLane(QueryLaneIndex);
+							const int32 TargetGateIdx = static_cast<int32>(VehicleMovementFragment.TargetGateIndex);
+							if (ExitGateIdx == TargetGateIdx)
+							{
+								TrafficSimSubsystem->ReportVehicleFinished(
+									VehicleMovementFragment.VehicleRunId,
+									VehicleMovementFragment.bIsPlayerHeroVehicle,
+									VehicleMovementFragment.VehID,
+									static_cast<int32>(VehicleMovementFragment.OriginGateIndex),
+									TargetGateIdx,
+									ETrafficVehicleFinishReason::ArrivedAtTarget,
+									TransformFragment.GetTransform().GetLocation(),
+									QueryLaneIndex,
+									ExitGateIdx);
+								VehicleMovementFragment.bPendingDestroy = true;
+								DestroyedEntities.Add(Context.GetEntity(EntityIndex));
+								TrafficSimSubsystem->UnRegisterVehiPlateID(VehicleMovementFragment.VehID);
+								bDestroyed = true;
+								break;
+							}
+							if (ExitGateIdx == INDEX_NONE)
+							{
+								VehicleMovementFragment.bRouteBrokenAtStopLine = true;
+								VehicleMovementFragment.Speed = 0.0f;
+								VehicleMovementFragment.TargetSpeed = 0.0f;
+								TargetDist = CurLaneDistance;
+								TrafficSimSubsystem->ReportVehicleFinished(
+									VehicleMovementFragment.VehicleRunId,
+									VehicleMovementFragment.bIsPlayerHeroVehicle,
+									VehicleMovementFragment.VehID,
+									static_cast<int32>(VehicleMovementFragment.OriginGateIndex),
+									TargetGateIdx,
+									ETrafficVehicleFinishReason::BlockedByBrokenRoute,
+									TransformFragment.GetTransform().GetLocation(),
+									QueryLaneIndex,
+									INDEX_NONE);
+								break;
+							}
+							// 已按改道后的合法车道驶出街区，但出口与原目标不符 -> 上报偏离导航（社会车扣分 / 主角车失败）
+							TrafficSimSubsystem->ReportVehicleFinished(
+								VehicleMovementFragment.VehicleRunId,
+								VehicleMovementFragment.bIsPlayerHeroVehicle,
+								VehicleMovementFragment.VehID,
+								static_cast<int32>(VehicleMovementFragment.OriginGateIndex),
+								TargetGateIdx,
+								ETrafficVehicleFinishReason::DetouredWrongExit,
+								TransformFragment.GetTransform().GetLocation(),
+								QueryLaneIndex,
+								ExitGateIdx);
+						}
+
 						VehicleMovementFragment.bPendingDestroy = true;
 						DestroyedEntities.Add(Context.GetEntity(EntityIndex));
 						TrafficSimSubsystem->UnRegisterVehiPlateID(VehicleMovementFragment.VehID);
@@ -203,7 +271,24 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 							VehicleMovementFragment.MaxSpeed,
 							VehicleMovementFragment.MinSpeed,
 							VehicleMovementFragment.LaneSpeedTag);
-						VehicleMovementFragment.NextLane = TrafficSimSubsystem->ChooseNextLaneDeterministic(QueryLaneIndex, NextLanes, VehicleMovementFragment.DesiredTurnMask);
+						if (VehicleMovementFragment.TargetGateIndex != INDEX_NONE && TrafficSimSubsystem->HasActiveDemandSchedule())
+						{
+							bool bStepDetour = false;
+							VehicleMovementFragment.NextLane = TrafficSimSubsystem->ChooseNextLaneForOD(
+								QueryLaneIndex,
+								static_cast<int32>(VehicleMovementFragment.TargetGateIndex),
+								VehicleMovementFragment.DesiredTurnMask,
+								VehicleMovementFragment.VehicleRunId,
+								&bStepDetour);
+							if (bStepDetour)
+							{
+								VehicleMovementFragment.bForcedDetour = true;
+							}
+						}
+						else
+						{
+							VehicleMovementFragment.NextLane = TrafficSimSubsystem->ChooseNextLaneDeterministic(QueryLaneIndex, NextLanes, VehicleMovementFragment.DesiredTurnMask);
+						}
 					}
 					else
 					{

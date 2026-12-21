@@ -12,7 +12,10 @@
 #include "MassEntityTemplate.h"
 #include "Engine/DataTable.h"
 #include "TrafficTypes.h"
+#include "TrafficODRoutingTable.h"
+#include "TrafficScheduledDispatchRuntime.h"
 #include "TrafficSimulationConfig.h"
+#include "TrafficStagingTypes.h"
 #include "IntersectionConflictTypes.h"
 #include "TimerManager.h"
 #include "Templates/Atomic.h"
@@ -46,6 +49,17 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnTrafficCollisionOccurred,
 DECLARE_DYNAMIC_MULTICAST_DELEGATE_TwoParams(FOnTrafficSimSpeedChanged,
 	float, EffectiveTimeScale,
 	bool, bIsPaused);
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE(FOnTrafficDispatchScheduleChanged);
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnTrafficGateDispatchQueueUpdated,
+	const FTrafficGateDispatchQueueSnapshot&, GateSnapshot);
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnTrafficHeroTrackingUpdated,
+	const FHeroVehicleTrackingSnapshot&, HeroSnapshot);
+
+DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnTrafficVehicleFinished,
+	const FTrafficVehicleFinishEvent&, FinishEvent);
 
 DECLARE_DYNAMIC_DELEGATE_OneParam(FEntityActorReady, AActor*, VeActor);
 
@@ -117,6 +131,93 @@ public:
 	UPROPERTY(BlueprintAssignable, Category = "TrafficSim|Runtime")
 	FOnTrafficCollisionOccurred OnTrafficCollisionOccurred;
 
+	/** 关卡 OD 排班或发车台整体重置时广播（供 3D 发车台与读题/队列 UI 全量刷新） */
+	UPROPERTY(BlueprintAssignable, Category = "TrafficSim|Staging", meta = (DisplayName = "排班计划变更回调"))
+	FOnTrafficDispatchScheduleChanged OnDispatchScheduleChanged;
+
+	/** 某个外围发车台发车、顺延或倒计时刷新时广播 */
+	UPROPERTY(BlueprintAssignable, Category = "TrafficSim|Staging", meta = (DisplayName = "单口发车队列更新回调"))
+	FOnTrafficGateDispatchQueueUpdated OnGateDispatchQueueUpdated;
+
+	/** 主角通勤车位置/状态更新时广播（3D 信标、屏外雷达与顶栏胶囊唯一数据源） */
+	UPROPERTY(BlueprintAssignable, Category = "TrafficSim|Hero", meta = (DisplayName = "主角追踪快照更新回调"))
+	FOnTrafficHeroTrackingUpdated OnHeroTrackingUpdated;
+
+	/** 车辆进入终态（抵达目标出口 / 断路受阻 / 死锁滞留 / 碰撞）时广播 */
+	UPROPERTY(BlueprintAssignable, Category = "TrafficSim|Telemetry", meta = (DisplayName = "车辆终态事件回调"))
+	FOnTrafficVehicleFinished OnVehicleFinished;
+
+	/** 应用关卡确定性 OD 排班包（立即构建红框锚点、分口待发队列与主角待发状态） */
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|Staging", meta = (DisplayName = "应用关卡OD发车排班"))
+	bool ApplyDemandSchedule(const FTrafficDemandSchedule& Schedule, FString& OutError);
+
+	/** 清除当前 OD 排班包，恢复无限沙盒发车模式 */
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|Staging", meta = (DisplayName = "清除关卡OD发车排班"))
+	void ClearDemandSchedule();
+
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|Staging", meta = (DisplayName = "是否已启用确定性OD排班"))
+	bool HasActiveDemandSchedule() const { return bHasActiveDemandSchedule && DispatchRuntime.HasSchedule(); }
+
+	/** 获取全部有发车任务的外围发车台只读队列快照（天然过滤纯出口门与内部拼接段） */
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|Staging", meta = (DisplayName = "获取全部发车台队列快照"))
+	void GetStagingDockSnapshots(TArray<FTrafficGateDispatchQueueSnapshot>& OutSnapshots, int32 MaxUpcomingPerGate = 12) const;
+
+	/** 获取单个外围发车台队列快照 */
+	UFUNCTION(BlueprintCallable, Category = "TrafficSim|Staging", meta = (DisplayName = "获取单个发车台队列快照"))
+	bool GetGateDispatchQueueSnapshot(int32 GateIndex, FTrafficGateDispatchQueueSnapshot& OutSnapshot, int32 MaxUpcomingPerGate = 12) const;
+
+	/** 获取主角通勤车全周期实时追踪快照 */
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|Hero", meta = (DisplayName = "获取主角追踪快照"))
+	FHeroVehicleTrackingSnapshot GetHeroTrackingSnapshot() const { return DispatchRuntime.GetHeroTrackingSnapshot(); }
+
+	/** 3D 发车台完成主角槽位摆放后回传其世界变换，供待发态追踪与 F 键定位使用 */
+	void NotifyHeroStagingSlotTransform(const FTransform& SlotTransform);
+
+	/** 读取某车型的路线 C 完整预览网格（车身 + 四轮挂载点） */
+	bool GetVehiclePreviewMeshDesc(int32 TypeIndex, FTrafficVehiclePreviewMeshDesc& OutDesc) const;
+
+	/** 解析某车型的展示名称、角色与悬停习性元数据 */
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|Staging", meta = (DisplayName = "解析车型展示元数据"))
+	FTrafficVehicleDisplayMeta ResolveVehicleDisplayMeta(int32 TypeIndex) const;
+
+	/** 编辑草稿变更后，基于候选路网刷新全部发车台的断路可达性预检（不触碰活动路网） */
+	void RefreshDraftReachabilityForStaging(
+		const FZoneGraphStorage& CandidateStorage,
+		TConstArrayView<FZoneShapeSnapshot> CandidateSnapshots);
+
+	/** 获取本轮运行的实时遥测聚合快照（含到达数、偏航车数与累计扣分、主角打卡状态与事件明细） */
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|Telemetry", meta = (DisplayName = "获取运行态遥测与偏航扣分快照"))
+	FTrafficRunTelemetrySnapshot GetRunTelemetrySnapshot() const { return RunTelemetrySnapshot; }
+
+	/** OD 车辆下一跳确定性选道：优先走目标出口最短路；若当前车道因玩家改箭头已无法去原目标但仍有合法转向，则按当前车道被迫偏航行驶 */
+	int32 ChooseNextLaneForOD(
+		int32 CurLaneIndex,
+		int32 TargetGateIndex,
+		int32& InOutDesiredTurnMask,
+		int32 TieBreakSeed = 0,
+		bool* OutForcedDetour = nullptr) const;
+
+	/** 上报单辆车辆进入终态（由 VehicleMovementProcessor / 碰撞回调调用） */
+	void ReportVehicleFinished(
+		int32 VehicleRunId,
+		bool bIsPlayerHero,
+		FName VehID,
+		int32 OriginGateIndex,
+		int32 TargetGateIndex,
+		ETrafficVehicleFinishReason Reason,
+		const FVector& WorldLocation,
+		int32 CurrentLaneIndex = INDEX_NONE,
+		int32 ActualExitGateIndex = INDEX_NONE);
+
+	/** 帧末 O(1) 同步主角追踪快照并对外广播 */
+	void SyncHeroTrackingFrame(FMassEntityManager* OptionalEntityManager = nullptr);
+
+	const FTrafficODRoutingTable& GetODRoutingTable() const { return ODRoutingTable; }
+	const FTrafficScheduledDispatchRuntime& GetDispatchRuntime() const { return DispatchRuntime; }
+	const UTrafficSimulationConfig* GetActiveSimulationConfig() const { return ActiveSimulationConfig; }
+	EStagingDockRuntimeMode GetEffectiveStagingDockRuntimeMode() const;
+	int32 GetEffectiveMaxVisibleStagingSlotsPerGate() const;
+
 	/** 重建路口内部交叉/合流冲突静态索引表 */
 	int32 RebuildIntersectionConflictTable();
 
@@ -136,6 +237,7 @@ public:
 	int32 GetActiveRandomSeed() const;
 	bool IsIntersectionConflictYieldEnabled() const;
 	bool IsIntersectionCollisionDetectionEnabled() const;
+	ETrafficCollisionDetectionMode GetEffectiveCollisionDetectionMode() const;
 	float GetAccidentClearDurationSeconds() const;
 
 	/** 统一初始化交通仿真运行时（零 AMassSpawner 模式入口） */
@@ -323,9 +425,17 @@ private:
 	void HandleMassPrePhysicsStart(float DeltaSeconds);
 	void ClearRemovedTrafficState(const TArray<FName>& RemovedVehicleIds);
 	int32 PickVehicleTypeIndexDeterministic();
+	int32 PickVehicleTypeIndexFromStream(FRandomStream& Stream) const;
 	float GetCachedVehicleLengthForType(int32 TypeIndex) const;
 	bool TryBuildManagedSpawnSpecForSource(const FTrafficSpawnSource& Source, float ClearanceCm, float InitialSpeedRatio, float YieldProb, FManagedVehicleSpawnSpec& OutSpec);
+	bool TryBuildScheduledSpawnSpecForLane(int32 LaneIndex, const FTrafficDispatchSpawnOrder& Order, float ClearanceCm, float InitialSpeedRatio, float YieldProb, FManagedVehicleSpawnSpec& OutSpec) const;
+	void TickDeterministicSupplementFlow(float DeltaSeconds, float ClearanceCm, float InitialSpeedRatio, float YieldProb);
+	bool IsEntryLaneClearForScheduledSpawn(int32 LaneIndex, int32 VehicleTypeIndex, float ClearanceCm) const;
+	int32 GetLaneQueueCountForRouting(int32 LaneIndex) const;
 	int32 SpawnInitialWave();
+	void ResolveActiveZoneGraphPointers();
+	void RebuildODRoutingForActiveGraph(FString* OutError = nullptr);
+	void BroadcastAllGateSnapshots();
 
 	TAtomic<uint64> TrafficSpawnGeneration{0};
 	bool bManualSim = false;
@@ -337,7 +447,18 @@ private:
 	FRandomStream ManagedRandomStream;
 	TArray<float> CachedVehicleLengths;
 	TArray<float> CachedVehicleWidths;
+	TArray<FTrafficVehiclePreviewMeshDesc> CachedVehiclePreviewMeshes;
 	TSet<uint64> ReportedCollisionEntityPairs;
+
+	FTrafficODRoutingTable ODRoutingTable;
+	FTrafficScheduledDispatchRuntime DispatchRuntime;
+	FTrafficDemandSchedule ActiveDemandSchedule;
+	FTrafficRunTelemetrySnapshot RunTelemetrySnapshot;
+	bool bHasActiveDemandSchedule = false;
+	double LastCountdownBroadcastRealTime = 0.0;
+	FRandomStream SupplementRandomStream;
+	TArray<float> SupplementGateCooldowns;
+	int32 NextSupplementVehicleSerial = 1;
 
 	FDelegateHandle PrePhysicsPhaseStartHandle;
 	TWeakObjectPtr<UMassSimulationSubsystem> MassSimulationSubsystem;

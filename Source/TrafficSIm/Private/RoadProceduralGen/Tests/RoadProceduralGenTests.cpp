@@ -4,6 +4,7 @@
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/SplineMeshComponent.h"
 #include "Components/WidgetComponent.h"
+#include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Materials/Material.h"
@@ -1606,6 +1607,322 @@ bool FRoadProceduralTransitionIsolationAndDeckTest::RunTest(const FString& Param
 			TestTrue(TEXT("3进2出 -> 4进1出 应至少生成 4 个 ProcMesh（含双黄线与分合流引导虚线）"), GenActor->GetBuiltProcMeshCount() >= 4);
 		}
 	}
+
+	TestWorld->DestroyWorld(false);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FRoadProceduralCitySampleTierAIntegrationTest,
+	"TrafficSim.RoadProcedural.CitySampleTierAAssetIntegration",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRoadProceduralCitySampleTierAIntegrationTest::RunTest(const FString& Parameters)
+{
+	URoadProceduralStyleDataAsset* StyleDA = LoadObject<URoadProceduralStyleDataAsset>(
+		nullptr,
+		TEXT("/Game/Blender2UE/RoadProcedural/DA_RoadProceduralStyle_CN.DA_RoadProceduralStyle_CN"));
+	if (!TestNotNull(TEXT("DA_RoadProceduralStyle_CN 加载成功"), StyleDA))
+	{
+		return false;
+	}
+
+	const FRoadsideDistrictStyle& DS = StyleDA->RoadsideDistrict;
+	TestTrue(TEXT("Prop_StreetLamp_Single 已绑定 CitySample 写实路灯"),
+		DS.Prop_StreetLamp_Single && DS.Prop_StreetLamp_Single->GetPathName().Contains(TEXT("/Game/Prop/Kit_StreetLamp_")));
+	TestTrue(TEXT("Prop_Bench 已绑定 CitySample 长椅"),
+		DS.Prop_Bench && DS.Prop_Bench->GetPathName().Contains(TEXT("/Game/Prop/Kit_bench_RR/")));
+	TestTrue(TEXT("Prop_TrashBin 已绑定 CitySample 垃圾桶"),
+		DS.Prop_TrashBin && DS.Prop_TrashBin->GetPathName().Contains(TEXT("/Game/Prop/Kit_Trashcan_A/")));
+	TestTrue(TEXT("Prop_TreeBase 已绑定 CitySample 树池底座"),
+		DS.Prop_TreeBase && DS.Prop_TreeBase->GetPathName().Contains(TEXT("/Game/Prop/Kit_TreeBase_A/")));
+	TestTrue(TEXT("Foliage_StreetTree_Round 已绑定 CitySample 枫树"),
+		DS.Foliage_StreetTree_Round && DS.Foliage_StreetTree_Round->GetPathName().Contains(TEXT("/Game/Prop/Kit_Tree_Maple_Sugar/")));
+	TestTrue(TEXT("Foliage_StreetTree_Secondary 已绑定 CitySample 桤木树"),
+		DS.Foliage_StreetTree_Secondary && DS.Foliage_StreetTree_Secondary->GetPathName().Contains(TEXT("/Game/Prop/Kit_Tree_Alder/")));
+
+	// 核验沥青母材质已接入 CitySample Megascans PBR 贴图（Albedo + Normal + AOMRD）且默认启用 UsePBRAsphalt=1
+	for (UMaterialInterface* AsphaltMatIface : { StyleDA->BaseMesh.AsphaltMarkingMaterial.Get(), StyleDA->BaseMesh.IntersectionAsphaltMaterial.Get() })
+	{
+		if (TestNotNull(TEXT("沥青母材质非空"), AsphaltMatIface))
+		{
+			UTexture* AlbedoTex = nullptr;
+			UTexture* NormalTex = nullptr;
+			UTexture* AOMRDTex = nullptr;
+			float UsePBRVal = 0.0f;
+			AsphaltMatIface->GetTextureParameterValue(FHashedMaterialParameterInfo(TEXT("AsphaltAlbedo")), AlbedoTex);
+			AsphaltMatIface->GetTextureParameterValue(FHashedMaterialParameterInfo(TEXT("AsphaltNormal")), NormalTex);
+			AsphaltMatIface->GetTextureParameterValue(FHashedMaterialParameterInfo(TEXT("AsphaltAOMRD")), AOMRDTex);
+			AsphaltMatIface->GetScalarParameterValue(FHashedMaterialParameterInfo(TEXT("UsePBRAsphalt")), UsePBRVal);
+
+			const bool bHasAlbedo = AlbedoTex && AlbedoTex->GetName().Contains(TEXT("Asphalt_Dried01_C"));
+			const bool bHasNormal = NormalTex && NormalTex->GetName().Contains(TEXT("Asphalt_Dried01_N"));
+			const bool bHasAOMRD = AOMRDTex && AOMRDTex->GetName().Contains(TEXT("Asphalt_Dried01_AOMRD"));
+			TestTrue(FString::Printf(TEXT("[%s] 接入 Megascans Asphalt_Dried01_C/N/AOMRD 且 UsePBRAsphalt=1 (C=%d N=%d A=%d PBR=%.1f)"),
+				*AsphaltMatIface->GetName(), bHasAlbedo ? 1 : 0, bHasNormal ? 1 : 0, bHasAOMRD ? 1 : 0, UsePBRVal),
+				bHasAlbedo && bHasNormal && bHasAOMRD && UsePBRVal > 0.5f);
+		}
+	}
+
+	UStaticMesh* CurbStraight = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/Road/Kit_Small_Curb_A/Mesh/SM_Small_Curb_A_Straight_01.SM_Small_Curb_A_Straight_01"));
+	TestNotNull(TEXT("Kit_Small_Curb_A 直线路缘石可正常加载"), CurbStraight);
+
+	// 核验全部接入静态网格的底层材质均已启用 bUsedWithInstancedStaticMeshes
+	const UStaticMesh* TierAMeshes[] = {
+		DS.Prop_StreetLamp_Single.Get(),
+		DS.Prop_Bench.Get(),
+		DS.Prop_TrashBin.Get(),
+		DS.Prop_TreeBase.Get(),
+		DS.Foliage_StreetTree_Round.Get(),
+		DS.Foliage_StreetTree_Secondary.Get(),
+		CurbStraight
+	};
+	for (const UStaticMesh* SM : TierAMeshes)
+	{
+		if (!SM) continue;
+		for (const FStaticMaterial& Slot : SM->GetStaticMaterials())
+		{
+			if (const UMaterial* BaseMat = Slot.MaterialInterface ? Slot.MaterialInterface->GetMaterial() : nullptr)
+			{
+				TestTrue(FString::Printf(TEXT("[%s] 材质 %s 已启用 ISM 渲染标志"), *SM->GetName(), *BaseMat->GetName()),
+					BaseMat->bUsedWithInstancedStaticMeshes);
+			}
+		}
+	}
+
+	// 在真实测试世界重建程序化街区，验证行道树归一化高度、树池、长椅、垃圾桶均生成且严守视线净空红线
+	UWorld* TestWorld = UWorld::CreateWorld(EWorldType::Game, false);
+	ARoadProceduralGeneratorActor* GenActor = TestWorld->SpawnActor<ARoadProceduralGeneratorActor>();
+	GenActor->StyleDataAsset = StyleDA;
+	GenActor->bEnableRoadsideDistrict = true;
+	GenActor->DistrictSeed = 20261219;
+	GenActor->DistrictTheme = EProceduralDistrictTheme::Mixed;
+
+	const FZoneLaneProfile Prof2In2Out = MakeLaneProfile(
+		TEXT("2In2Out"),
+		{ EZoneLaneDirection::Forward, EZoneLaneDirection::Forward, EZoneLaneDirection::Backward, EZoneLaneDirection::Backward });
+	TArray<FZoneShapeSnapshot> Snapshots;
+	Snapshots.Add(MakeCrossIntersectionPolygon(1000.0f, Prof2In2Out));
+	Snapshots.Add(MakeSplineRoad(1, FVector(7000.0f, 0.0f, 0.0f), FVector(1000.0f, 0.0f, 0.0f), Prof2In2Out, false, false));
+	Snapshots.Add(MakeSplineRoad(2, FVector(0.0f, 7000.0f, 0.0f), FVector(0.0f, 1000.0f, 0.0f), Prof2In2Out, false, false));
+
+	TestTrue(TEXT("Tier A 街景重建成功"), GenActor->RebuildFromSnapshotArray(Snapshots));
+	const FRoadsideDistrictStats Stats = GenActor->GetLastDistrictStats();
+	TestTrue(FString::Printf(TEXT("应生成行道树 (actual=%d)"), Stats.StreetTreeCount), Stats.StreetTreeCount >= 2);
+	TestTrue(FString::Printf(TEXT("应生成树池底座 (actual=%d)"), Stats.TreeBaseCount), Stats.TreeBaseCount >= 2);
+	TestTrue(FString::Printf(TEXT("应生成休息长椅 (actual=%d)"), Stats.BenchCount), Stats.BenchCount >= 2);
+	TestTrue(FString::Printf(TEXT("应生成分类垃圾箱 (actual=%d)"), Stats.TrashBinCount), Stats.TrashBinCount >= 2);
+
+	TArray<FRoadExclusionBox> ExclusionBoxes;
+	TArray<FRoadSightlineKeepOutZone> SightlineZones;
+	GenActor->ExportSpatialExclusionZones(ExclusionBoxes, SightlineZones);
+
+	const UStaticMesh* PrimaryTree = DS.Foliage_StreetTree_Round.Get();
+	const UStaticMesh* SecondaryTree = DS.Foliage_StreetTree_Secondary.Get();
+	for (const TPair<TObjectPtr<UStaticMesh>, TObjectPtr<UInstancedStaticMeshComponent>>& Pair : GenActor->GetRoadsideDistrictISMSet().MeshToISM)
+	{
+		const UStaticMesh* Mesh = Pair.Key.Get();
+		const UInstancedStaticMeshComponent* ISM = Pair.Value.Get();
+		if (!Mesh || !IsValid(ISM)) continue;
+
+		const bool bIsCitySampleTree = (Mesh == PrimaryTree || Mesh == SecondaryTree);
+		const bool bIsCheckedProp = bIsCitySampleTree
+			|| Mesh == DS.Prop_TreeBase.Get()
+			|| Mesh == DS.Prop_Bench.Get()
+			|| Mesh == DS.Prop_TrashBin.Get();
+		if (!bIsCheckedProp) continue;
+
+		const double MeshRawHeightZ = Mesh->GetBoundingBox().GetSize().Z;
+		for (int32 i = 0; i < ISM->GetInstanceCount(); ++i)
+		{
+			FTransform XF;
+			ISM->GetInstanceTransform(i, XF, true);
+			if (bIsCitySampleTree)
+			{
+				const double ScaledHeightCm = MeshRawHeightZ * XF.GetScale3D().Z;
+				TestTrue(FString::Printf(TEXT("行道树 %s 归一化高度应在 [300, 680] cm 内 (actual=%.1f cm)"), *Mesh->GetName(), ScaledHeightCm),
+					ScaledHeightCm >= 300.0 && ScaledHeightCm <= 680.0);
+			}
+			for (const FRoadSightlineKeepOutZone& Sight : SightlineZones)
+			{
+				TestTrue(FString::Printf(TEXT("A 级街景 %s 严禁落入停止线/信号灯视线净空区"), *Mesh->GetName()),
+					FVector::Dist2D(XF.GetLocation(), Sight.StopLineCenter) >= Sight.KeepOutRadiusCm);
+			}
+		}
+	}
+
+	TestWorld->DestroyWorld(false);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FRoadProceduralCitySampleRealisticBuildingsTest,
+	"TrafficSim.RoadProcedural.CitySampleRealisticBuildingsIntegration",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRoadProceduralCitySampleRealisticBuildingsTest::RunTest(const FString& Parameters)
+{
+	URoadProceduralStyleDataAsset* StyleDA = LoadObject<URoadProceduralStyleDataAsset>(
+		nullptr,
+		TEXT("/Game/Blender2UE/RoadProcedural/DA_RoadProceduralStyle_CN.DA_RoadProceduralStyle_CN"));
+	if (!TestNotNull(TEXT("DA_RoadProceduralStyle_CN 加载成功"), StyleDA))
+	{
+		return false;
+	}
+
+	const FRoadsideDistrictStyle& DS = StyleDA->RoadsideDistrict;
+	TestTrue(TEXT("bPreferRealisticCitySampleBuildings 已默认开启"), DS.bPreferRealisticCitySampleBuildings);
+	TestTrue(TEXT("写实住宅套件表应包含 >= 2 套 (SF_C + SF_D)"), DS.RealisticResidentialKits.Num() >= 2);
+	TestTrue(TEXT("写实商业套件表应包含 >= 2 套 (NY_A + SF_C)"), DS.RealisticCommercialKits.Num() >= 2);
+	TestTrue(TEXT("写实工业套件表应包含 >= 1 套"), DS.RealisticIndustrialKits.Num() >= 1);
+	TestTrue(TEXT("Prop_BusShelter 已切换为 CitySample SM_CTY_BusStop_A01_N1"),
+		DS.Prop_BusShelter && DS.Prop_BusShelter->GetName().Contains(TEXT("SM_CTY_BusStop")));
+	TestTrue(TEXT("Roof_FlatCapSlab 已生成并绑定 SM_Road_RoofSlab_10x10"),
+		DS.Roof_FlatCapSlab && DS.Roof_FlatCapSlab->GetName().Contains(TEXT("SM_Road_RoofSlab_10x10")));
+	TestNotNull(TEXT("Roof_ACUnit 已绑定"), DS.Roof_ACUnit.Get());
+	TestNotNull(TEXT("Roof_DoorStair 已绑定"), DS.Roof_DoorStair.Get());
+	TestNotNull(TEXT("Roof_Exhaust 已绑定"), DS.Roof_Exhaust.Get());
+
+	// 核验全部建筑/屋顶/公交站网格均无 WorldGridMaterial 且底层材质均已启用 ISM 标志
+	TArray<const UStaticMesh*> MeshesToAudit;
+	auto CollectKitMeshes = [&](const TArray<FModularRealisticBuildingKit>& Kits)
+	{
+		for (const FModularRealisticBuildingKit& Kit : Kits)
+		{
+			TestTrue(FString::Printf(TEXT("套件 %s 有效"), *Kit.KitName.ToString()), Kit.IsValidKit());
+			for (const TObjectPtr<UStaticMesh>& M : Kit.L1_Walls) if (M) MeshesToAudit.AddUnique(M.Get());
+			for (const TObjectPtr<UStaticMesh>& M : Kit.L1_Entrances) if (M) MeshesToAudit.AddUnique(M.Get());
+			for (const TObjectPtr<UStaticMesh>& M : Kit.L2_Walls) if (M) MeshesToAudit.AddUnique(M.Get());
+			for (const TObjectPtr<UStaticMesh>& M : Kit.L3_Walls) if (M) MeshesToAudit.AddUnique(M.Get());
+			if (Kit.L1_CornerEx) MeshesToAudit.AddUnique(Kit.L1_CornerEx.Get());
+			if (Kit.L2_CornerEx) MeshesToAudit.AddUnique(Kit.L2_CornerEx.Get());
+			if (Kit.L3_CornerEx) MeshesToAudit.AddUnique(Kit.L3_CornerEx.Get());
+		}
+	};
+	CollectKitMeshes(DS.RealisticResidentialKits);
+	CollectKitMeshes(DS.RealisticCommercialKits);
+	CollectKitMeshes(DS.RealisticIndustrialKits);
+	if (DS.Prop_BusShelter) MeshesToAudit.AddUnique(DS.Prop_BusShelter.Get());
+	if (DS.Roof_FlatCapSlab) MeshesToAudit.AddUnique(DS.Roof_FlatCapSlab.Get());
+	if (DS.Roof_ACUnit) MeshesToAudit.AddUnique(DS.Roof_ACUnit.Get());
+	if (DS.Roof_DoorStair) MeshesToAudit.AddUnique(DS.Roof_DoorStair.Get());
+	if (DS.Roof_Exhaust) MeshesToAudit.AddUnique(DS.Roof_Exhaust.Get());
+
+	for (const UStaticMesh* SM : MeshesToAudit)
+	{
+		for (const FStaticMaterial& Slot : SM->GetStaticMaterials())
+		{
+			const FString MatName = Slot.MaterialInterface ? Slot.MaterialInterface->GetName() : TEXT("NULL");
+			TestFalse(FString::Printf(TEXT("[%s] 严禁残留 WorldGridMaterial (slot=%s)"), *SM->GetName(), *MatName),
+				MatName.Contains(TEXT("WorldGridMaterial")));
+			if (const UMaterial* BaseMat = Slot.MaterialInterface ? Slot.MaterialInterface->GetMaterial() : nullptr)
+			{
+				TestTrue(FString::Printf(TEXT("[%s] 底层材质 %s 已启用 bUsedWithInstancedStaticMeshes"), *SM->GetName(), *BaseMat->GetName()),
+					BaseMat->bUsedWithInstancedStaticMeshes);
+			}
+		}
+	}
+
+	// 核验人行道、退界广场与屋顶混凝土材质已接入 Megascans PBR 贴图
+	for (const TCHAR* SidewalkMatPath : {
+		TEXT("/Game/Blender2UE/RoadKit/Meshes/M_Road_Sidewalk_Concrete.M_Road_Sidewalk_Concrete"),
+		TEXT("/Game/Blender2UE/RoadExtendedKit/Meshes/M_Road_Sidewalk_Concrete.M_Road_Sidewalk_Concrete"),
+		TEXT("/Game/Blender2UE/DioramaBoxKit/Meshes/M_Diorama_PlazaStone.M_Diorama_PlazaStone")
+	})
+	{
+		UMaterialInterface* MatIface = LoadObject<UMaterialInterface>(nullptr, SidewalkMatPath);
+		if (TestNotNull(FString::Printf(TEXT("加载材质 %s"), SidewalkMatPath), MatIface))
+		{
+			UTexture* AlbedoTex = nullptr;
+			MatIface->GetTextureParameterValue(FHashedMaterialParameterInfo(TEXT("SurfaceAlbedo")), AlbedoTex);
+			TestTrue(FString::Printf(TEXT("[%s] 已接入 Dirty_Sidewalk_2x2_M_00 (actual=%s)"),
+				*MatIface->GetName(), AlbedoTex ? *AlbedoTex->GetName() : TEXT("NULL")),
+				AlbedoTex && AlbedoTex->GetName().Contains(TEXT("ugxjcdpn_4K_Albedo")));
+		}
+	}
+	if (TestNotNull(TEXT("RoofConcreteMaterial 非空"), DS.RoofConcreteMaterial.Get()))
+	{
+		UTexture* RoofTex = nullptr;
+		DS.RoofConcreteMaterial->GetTextureParameterValue(FHashedMaterialParameterInfo(TEXT("SurfaceAlbedo")), RoofTex);
+		TestTrue(TEXT("M_Road_Roof_Concrete 已接入 Rough_Concrete_Floor_2x2_C"),
+			RoofTex && RoofTex->GetName().Contains(TEXT("Rough_Concrete_Floor_2x2_C")));
+	}
+
+	// 在测试世界重建混合写实街区，验证 CitySample 建筑/屋顶/公交站均真实生成且彻底淘汰旧卡通住宅/商铺/棕榈树
+	UWorld* TestWorld = UWorld::CreateWorld(EWorldType::Game, false);
+	ARoadProceduralGeneratorActor* GenActor = TestWorld->SpawnActor<ARoadProceduralGeneratorActor>();
+	GenActor->StyleDataAsset = StyleDA;
+	GenActor->bEnableRoadsideDistrict = true;
+	GenActor->DistrictSeed = 20261219;
+	GenActor->DistrictTheme = EProceduralDistrictTheme::Mixed;
+	GenActor->MaxBuildingFloors = 3;
+
+	const FZoneLaneProfile Prof2In2Out = MakeLaneProfile(
+		TEXT("2In2Out"),
+		{ EZoneLaneDirection::Forward, EZoneLaneDirection::Forward, EZoneLaneDirection::Backward, EZoneLaneDirection::Backward });
+	TArray<FZoneShapeSnapshot> Snapshots;
+	Snapshots.Add(MakeCrossIntersectionPolygon(1000.0f, Prof2In2Out));
+	Snapshots.Add(MakeSplineRoad(1, FVector(7000.0f, 0.0f, 0.0f), FVector(1000.0f, 0.0f, 0.0f), Prof2In2Out, false, false));
+	Snapshots.Add(MakeSplineRoad(2, FVector(0.0f, 7000.0f, 0.0f), FVector(0.0f, 1000.0f, 0.0f), Prof2In2Out, false, false));
+
+	TestTrue(TEXT("写实建筑街区重建成功"), GenActor->RebuildFromSnapshotArray(Snapshots));
+	const FRoadsideDistrictStats Stats = GenActor->GetLastDistrictStats();
+	TestTrue(FString::Printf(TEXT("应生成多栋写实建筑 (actual=%d)"), Stats.BuildingCount), Stats.BuildingCount >= 4);
+	TestTrue(FString::Printf(TEXT("长直路段应生成 CitySample 公交站亭 (actual=%d)"), Stats.BusShelterCount), Stats.BusShelterCount >= 1);
+
+	int32 RealisticWallInstances = 0;
+	int32 RoofSlabInstances = 0;
+	int32 RoofPropInstances = 0;
+	int32 BusStopInstances = 0;
+	int32 LegacyCartoonInstances = 0;
+	double MaxBuildingTopZ = 0.0;
+
+	for (const TPair<TObjectPtr<UStaticMesh>, TObjectPtr<UInstancedStaticMeshComponent>>& Pair : GenActor->GetRoadsideDistrictISMSet().MeshToISM)
+	{
+		const UStaticMesh* Mesh = Pair.Key.Get();
+		const UInstancedStaticMeshComponent* ISM = Pair.Value.Get();
+		if (!Mesh || !IsValid(ISM) || ISM->GetInstanceCount() == 0) continue;
+
+		const FString Path = Mesh->GetPathName();
+		const FString Name = Mesh->GetName();
+		const int32 Count = ISM->GetInstanceCount();
+
+		if (Path.Contains(TEXT("/Game/Building/")))
+		{
+			RealisticWallInstances += Count;
+			const double RawMaxZ = Mesh->GetBoundingBox().Max.Z;
+			for (int32 i = 0; i < Count; ++i)
+			{
+				FTransform XF;
+				ISM->GetInstanceTransform(i, XF, true);
+				MaxBuildingTopZ = FMath::Max(MaxBuildingTopZ, XF.GetLocation().Z + RawMaxZ * XF.GetScale3D().Z);
+			}
+		}
+		else if (Mesh == DS.Roof_FlatCapSlab.Get())
+		{
+			RoofSlabInstances += Count;
+		}
+		else if (Mesh == DS.Roof_ACUnit.Get() || Mesh == DS.Roof_DoorStair.Get() || Mesh == DS.Roof_Exhaust.Get())
+		{
+			RoofPropInstances += Count;
+		}
+		else if (Mesh == DS.Prop_BusShelter.Get())
+		{
+			BusStopInstances += Count;
+		}
+		else if (Name.StartsWith(TEXT("SM_MBK_Res_")) || Name.StartsWith(TEXT("SM_MBK_Com_")) || Name.StartsWith(TEXT("SM_MBK_Ind_")) || Name.Contains(TEXT("PalmTree")))
+		{
+			LegacyCartoonInstances += Count;
+		}
+	}
+
+	TestTrue(FString::Printf(TEXT("应生成 CitySample 写实模块化墙体与转角实例 (actual=%d)"), RealisticWallInstances), RealisticWallInstances >= 40);
+	TestTrue(FString::Printf(TEXT("应生成与建筑配套的写实混凝土屋顶封板 (actual=%d)"), RoofSlabInstances), RoofSlabInstances >= 4);
+	TestTrue(FString::Printf(TEXT("应生成屋顶空调/排风/楼梯间设备 (actual=%d)"), RoofPropInstances), RoofPropInstances >= 4);
+	TestTrue(FString::Printf(TEXT("应生成 SM_CTY_BusStop 公交站亭实例 (actual=%d)"), BusStopInstances), BusStopInstances >= 1);
+	TestEqual(TEXT("启用写实套件后严禁再生成旧卡通住宅/商铺/工业墙体或低模棕榈树"), LegacyCartoonInstances, 0);
+	TestTrue(FString::Printf(TEXT("1-3 层写实低矮建筑最高顶面应 <= 1250 cm 守住 3/4 俯视净空红线 (actual=%.1f cm)"), MaxBuildingTopZ),
+		MaxBuildingTopZ > 300.0 && MaxBuildingTopZ <= 1250.0);
 
 	TestWorld->DestroyWorld(false);
 	return true;

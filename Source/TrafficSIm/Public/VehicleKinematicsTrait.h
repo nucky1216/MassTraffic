@@ -62,5 +62,13 @@ public:
 	UPROPERTY(EditAnywhere, Category = "Kinematics|Crash", meta = (DisplayName = "碰撞物理破坏配置"))
 	FVehicleCrashProfile CrashProfile;
 
+	/** 离线烘焙的腰线高度带 8~10 顶点 2D 凸包轮廓（本地坐标系 cm，剔除后视镜，用于精确 SAT+TOI 碰撞检测） */
+	UPROPERTY(EditAnywhere, Category = "Kinematics|Collision", meta = (DisplayName = "腰线2D碰撞凸包轮廓(cm)"))
+	TArray<FVector2D> CollisionHull2D;
+
+	/** 2D 碰撞凸包外接圆半径 (cm)（0 表示构建模板时自动由 CollisionHull2D 计算） */
+	UPROPERTY(EditAnywhere, Category = "Kinematics|Collision", meta = (DisplayName = "2D碰撞外接圆半径(cm)", ClampMin = "0.0", ClampMax = "2000.0"))
+	float CollisionBoundingRadiusCm = 0.0f;
+
 	virtual void BuildTemplate(FMassEntityTemplateBuildContext& BuildContext, const UWorld& World) const override;
 };

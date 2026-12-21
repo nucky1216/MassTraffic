@@ -774,8 +774,9 @@ void ATrafficCrashVehicleActor::InitializeFromCrashRequest(
 	const float VerticalLift = EffectiveCfg.bAllowVerticalLift
 		? FMath::Clamp(ImpactMag * 0.14f * ImpulseScale, 0.0f, 190.0f)
 		: 0.0f;
-	const FVector InitialVel = Request.PreImpactVelocityCmPerSec * FMath::Clamp(0.25f + 0.30f * ImpulseScale, 0.15f, 0.65f)
-		+ SafeImpulseDir * (ImpactMag * 0.45f * ImpulseScale)
+	// 压低背离反向弹开系数 (0.45 -> 0.07)，让两车靠真实撞前动量与 Chaos 刚体贴面接触自然止停，不再撞完被隔空弹开 30~40cm
+	const FVector InitialVel = Request.PreImpactVelocityCmPerSec * FMath::Clamp(0.16f + 0.18f * ImpulseScale, 0.10f, 0.45f)
+		+ SafeImpulseDir * (ImpactMag * 0.07f * ImpulseScale)
 		+ FVector(0.0, 0.0, VerticalLift);
 	RootChassisBox->SetPhysicsLinearVelocity(InitialVel);
 

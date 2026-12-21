@@ -1000,6 +1000,7 @@ bool FTrafficSimConflictCollisionTriggerTest::RunTest(const FString& Parameters)
 	SimConfig->VehicleTypes.Add(TypeEntry);
 	SimConfig->bAutoCalibrateVehicleLengthFromMeshBounds = false;
 	SimConfig->bEnableIntersectionCollisionDetection = true;
+	SimConfig->CollisionDetectionMode = ETrafficCollisionDetectionMode::AlwaysInIntersections;
 
 	FString InitErr;
 	TestTrue(TEXT("InitializeSimulationRuntime succeeds"), Traffic->InitializeSimulationRuntime(SimConfig, InitErr));

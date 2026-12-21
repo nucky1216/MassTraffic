@@ -181,6 +181,12 @@ public:
 	/** 检查是否仍存在无法通过 ActiveSignalPlans 重绑的旧版遗留信号绑定 */
 	bool HasLegacyUnrebindableSignalBindings() const;
 
+	/** 查询指定路口是否需要执行冲突碰撞检测（无信号控制 / 存在冲突放行相位 / 存在清空期不足<1.5s相位时返回 true；合法无冲突方案返回 false 实现 0 开销早退） */
+	bool DoesZoneNeedConflictCollisionCheck(int32 ZoneIndex) const;
+
+	/** 刷新指定路口的信号冲突碰撞检测需求缓存 */
+	void RefreshZoneConflictCollisionCache(int32 ZoneIndex);
+
 	/** 确保当前世界内所有匹配条件的路口激活默认信号方案并刷新信号快照表 */
 	int32 EnsureAllIntersectionsSignalPlansActive(const FZoneGraphTagFilter& TagFilter);
 
@@ -215,6 +221,7 @@ private:
 	const UTrafficSimSubsystem* TrafficSimSubsystem = nullptr;
 	TArray<ELaneSignalState> LaneSignalSnapshots;
 	TMap<int32, bool> ZoneClearanceStates;
+	TMap<int32, bool> ZoneConflictCollisionNeedMap;
 	TMap<int32, FIntersectionSignalPlan> PendingSignalPlanUpdates;
 	TMap<int32, FSignalPreviewLampOverride> PreviewLampOverrides;
 	TSet<int32> SubsystemDrivenZones;

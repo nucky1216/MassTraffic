@@ -49,6 +49,12 @@ public:
 	/** 获取按预设解析并生效的碰撞破坏配置 */
 	FTrafficCrashSeverityConfig GetEffectiveCrashSeverityConfig() const;
 
+	/** 判断给定世界坐标是否满足近景相机距离门控，可派生 Chaos 物理破坏 Actor（远景返回 false，0 Chaos 开销） */
+	bool ShouldSpawnCrashPhysicsAtLocation(const FVector& WorldLocation) const;
+
+	/** 查询已托管物理事故车的当前实时世界位置（供调试标记/镜头追踪跟随） */
+	bool GetCrashActorWorldLocation(FMassEntityHandle EntityHandle, FVector& OutLocation) const;
+
 	int32 GetActiveCrashActorCount() const { return ActiveCrashActors.Num(); }
 	int32 GetActiveDebrisActorCount() const { return ActiveDebrisActors.Num(); }
 
@@ -82,6 +88,7 @@ private:
 	TObjectPtr<UStaticMesh> FallbackShardCubeMesh = nullptr;
 
 	TSet<uint64> SpawnedEntityKeys;
+	TMap<uint64, TWeakObjectPtr<ATrafficCrashVehicleActor>> CrashActorByEntityKey;
 	FTrafficCrashSeverityConfig ActiveCrashSeverityConfig;
 	int32 AudioRoundRobinCursor = 0;
 	bool bSharedAssetsScanned = false;

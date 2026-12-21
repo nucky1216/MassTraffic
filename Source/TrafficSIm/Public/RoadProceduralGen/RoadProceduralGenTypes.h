@@ -735,6 +735,15 @@ struct TRAFFICSIM_API FRoadsideDistrictStats
 	int32 StreetTreeCount = 0;
 
 	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural|District")
+	int32 TreeBaseCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural|District")
+	int32 BenchCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural|District")
+	int32 TrashBinCount = 0;
+
+	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural|District")
 	int32 BusShelterCount = 0;
 
 	UPROPERTY(BlueprintReadOnly, Category = "RoadProcedural|District")

@@ -35,6 +35,7 @@
 #include "TrafficCollisionCrashSubsystem.h"
 #include "TrafficSimulationStepProcessor.h"
 #include "RoadChannelizationSplitter.h"
+#include "VehicleKinematicsTrait.h"
 
 static TAutoConsoleVariable<int32> CVarTrafficUseFixedStepSubstepping(
 	TEXT("TrafficSim.Time.UseFixedStepSubstepping"),
@@ -76,6 +77,18 @@ static TAutoConsoleVariable<int32> CVarTrafficSimTransitionLookahead(
 	TEXT("TrafficSim.Routing.TransitionLookahead"),
 	1,
 	TEXT("进入过渡段分叉口(RoadTransition)时是否启用前瞻选道(避死路/匹配期望转向/按排队长度均衡) (1=启用, 0=关闭)"),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarTrafficStagingDockRuntimeModeOverride(
+	TEXT("TrafficSim.StagingDock.RuntimeMode"),
+	-1,
+	TEXT("运行态 3D 发车台模式覆盖 (-1=跟随配置, 0=FadeOutOnRun淡出隐藏, 1=LiveDispatchQueue实时滚动队列, 2=HeroGateOnly仅保留主角待发口)"),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarTrafficStagingDockMaxVisibleSlotsOverride(
+	TEXT("TrafficSim.StagingDock.MaxVisibleSlotsPerGate"),
+	-1,
+	TEXT("每座 3D 发车台最大可视排队槽位数覆盖 (-1=跟随配置, >0 覆盖)"),
 	ECVF_Default);
 
 namespace
@@ -379,6 +392,14 @@ void UTrafficSimSubsystem::Deinitialize()
 	OwnedVehicleConfigTypes.Empty();
 	CachedVehicleLengths.Empty();
 	CachedVehicleWidths.Empty();
+	CachedVehiclePreviewMeshes.Empty();
+	ODRoutingTable.Reset();
+	DispatchRuntime.Reset();
+	ActiveDemandSchedule = FTrafficDemandSchedule();
+	RunTelemetrySnapshot.Reset(0);
+	bHasActiveDemandSchedule = false;
+	SupplementGateCooldowns.Empty();
+	NextSupplementVehicleSerial = 1;
 	IntersectionConflicts.Empty();
 	LaneToConflictIndices.Empty();
 	RecordedCollisions.Empty();
@@ -2409,6 +2430,11 @@ float UTrafficSimSubsystem::GetLaneSpeedByTagDeterministic(
 
 int32 UTrafficSimSubsystem::PickVehicleTypeIndexDeterministic()
 {
+	return PickVehicleTypeIndexFromStream(ManagedRandomStream);
+}
+
+int32 UTrafficSimSubsystem::PickVehicleTypeIndexFromStream(FRandomStream& Stream) const
+{
 	if (OwnedVehicleConfigTypes.Num() <= 1 || EntityTemplates.Num() <= 1)
 	{
 		return 0;
@@ -2421,9 +2447,9 @@ int32 UTrafficSimSubsystem::PickVehicleTypeIndexDeterministic()
 	}
 	if (TotalWeight <= KINDA_SMALL_NUMBER)
 	{
-		return ManagedRandomStream.RandHelper(Count);
+		return Stream.RandHelper(Count);
 	}
-	float Roll = ManagedRandomStream.FRandRange(0.0f, TotalWeight);
+	float Roll = Stream.FRandRange(0.0f, TotalWeight);
 	for (int32 Idx = 0; Idx < Count; ++Idx)
 	{
 		Roll -= FMath::Max(0.0f, OwnedVehicleConfigTypes[Idx].Proportion);
@@ -2496,6 +2522,7 @@ bool UTrafficSimSubsystem::InitializeSimulationRuntime(const UTrafficSimulationC
 	EntityTemplates.Reset();
 	CachedVehicleLengths.Reset();
 	CachedVehicleWidths.Reset();
+	CachedVehiclePreviewMeshes.Reset();
 	UMassRepresentationSubsystem* RepSubsystem = UWorld::GetSubsystem<UMassRepresentationSubsystem>(OwnerWorld);
 	for (const FMassSpawnedEntityType& Type : Config->VehicleTypes)
 	{
@@ -2568,7 +2595,51 @@ bool UTrafficSimSubsystem::InitializeSimulationRuntime(const UTrafficSimulationC
 
 		float ResolvedLength = ManualLength;
 		float ResolvedWidth = ManualWidth;
+		float ResolvedHeight = 155.0f;
 		bool bCalibratedFromMesh = false;
+		FTrafficVehiclePreviewMeshDesc PreviewDesc;
+
+		// 无论是否开启长度自动校准，均提取路线 C 车身与独立四轮预览资产供 3D 发车台合批渲染
+		for (const UMassEntityTraitBase* Trait : EntityConfig->GetConfig().GetTraits())
+		{
+			if (const UMassVisualizationTrait* VisTrait = Cast<UMassVisualizationTrait>(Trait))
+			{
+				const FStaticMeshInstanceVisualizationDesc& VisDesc = VisTrait->StaticMeshInstanceDesc;
+				if (!PreviewDesc.BodyMesh.IsValid())
+				{
+					for (const FMassStaticMeshInstanceVisualizationMeshDesc& MeshDesc : VisDesc.Meshes)
+					{
+						if (IsValid(MeshDesc.Mesh))
+						{
+							PreviewDesc.BodyMesh = MeshDesc.Mesh;
+							PreviewDesc.BodyTransformOffset = VisDesc.bUseTransformOffset ? VisDesc.TransformOffset : FTransform::Identity;
+							PreviewDesc.BodyMaterialOverrides.Reset();
+							for (UMaterialInterface* MatOverride : MeshDesc.MaterialOverrides)
+							{
+								PreviewDesc.BodyMaterialOverrides.Add(MatOverride);
+							}
+							const FBox BodyBox = MeshDesc.Mesh->GetBoundingBox().TransformBy(PreviewDesc.BodyTransformOffset);
+							if (BodyBox.IsValid)
+							{
+								ResolvedHeight = FMath::Clamp(static_cast<float>(BodyBox.Max.Z - BodyBox.Min.Z), 110.0f, 450.0f);
+							}
+							break;
+						}
+					}
+				}
+			}
+			else if (const UVehicleKinematicsTrait* KinTrait = Cast<UVehicleKinematicsTrait>(Trait))
+			{
+				if (IsValid(KinTrait->WheelMesh) && !KinTrait->WheelMounts.IsEmpty())
+				{
+					PreviewDesc.WheelMesh = KinTrait->WheelMesh;
+					PreviewDesc.WheelMounts = KinTrait->WheelMounts;
+					PreviewDesc.BaseWheelRadiusCm = FMath::Max(10.0f, KinTrait->BaseWheelRadiusCm);
+					PreviewDesc.BaseWheelWidthCm = FMath::Max(5.0f, KinTrait->BaseWheelWidthCm);
+				}
+			}
+		}
+
 		const bool bAllowMeshCalibration = Config->bAutoCalibrateVehicleLengthFromMeshBounds
 			&& (CVarTrafficAutoCalibrateVehicleLength.GetValueOnGameThread() != 0);
 		if (bAllowMeshCalibration)
@@ -2588,10 +2659,23 @@ bool UTrafficSimSubsystem::InitializeSimulationRuntime(const UTrafficSimulationC
 			if (MaxMeshLength <= 100.0f && RepSubsystem && StaticMeshDescIdx >= 0)
 			{
 				FMassInstancedStaticMeshInfoArrayView MeshInfos = RepSubsystem->GetMutableInstancedStaticMeshInfos();
+				const FStaticMeshInstanceVisualizationDesc& RepDesc = MeshInfos[StaticMeshDescIdx].GetDesc();
 				float LenX = 0.0f, WidthY = 0.0f;
-				MeasureVisualDescDimensions(MeshInfos[StaticMeshDescIdx].GetDesc(), LenX, WidthY);
+				MeasureVisualDescDimensions(RepDesc, LenX, WidthY);
 				MaxMeshLength = FMath::Max(MaxMeshLength, LenX);
 				MaxMeshWidth = FMath::Max(MaxMeshWidth, WidthY);
+				if (!PreviewDesc.BodyMesh.IsValid())
+				{
+					for (const FMassStaticMeshInstanceVisualizationMeshDesc& MeshDesc : RepDesc.Meshes)
+					{
+						if (IsValid(MeshDesc.Mesh))
+						{
+							PreviewDesc.BodyMesh = MeshDesc.Mesh;
+							PreviewDesc.BodyTransformOffset = RepDesc.bUseTransformOffset ? RepDesc.TransformOffset : FTransform::Identity;
+							break;
+						}
+					}
+				}
 			}
 			if (MaxMeshLength > 100.0f)
 			{
@@ -2604,10 +2688,15 @@ bool UTrafficSimSubsystem::InitializeSimulationRuntime(const UTrafficSimulationC
 			}
 		}
 
+		PreviewDesc.VehicleLengthCm = FMath::Max(200.0f, ResolvedLength);
+		PreviewDesc.VehicleWidthCm = ResolvedWidth;
+		PreviewDesc.VehicleHeightCm = ResolvedHeight;
+
 		OwnedVehicleConfigTypes.Add(Type);
 		EntityTemplates.Add(&Template);
 		CachedVehicleLengths.Add(FMath::Max(200.0f, ResolvedLength));
 		CachedVehicleWidths.Add(ResolvedWidth);
+		CachedVehiclePreviewMeshes.Add(MoveTemp(PreviewDesc));
 		UE_LOG(LogTrafficSim, Log, TEXT("InitializeSimulationRuntime: 车型[%d] %s 车长=%s (手填=%.1f -> 生效=%.1f cm, 宽=%.1f cm)"),
 			EntityTemplates.Num() - 1,
 			*EntityConfig->GetName(),
@@ -2635,6 +2724,12 @@ bool UTrafficSimSubsystem::InitializeSimulationRuntime(const UTrafficSimulationC
 	InitializeLaneToEntitiesMap();
 	RebuildManagedSpawnSources();
 	RebuildIntersectionConflictTable();
+
+	if (bHasActiveDemandSchedule)
+	{
+		FString ScheduleError;
+		ApplyDemandSchedule(ActiveDemandSchedule, ScheduleError);
+	}
 
 	if (UTrafficLightSubsystem* Lights = OwnerWorld->GetSubsystem<UTrafficLightSubsystem>())
 	{
@@ -2790,6 +2885,19 @@ void UTrafficSimSubsystem::RefreshManagedSpawnSourcesAfterGraphRebuild()
 	}
 	RebuildManagedSpawnSources();
 	RebuildIntersectionConflictTable();
+
+	if (bHasActiveDemandSchedule)
+	{
+		FString RebuildErr;
+		RebuildODRoutingForActiveGraph(&RebuildErr);
+		DispatchRuntime.RebindAfterGraphRebuild(
+			ODRoutingTable,
+			nullptr,
+			ZoneGraphStorage,
+			[this](const int32 TypeIdx) { return GetCachedVehicleLengthForType(TypeIdx); });
+		OnDispatchScheduleChanged.Broadcast();
+		SyncHeroTrackingFrame(nullptr);
+	}
 }
 
 bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnSpec>& Specs, TArray<FMassEntityHandle>* OutSpawned)
@@ -2834,6 +2942,13 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 		float ConflictYieldProb = 0.8f;
 		int32 NextLane = INDEX_NONE;
 		FName VehID = NAME_None;
+		int32 VehicleRunId = INDEX_NONE;
+		bool bIsPlayerHeroVehicle = false;
+		int32 OriginGateIndex = INDEX_NONE;
+		int32 TargetGateIndex = INDEX_NONE;
+		int32 DesiredTurnMask = 0;
+		bool bForcedDetour = false;
+		float PaintRandomFraction = 0.5f;
 	};
 
 	TMap<int32, TArray<FPreparedSpawnItem>> GroupedItems;
@@ -2874,11 +2989,33 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 		Item.VehicleLength = GetCachedVehicleLengthForType(SafeTypeIndex);
 		Item.VehicleWidth = CachedVehicleWidths.IsValidIndex(SafeTypeIndex) ? CachedVehicleWidths[SafeTypeIndex] : 190.0f;
 		Item.ConflictYieldProb = FMath::Clamp(Spec.ConflictYieldProbability, 0.0f, 1.0f);
-		TArray<int32> NextLanes;
-		Item.NextLane = ChooseNextLaneDeterministic(Spec.LaneIndex, NextLanes);
+		Item.VehicleRunId = Spec.VehicleRunId;
+		Item.bIsPlayerHeroVehicle = Spec.bIsPlayerHeroVehicle;
+		Item.OriginGateIndex = Spec.OriginGateIndex;
+		Item.TargetGateIndex = Spec.TargetGateIndex;
+		Item.DesiredTurnMask = Spec.DesiredTurnMask;
+		Item.PaintRandomFraction = (Spec.PaintRandomFraction > 0.01f && Spec.PaintRandomFraction < 0.99f)
+			? Spec.PaintRandomFraction
+			: TrafficVehicleVisualUtil::ComputeDeterministicPaintFraction(
+				GetActiveRandomSeed(),
+				Spec.VehicleRunId != INDEX_NONE ? Spec.VehicleRunId : static_cast<int32>(NextManagedVehicleSerial),
+				SafeTypeIndex);
+		if (Spec.TargetGateIndex != INDEX_NONE && ODRoutingTable.IsBuilt())
+		{
+			bool bInitialDetour = false;
+			Item.NextLane = ChooseNextLaneForOD(Spec.LaneIndex, Spec.TargetGateIndex, Item.DesiredTurnMask, Spec.VehicleRunId, &bInitialDetour);
+			Item.bForcedDetour = bInitialDetour;
+		}
+		else
+		{
+			TArray<int32> NextLanes;
+			Item.NextLane = ChooseNextLaneDeterministic(Spec.LaneIndex, NextLanes, Spec.DesiredTurnMask);
+		}
 		Item.VehID = (Spec.VehID != NAME_None)
 			? Spec.VehID
-			: FName(*FString::Printf(TEXT("Veh_M_%llu"), NextManagedVehicleSerial++));
+			: (Spec.bIsPlayerHeroVehicle
+				? FName(*FString::Printf(TEXT("Veh_HERO_%d"), FMath::Max(1, Spec.VehicleRunId)))
+				: FName(*FString::Printf(TEXT("Veh_M_%llu"), NextManagedVehicleSerial++)));
 
 		GroupedItems.FindOrAdd(SafeTypeIndex).Add(MoveTemp(Item));
 	}
@@ -2968,9 +3105,32 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 						MoveFrag->PrevLane = INDEX_NONE;
 						MoveFrag->PrevLaneLength = 0.0f;
 						MoveFrag->bHasVisualTransform = false;
+						MoveFrag->DesiredTurnMask = Item.DesiredTurnMask;
+						MoveFrag->VehicleRunId = Item.VehicleRunId;
+						MoveFrag->bIsPlayerHeroVehicle = Item.bIsPlayerHeroVehicle;
+						MoveFrag->OriginGateIndex = static_cast<int16>(Item.OriginGateIndex);
+						MoveFrag->TargetGateIndex = static_cast<int16>(Item.TargetGateIndex);
+						MoveFrag->bRouteBrokenAtStopLine = false;
+						MoveFrag->bForcedDetour = Item.bForcedDetour;
+						MoveFrag->PaintRandomFraction = Item.PaintRandomFraction;
 					}
 
 					LiveSim->RegisterVehPlateID(Item.VehID, Entity);
+					if (Item.VehicleRunId != INDEX_NONE)
+					{
+						if (LiveSim->RunTelemetrySnapshot.PendingSpawnCount > 0)
+						{
+							--LiveSim->RunTelemetrySnapshot.PendingSpawnCount;
+						}
+						++LiveSim->RunTelemetrySnapshot.ActiveInWorldCount;
+
+						LiveSim->DispatchRuntime.NotifyVehicleSpawned(
+							Item.VehicleRunId, Item.VehID, Entity, Item.LaneIndex, LiveSim->ODRoutingTable);
+						if (Item.bIsPlayerHeroVehicle)
+						{
+							LiveSim->OnHeroTrackingUpdated.Broadcast(LiveSim->DispatchRuntime.GetHeroTrackingSnapshot());
+						}
+					}
 					BroadcastIDs.Add(Item.VehID);
 					BroadcastTypes.Add(TypeIdx);
 					BroadcastPositions.Add(Item.LaneLocation.Position);
@@ -3173,9 +3333,64 @@ bool UTrafficSimSubsystem::StartManagedSimulation(FString& OutError)
 	}
 
 	bManagedSimulationRunning = true;
+	LastCountdownBroadcastRealTime = FPlatformTime::Seconds();
+
+	const bool bUseScheduledOD = HasActiveDemandSchedule() && FTrafficODRoutingTable::IsScheduledDemandEnabled();
+	if (bUseScheduledOD)
+	{
+		FString ODRoutingErr;
+		RebuildODRoutingForActiveGraph(&ODRoutingErr);
+		DispatchRuntime.ResetForNewRun(
+			ODRoutingTable,
+			ZoneGraphStorage,
+			[this](const int32 TypeIdx) { return GetCachedVehicleLengthForType(TypeIdx); });
+
+		RunTelemetrySnapshot.Reset(DispatchRuntime.GetTotalScheduledCount());
+		DispatchRuntime.SyncDetourSummary(0, 0);
+
+		// 初始化确定性后续补充车流伪随机流（相同种子每次重跑补充社会车 100% 一致）
+		SupplementRandomStream.Initialize(ActiveDemandSchedule.RandomSeed ^ 0x5A5A1337);
+		NextSupplementVehicleSerial = 1;
+		const int32 NumGates = ODRoutingTable.GetGateCount();
+		SupplementGateCooldowns.SetNum(NumGates);
+		const float BaseSupInterval = FMath::Max(0.6f, ActiveDemandSchedule.SupplementSpawnIntervalSeconds);
+		for (int32 g = 0; g < NumGates; ++g)
+		{
+			SupplementGateCooldowns[g] = SupplementRandomStream.FRandRange(BaseSupInterval * 0.6f, BaseSupInterval * 1.4f);
+		}
+
+		// t=0 瞬间将全路段预置停放的早高峰车阵（含队尾主角车）原地无缝交棒生成 Mass 实车起步
+		TArray<FTrafficDispatchSpawnOrder> PreplacedOrders;
+		DispatchRuntime.ConsumePreplacedVehiclesForRunStart(ODRoutingTable, PreplacedOrders);
+		if (!PreplacedOrders.IsEmpty())
+		{
+			const float ClearanceCm = FMath::Max(200.0f, ActiveSimulationConfig->MinSpawnClearanceCm);
+			const float InitialSpeedRatio = FMath::Clamp(ActiveSimulationConfig->InitialSpeedRatio, 0.0f, 1.0f);
+			const float YieldProb = FMath::Clamp(ActiveSimulationConfig->DefaultConflictYieldProbability, 0.0f, 1.0f);
+
+			TArray<FManagedVehicleSpawnSpec> PreplacedSpecs;
+			PreplacedSpecs.Reserve(PreplacedOrders.Num());
+			for (const FTrafficDispatchSpawnOrder& Order : PreplacedOrders)
+			{
+				FManagedVehicleSpawnSpec Spec;
+				if (TryBuildScheduledSpawnSpecForLane(Order.SpawnLaneIndex, Order, ClearanceCm, InitialSpeedRatio, YieldProb, Spec))
+				{
+					PreplacedSpecs.Add(MoveTemp(Spec));
+				}
+			}
+			if (!PreplacedSpecs.IsEmpty())
+			{
+				SpawnVehiclesBatch(PreplacedSpecs);
+			}
+		}
+
+		OnDispatchScheduleChanged.Broadcast();
+		OnHeroTrackingUpdated.Broadcast(DispatchRuntime.GetHeroTrackingSnapshot());
+	}
+
 	OnManagedSimulationStateChanged.Broadcast(true);
 
-	if (ActiveSimulationConfig->bSpawnInitialWaveOnStart)
+	if (!bUseScheduledOD && ActiveSimulationConfig->bSpawnInitialWaveOnStart)
 	{
 		SpawnInitialWave();
 	}
@@ -3243,6 +3458,18 @@ void UTrafficSimSubsystem::StopManagedSimulation(const bool bClearVehicles)
 		}
 	}
 
+	if (bHasActiveDemandSchedule && DispatchRuntime.HasSchedule())
+	{
+		DispatchRuntime.ResetForNewRun(
+			ODRoutingTable,
+			ZoneGraphStorage,
+			[this](const int32 TypeIdx) { return GetCachedVehicleLengthForType(TypeIdx); });
+		RunTelemetrySnapshot.Reset(DispatchRuntime.GetTotalScheduledCount());
+		DispatchRuntime.SyncDetourSummary(0, 0);
+		OnDispatchScheduleChanged.Broadcast();
+		OnHeroTrackingUpdated.Broadcast(DispatchRuntime.GetHeroTrackingSnapshot());
+	}
+
 	if (bWasRunning)
 	{
 		OnManagedSimulationStateChanged.Broadcast(false);
@@ -3263,6 +3490,66 @@ void UTrafficSimSubsystem::TickManagedSpawning(const float DeltaSeconds, FMassEn
 
 	TRACE_CPUPROFILER_EVENT_SCOPE(UTrafficSimSubsystem_TickManagedSpawning);
 
+	const float ClearanceCm = FMath::Max(200.0f, ActiveSimulationConfig->MinSpawnClearanceCm);
+	const float InitialSpeedRatio = FMath::Clamp(ActiveSimulationConfig->InitialSpeedRatio, 0.0f, 1.0f);
+	const float YieldProb = FMath::Clamp(ActiveSimulationConfig->DefaultConflictYieldProbability, 0.0f, 1.0f);
+
+	// 优先走确定性有限 OD 排班发车管线（支持分口队列游标、主角车精准发车与入口净空不足顺延）
+	if (HasActiveDemandSchedule() && FTrafficODRoutingTable::IsScheduledDemandEnabled() && ODRoutingTable.IsBuilt())
+	{
+		TArray<FTrafficDispatchSpawnOrder> Orders;
+		TArray<int32> DirtyGates;
+		DispatchRuntime.AdvanceFixedStep(
+			DeltaSeconds,
+			ODRoutingTable,
+			[this, ClearanceCm](const int32 LaneIdx, const int32 VehicleTypeIdx) -> bool
+			{
+				return IsEntryLaneClearForScheduledSpawn(LaneIdx, VehicleTypeIdx, ClearanceCm);
+			},
+			[this](const int32 LaneIdx) -> int32
+			{
+				return GetLaneQueueCountForRouting(LaneIdx);
+			},
+			Orders,
+			DirtyGates);
+
+		if (!Orders.IsEmpty())
+		{
+			TArray<FManagedVehicleSpawnSpec> Specs;
+			Specs.Reserve(Orders.Num());
+			for (const FTrafficDispatchSpawnOrder& Order : Orders)
+			{
+				FManagedVehicleSpawnSpec Spec;
+				if (TryBuildScheduledSpawnSpecForLane(Order.SpawnLaneIndex, Order, ClearanceCm, InitialSpeedRatio, YieldProb, Spec))
+				{
+					Specs.Add(MoveTemp(Spec));
+				}
+			}
+			if (!Specs.IsEmpty())
+			{
+				SpawnVehiclesBatch(Specs);
+			}
+		}
+
+		for (const int32 DirtyGateIdx : DirtyGates)
+		{
+			FTrafficGateDispatchQueueSnapshot GateSnap;
+			if (GetGateDispatchQueueSnapshot(DirtyGateIdx, GateSnap))
+			{
+				OnGateDispatchQueueUpdated.Broadcast(GateSnap);
+			}
+		}
+
+		RunTelemetrySnapshot.ElapsedSimTime = DispatchRuntime.GetElapsedSimTime();
+
+		// 后续确定性种子补充社会车流（无需悬空发车台，同种子每次重跑 100% 一致）
+		if (ActiveDemandSchedule.bEnableDeterministicSupplementFlow)
+		{
+			TickDeterministicSupplementFlow(DeltaSeconds, ClearanceCm, InitialSpeedRatio, YieldProb);
+		}
+		return;
+	}
+
 	int32 ActiveVehicleCount = 0;
 	for (const TPair<int32, TArray<FLaneVehicle>>& Pair : LaneToEntitiesMap)
 	{
@@ -3276,9 +3563,6 @@ void UTrafficSimSubsystem::TickManagedSpawning(const float DeltaSeconds, FMassEn
 	}
 
 	const float Interval = FMath::Max(0.2f, ActiveSimulationConfig->SpawnIntervalSeconds);
-	const float ClearanceCm = FMath::Max(200.0f, ActiveSimulationConfig->MinSpawnClearanceCm);
-	const float InitialSpeedRatio = FMath::Clamp(ActiveSimulationConfig->InitialSpeedRatio, 0.0f, 1.0f);
-	const float YieldProb = FMath::Clamp(ActiveSimulationConfig->DefaultConflictYieldProbability, 0.0f, 1.0f);
 
 	TArray<FManagedVehicleSpawnSpec> Specs;
 	for (FTrafficSpawnSource& Source : ManagedSpawnSources)
@@ -3346,6 +3630,12 @@ void UTrafficSimSubsystem::ReportTrafficCollision(const FTrafficCollisionEvent& 
 		*Event.VehicleIdB.ToString(),
 		Event.ImpactLocation.X,
 		Event.ImpactLocation.Y);
+	if (HasActiveDemandSchedule())
+	{
+		DispatchRuntime.NotifyVehicleCollided(Event.VehicleIdA, Event.ImpactLocation);
+		DispatchRuntime.NotifyVehicleCollided(Event.VehicleIdB, Event.ImpactLocation);
+		OnHeroTrackingUpdated.Broadcast(DispatchRuntime.GetHeroTrackingSnapshot());
+	}
 	OnTrafficCollisionOccurred.Broadcast(Event);
 }
 
@@ -3372,9 +3662,42 @@ bool UTrafficSimSubsystem::IsIntersectionConflictYieldEnabled() const
 	return !IsValid(ActiveSimulationConfig) || ActiveSimulationConfig->bEnableIntersectionConflictYield;
 }
 
+static TAutoConsoleVariable<int32> CVarTrafficCollisionDetectionModeOverride(
+	TEXT("TrafficSim.Collision.DetectionMode"),
+	-1,
+	TEXT("路口碰撞检测按需开关覆盖 (-1=跟随 DA_TrafficConfig, 0=Off关闭, 1=AutoOnConflict按冲突按需开启, 2=AlwaysInIntersections全路口开启)"),
+	ECVF_Default);
+
 bool UTrafficSimSubsystem::IsIntersectionCollisionDetectionEnabled() const
 {
-	return !IsValid(ActiveSimulationConfig) || ActiveSimulationConfig->bEnableIntersectionCollisionDetection;
+	return GetEffectiveCollisionDetectionMode() != ETrafficCollisionDetectionMode::Off;
+}
+
+ETrafficCollisionDetectionMode UTrafficSimSubsystem::GetEffectiveCollisionDetectionMode() const
+{
+	const int32 OverrideVal = CVarTrafficCollisionDetectionModeOverride.GetValueOnGameThread();
+	if (OverrideVal == 0)
+	{
+		return ETrafficCollisionDetectionMode::Off;
+	}
+	if (OverrideVal == 1)
+	{
+		return ETrafficCollisionDetectionMode::AutoOnConflict;
+	}
+	if (OverrideVal == 2)
+	{
+		return ETrafficCollisionDetectionMode::AlwaysInIntersections;
+	}
+
+	if (!IsValid(ActiveSimulationConfig))
+	{
+		return ETrafficCollisionDetectionMode::AutoOnConflict;
+	}
+	if (!ActiveSimulationConfig->bEnableIntersectionCollisionDetection)
+	{
+		return ETrafficCollisionDetectionMode::Off;
+	}
+	return ActiveSimulationConfig->CollisionDetectionMode;
 }
 
 float UTrafficSimSubsystem::GetAccidentClearDurationSeconds() const
@@ -3556,6 +3879,806 @@ void UTrafficSimSubsystem::StepFixedSimulationFrame(const float RealDeltaSeconds
 			FMassProcessingContext StepCtx(EntityManager, ScaledDt);
 			UE::Mass::Executor::Run(*StepProcessor, StepCtx);
 		}
+	}
+
+	if (HasActiveDemandSchedule())
+	{
+		SyncHeroTrackingFrame(&EntityManager);
+
+		// 5Hz 低频节流刷新待发倒计时，防止高帧率下每帧重排队列列表 UI
+		const double NowReal = FPlatformTime::Seconds();
+		if (NowReal - LastCountdownBroadcastRealTime >= 0.2)
+		{
+			LastCountdownBroadcastRealTime = NowReal;
+			BroadcastAllGateSnapshots();
+		}
+	}
+}
+
+void UTrafficSimSubsystem::ResolveActiveZoneGraphPointers()
+{
+	UWorld* OwnerWorld = GetWorld();
+	if (!OwnerWorld)
+	{
+		return;
+	}
+	World = OwnerWorld;
+	if (IsValid(ZoneGraphData) && !ZoneGraphData->IsActorBeingDestroyed())
+	{
+		ZoneGraphStorage = &ZoneGraphData->GetStorage();
+		mutableZoneGraphSotrage = &ZoneGraphData->GetStorageMutable();
+		return;
+	}
+
+	for (TActorIterator<AZoneGraphData> It(OwnerWorld); It; ++It)
+	{
+		AZoneGraphData* CandidateData = *It;
+		if (IsValid(CandidateData) && !CandidateData->IsActorBeingDestroyed())
+		{
+			ZoneGraphData = CandidateData;
+			ZoneGraphStorage = &CandidateData->GetStorage();
+			mutableZoneGraphSotrage = &CandidateData->GetStorageMutable();
+			break;
+		}
+	}
+}
+
+void UTrafficSimSubsystem::RebuildODRoutingForActiveGraph(FString* OutError)
+{
+	ResolveActiveZoneGraphPointers();
+	if (!ZoneGraphStorage)
+	{
+		if (OutError)
+		{
+			*OutError = TEXT("当前世界未找到有效的 ZoneGraphStorage，无法构建 OD 路由表。");
+		}
+		return;
+	}
+
+	TConstArrayView<FZoneShapeSnapshot> Snapshots;
+	if (IsValid(ZoneGraphData))
+	{
+		Snapshots = ZoneGraphData->GetShapeSnapshots();
+	}
+	const FZoneGraphTagFilter* IntersectionFilter = IsValid(ActiveSimulationConfig)
+		? &ActiveSimulationConfig->IntersectionTagFilter
+		: nullptr;
+
+	ODRoutingTable.Rebuild(
+		*ZoneGraphStorage,
+		ActiveDemandSchedule.Gates,
+		Snapshots,
+		ConnectorTag,
+		IntersectionFilter,
+		OutError);
+}
+
+bool UTrafficSimSubsystem::ApplyDemandSchedule(const FTrafficDemandSchedule& Schedule, FString& OutError)
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(UTrafficSimSubsystem_ApplyDemandSchedule);
+	OutError.Reset();
+
+	ActiveDemandSchedule = Schedule;
+	RebuildODRoutingForActiveGraph(&OutError);
+	if (!ODRoutingTable.IsBuilt())
+	{
+		bHasActiveDemandSchedule = false;
+		return false;
+	}
+
+	TArray<float> Weights;
+	Weights.Reserve(OwnedVehicleConfigTypes.Num());
+	for (const FMassSpawnedEntityType& Type : OwnedVehicleConfigTypes)
+	{
+		Weights.Add(FMath::Max(0.0f, Type.Proportion));
+	}
+
+	if (!DispatchRuntime.BuildFromSchedule(
+		ActiveDemandSchedule,
+		ODRoutingTable,
+		Weights,
+		OutError,
+		ZoneGraphStorage,
+		[this](const int32 TypeIdx) { return GetCachedVehicleLengthForType(TypeIdx); }))
+	{
+		bHasActiveDemandSchedule = false;
+		return false;
+	}
+
+	bHasActiveDemandSchedule = true;
+	RunTelemetrySnapshot.Reset(DispatchRuntime.GetTotalScheduledCount());
+	DispatchRuntime.SyncDetourSummary(0, 0);
+	for (const FTrafficResolvedGateBinding& Gate : ODRoutingTable.GetResolvedGates())
+	{
+		UE_LOG(LogTrafficSim, Log,
+			TEXT("ApplyDemandSchedule Gate[%s] (%s): Zone=%d, Anchor=(%.0f, %.0f, %.0f), Inward=(%.2f, %.2f), EntryLanes=%d, ExitLanes=%d"),
+			*Gate.GateId.ToString(),
+			*Gate.DisplayName.ToString(),
+			Gate.FixedTrunkZoneIndex,
+			Gate.ResolvedAnchorLocation.X,
+			Gate.ResolvedAnchorLocation.Y,
+			Gate.ResolvedAnchorLocation.Z,
+			Gate.InwardDirection.X,
+			Gate.InwardDirection.Y,
+			Gate.EntryLaneIndices.Num(),
+			Gate.ExitLaneIndices.Num());
+	}
+	OnDispatchScheduleChanged.Broadcast();
+	OnHeroTrackingUpdated.Broadcast(DispatchRuntime.GetHeroTrackingSnapshot());
+	return true;
+}
+
+void UTrafficSimSubsystem::ClearDemandSchedule()
+{
+	bHasActiveDemandSchedule = false;
+	ActiveDemandSchedule = FTrafficDemandSchedule();
+	DispatchRuntime.Reset();
+	ODRoutingTable.Reset();
+	OnDispatchScheduleChanged.Broadcast();
+	OnHeroTrackingUpdated.Broadcast(DispatchRuntime.GetHeroTrackingSnapshot());
+}
+
+void UTrafficSimSubsystem::GetStagingDockSnapshots(TArray<FTrafficGateDispatchQueueSnapshot>& OutSnapshots, const int32 MaxUpcomingPerGate) const
+{
+	OutSnapshots.Reset();
+	if (!HasActiveDemandSchedule() || !ODRoutingTable.IsBuilt())
+	{
+		return;
+	}
+
+	DispatchRuntime.BuildAllActiveGateSnapshots(
+		ODRoutingTable,
+		[this](const int32 TypeIdx) { return ResolveVehicleDisplayMeta(TypeIdx); },
+		MaxUpcomingPerGate,
+		OutSnapshots);
+}
+
+bool UTrafficSimSubsystem::GetGateDispatchQueueSnapshot(const int32 GateIndex, FTrafficGateDispatchQueueSnapshot& OutSnapshot, const int32 MaxUpcomingPerGate) const
+{
+	if (!HasActiveDemandSchedule() || !ODRoutingTable.IsBuilt())
+	{
+		return false;
+	}
+	return DispatchRuntime.BuildGateSnapshot(
+		GateIndex,
+		ODRoutingTable,
+		[this](const int32 TypeIdx) { return ResolveVehicleDisplayMeta(TypeIdx); },
+		MaxUpcomingPerGate,
+		OutSnapshot);
+}
+
+void UTrafficSimSubsystem::NotifyHeroStagingSlotTransform(const FTransform& SlotTransform)
+{
+	DispatchRuntime.SetHeroStagingSlotTransform(SlotTransform);
+	if (HasActiveDemandSchedule())
+	{
+		OnHeroTrackingUpdated.Broadcast(DispatchRuntime.GetHeroTrackingSnapshot());
+	}
+}
+
+bool UTrafficSimSubsystem::GetVehiclePreviewMeshDesc(const int32 TypeIndex, FTrafficVehiclePreviewMeshDesc& OutDesc) const
+{
+	if (CachedVehiclePreviewMeshes.IsValidIndex(TypeIndex))
+	{
+		OutDesc = CachedVehiclePreviewMeshes[TypeIndex];
+		return OutDesc.IsValid();
+	}
+	return false;
+}
+
+FTrafficVehicleDisplayMeta UTrafficSimSubsystem::ResolveVehicleDisplayMeta(const int32 TypeIndex) const
+{
+	FTrafficVehicleDisplayMeta Result;
+	if (IsValid(ActiveSimulationConfig))
+	{
+		// 1. 优先按 SoftObjectPtr<UMassEntityConfigAsset> 精确匹配，避免调整数组顺序导致错位
+		if (OwnedVehicleConfigTypes.IsValidIndex(TypeIndex))
+		{
+			const FSoftObjectPath TargetPath = OwnedVehicleConfigTypes[TypeIndex].EntityConfig.ToSoftObjectPath();
+			for (const FTrafficVehicleDisplayMeta& Candidate : ActiveSimulationConfig->VehicleDisplayMetas)
+			{
+				if (!Candidate.EntityConfig.IsNull() && Candidate.EntityConfig.ToSoftObjectPath() == TargetPath)
+				{
+					Result = Candidate;
+					break;
+				}
+			}
+		}
+
+		// 2. 若未按资产路径匹配到，则按索引回退
+		if (Result.DisplayName.IsEmpty() && ActiveSimulationConfig->VehicleDisplayMetas.IsValidIndex(TypeIndex))
+		{
+			const FTrafficVehicleDisplayMeta& IndexedMeta = ActiveSimulationConfig->VehicleDisplayMetas[TypeIndex];
+			if (IndexedMeta.EntityConfig.IsNull())
+			{
+				Result = IndexedMeta;
+			}
+		}
+	}
+
+	if (Result.DisplayName.IsEmpty())
+	{
+		if (OwnedVehicleConfigTypes.IsValidIndex(TypeIndex) && !OwnedVehicleConfigTypes[TypeIndex].EntityConfig.IsNull())
+		{
+			FString AssetName = OwnedVehicleConfigTypes[TypeIndex].EntityConfig.GetAssetName();
+			AssetName.RemoveFromStart(TEXT("DA_MassTraffic_CNVeh_"));
+			AssetName.RemoveFromStart(TEXT("DA_MassTraffic_CS_"));
+			AssetName.RemoveFromStart(TEXT("DA_MassTraffic_"));
+			Result.DisplayName = FText::FromString(AssetName);
+		}
+		else
+		{
+			Result.DisplayName = FText::Format(NSLOCTEXT("TrafficSim", "DefaultVehTypeFmt", "通勤车辆 #{0}"), FText::AsNumber(TypeIndex + 1));
+		}
+	}
+
+	if (Result.BehaviorTooltip.IsEmpty())
+	{
+		switch (Result.VehicleRole)
+		{
+		case ETrafficVehicleRole::SlowHeavyTruck:
+			Result.BehaviorTooltip = NSLOCTEXT("TrafficSim", "TipSlowTruck", "慢起步、低加速、占双倍车位——建议拆专用道快慢分流");
+			break;
+		case ETrafficVehicleRole::AggressiveCutter:
+			Result.BehaviorTooltip = NSLOCTEXT("TrafficSim", "TipCutter", "邻道排队短时强行切线——建议均衡进口道转向负载");
+			break;
+		case ETrafficVehicleRole::YellowLightRunner:
+			Result.BehaviorTooltip = NSLOCTEXT("TrafficSim", "TipYellowRunner", "清空期仍抢行闯线——建议留足清空保护期与绿波");
+			break;
+		case ETrafficVehicleRole::EmergencyAmbulance:
+			Result.BehaviorTooltip = NSLOCTEXT("TrafficSim", "TipAmbulance", "紧急优先通行车辆——需提前排空下游并给足绿波窗口");
+			break;
+		default:
+			Result.BehaviorTooltip = NSLOCTEXT("TrafficSim", "TipStandard", "常规早高峰通勤车辆，严格遵守标线与信号灯通行");
+			break;
+		}
+	}
+
+	return Result;
+}
+
+void UTrafficSimSubsystem::RefreshDraftReachabilityForStaging(
+	const FZoneGraphStorage& CandidateStorage,
+	const TConstArrayView<FZoneShapeSnapshot> CandidateSnapshots)
+{
+	if (!HasActiveDemandSchedule() || !ODRoutingTable.IsBuilt())
+	{
+		return;
+	}
+
+	FTrafficODRoutingTable DraftRouting;
+	const FZoneGraphTagFilter* IntersectionFilter = IsValid(ActiveSimulationConfig)
+		? &ActiveSimulationConfig->IntersectionTagFilter
+		: nullptr;
+	if (DraftRouting.Rebuild(CandidateStorage, ActiveDemandSchedule.Gates, CandidateSnapshots, ConnectorTag, IntersectionFilter, nullptr))
+	{
+		DispatchRuntime.RefreshDraftReachability(ODRoutingTable, &DraftRouting, &CandidateStorage);
+		BroadcastAllGateSnapshots();
+		OnHeroTrackingUpdated.Broadcast(DispatchRuntime.GetHeroTrackingSnapshot());
+	}
+}
+
+int32 UTrafficSimSubsystem::ChooseNextLaneForOD(
+	const int32 CurLaneIndex,
+	const int32 TargetGateIndex,
+	int32& InOutDesiredTurnMask,
+	const int32 TieBreakSeed,
+	bool* OutForcedDetour) const
+{
+	if (OutForcedDetour)
+	{
+		*OutForcedDetour = false;
+	}
+	if (!ZoneGraphStorage || !ODRoutingTable.IsBuilt() || TargetGateIndex == INDEX_NONE)
+	{
+		return INDEX_NONE;
+	}
+
+	const int32 NextLane = ODRoutingTable.ChooseNextLaneForTargetGate(
+		*ZoneGraphStorage,
+		CurLaneIndex,
+		TargetGateIndex,
+		[this](const int32 LaneIdx) { return GetLaneQueueCountForRouting(LaneIdx); },
+		TieBreakSeed);
+
+	if (NextLane != INDEX_NONE)
+	{
+		InOutDesiredTurnMask = ODRoutingTable.GetNextIntersectionTurnMask(NextLane, TargetGateIndex);
+		return NextLane;
+	}
+
+	// 锁位改道偏航语义：若当前车道已因玩家修改箭头无法去原目标，但该车道仍有合法的 Outgoing 转向路径，
+	// 车辆必须按照当前已划定的车道箭头继续行驶（不再卡死在停止线），驶入非目标出口时触发偏离导航扣分！
+	InOutDesiredTurnMask = 0;
+	if (ZoneGraphStorage->Lanes.IsValidIndex(CurLaneIndex))
+	{
+		const FZoneLaneData& CurLane = ZoneGraphStorage->Lanes[CurLaneIndex];
+		TArray<int32, TInlineAllocator<8>> LegalOutgoingLanes;
+		for (int32 LinkIdx = CurLane.LinksBegin; LinkIdx < CurLane.LinksEnd; ++LinkIdx)
+		{
+			if (!ZoneGraphStorage->LaneLinks.IsValidIndex(LinkIdx))
+			{
+				continue;
+			}
+			const FZoneLaneLinkData& Link = ZoneGraphStorage->LaneLinks[LinkIdx];
+			if (Link.Type == EZoneLaneLinkType::Outgoing && ZoneGraphStorage->Lanes.IsValidIndex(Link.DestLaneIndex))
+			{
+				LegalOutgoingLanes.Add(Link.DestLaneIndex);
+			}
+		}
+		if (!LegalOutgoingLanes.IsEmpty())
+		{
+			LegalOutgoingLanes.Sort();
+			const uint32 PickIdx = static_cast<uint32>(TieBreakSeed >= 0 ? TieBreakSeed : -TieBreakSeed)
+				% static_cast<uint32>(LegalOutgoingLanes.Num());
+			if (OutForcedDetour)
+			{
+				*OutForcedDetour = true;
+			}
+			return LegalOutgoingLanes[static_cast<int32>(PickIdx)];
+		}
+	}
+
+	return INDEX_NONE;
+}
+
+void UTrafficSimSubsystem::ReportVehicleFinished(
+	const int32 VehicleRunId,
+	const bool bIsPlayerHero,
+	const FName VehID,
+	const int32 OriginGateIndex,
+	const int32 TargetGateIndex,
+	const ETrafficVehicleFinishReason Reason,
+	const FVector& WorldLocation,
+	const int32 CurrentLaneIndex,
+	const int32 ActualExitGateIndex)
+{
+	if (VehicleRunId != INDEX_NONE)
+	{
+		DispatchRuntime.NotifyVehicleFinished(VehicleRunId, Reason, WorldLocation);
+		if (bIsPlayerHero)
+		{
+			OnHeroTrackingUpdated.Broadcast(DispatchRuntime.GetHeroTrackingSnapshot());
+		}
+	}
+
+	FTrafficVehicleFinishEvent Event;
+	Event.VehicleRunId = VehicleRunId;
+	Event.bIsPlayerHeroVehicle = bIsPlayerHero;
+	Event.VehID = VehID;
+	Event.Reason = Reason;
+	Event.FinishLogicalTime = DispatchRuntime.GetElapsedSimTime();
+	Event.WorldLocation = WorldLocation;
+	if (const FTrafficResolvedGateBinding* Origin = ODRoutingTable.GetResolvedGate(OriginGateIndex))
+	{
+		Event.OriginGateId = Origin->GateId;
+	}
+	const FTrafficResolvedGateBinding* Target = ODRoutingTable.GetResolvedGate(TargetGateIndex);
+	if (Target)
+	{
+		Event.TargetGateId = Target->GateId;
+	}
+	const FTrafficResolvedGateBinding* ActualExit = ODRoutingTable.GetResolvedGate(ActualExitGateIndex);
+	if (ActualExit)
+	{
+		Event.ActualExitGateId = ActualExit->GateId;
+	}
+	if (ZoneGraphStorage && ZoneGraphStorage->Lanes.IsValidIndex(CurrentLaneIndex))
+	{
+		Event.IntersectionZoneIndex = ZoneGraphStorage->Lanes[CurrentLaneIndex].ZoneIndex;
+		Event.EdgeEntryId = static_cast<int32>(ZoneGraphStorage->Lanes[CurrentLaneIndex].StartEntryId);
+	}
+
+	// 更新本轮运行遥测与偏航扣分统计（严格区分：计划排班车 VehicleRunId != INDEX_NONE 与自由补充车）
+	if (VehicleRunId != INDEX_NONE && Reason != ETrafficVehicleFinishReason::ClearedByEditReset)
+	{
+		if (RunTelemetrySnapshot.ActiveInWorldCount > 0)
+		{
+			--RunTelemetrySnapshot.ActiveInWorldCount;
+		}
+		RunTelemetrySnapshot.ElapsedSimTime = Event.FinishLogicalTime;
+
+		switch (Reason)
+		{
+		case ETrafficVehicleFinishReason::ArrivedAtTarget:
+			++RunTelemetrySnapshot.ArrivedCount;
+			if (RunTelemetrySnapshot.FirstArrivalTime < 0.0f)
+			{
+				RunTelemetrySnapshot.FirstArrivalTime = Event.FinishLogicalTime;
+			}
+			RunTelemetrySnapshot.LastArrivalTime = FMath::Max(RunTelemetrySnapshot.LastArrivalTime, Event.FinishLogicalTime);
+			if (bIsPlayerHero)
+			{
+				RunTelemetrySnapshot.bHeroArrivedAtTarget = true;
+				RunTelemetrySnapshot.HeroArrivalTime = Event.FinishLogicalTime;
+			}
+			break;
+
+		case ETrafficVehicleFinishReason::DetouredWrongExit:
+			++RunTelemetrySnapshot.DetouredCount;
+			if (bIsPlayerHero)
+			{
+				RunTelemetrySnapshot.bHeroDetouredWrongExit = true;
+				Event.DetailMessage = FText::Format(
+					NSLOCTEXT("TrafficSim", "HeroDetourEventFmt", "主角车偏离导航：原目标 {0}，误入 {1}（打卡失败）"),
+					Target ? Target->DisplayName : FText::FromName(Event.TargetGateId),
+					ActualExit ? ActualExit->DisplayName : FText::FromName(Event.ActualExitGateId));
+			}
+			else
+			{
+				Event.ScorePenalty = FMath::Max(0, ActiveDemandSchedule.DetourPenaltyPerVehicle);
+				RunTelemetrySnapshot.TotalDetourPenaltyPoints += Event.ScorePenalty;
+				Event.DetailMessage = FText::Format(
+					NSLOCTEXT("TrafficSim", "SocialDetourEventFmt", "社会车偏离导航：原目标 {0}，被迫驶入 {1}（-{2}分）"),
+					Target ? Target->DisplayName : FText::FromName(Event.TargetGateId),
+					ActualExit ? ActualExit->DisplayName : FText::FromName(Event.ActualExitGateId),
+					FText::AsNumber(Event.ScorePenalty));
+				DispatchRuntime.SyncDetourSummary(
+					RunTelemetrySnapshot.DetouredCount - (RunTelemetrySnapshot.bHeroDetouredWrongExit ? 1 : 0),
+					RunTelemetrySnapshot.TotalDetourPenaltyPoints);
+				OnHeroTrackingUpdated.Broadcast(DispatchRuntime.GetHeroTrackingSnapshot());
+			}
+			RunTelemetrySnapshot.IncidentRecords.Add(Event);
+			UE_LOG(LogTrafficSim, Log, TEXT("ReportVehicleFinished[DetouredWrongExit]: %s | %s"),
+				*VehID.ToString(), *Event.DetailMessage.ToString());
+			break;
+
+		case ETrafficVehicleFinishReason::BlockedByBrokenRoute:
+			++RunTelemetrySnapshot.BrokenRouteCount;
+			RunTelemetrySnapshot.IncidentRecords.Add(Event);
+			break;
+
+		case ETrafficVehicleFinishReason::DeadlockedStall:
+			++RunTelemetrySnapshot.DeadlockedCount;
+			RunTelemetrySnapshot.IncidentRecords.Add(Event);
+			break;
+
+		case ETrafficVehicleFinishReason::CrashedInConflict:
+			++RunTelemetrySnapshot.CrashedCount;
+			RunTelemetrySnapshot.IncidentRecords.Add(Event);
+			break;
+
+		default:
+			break;
+		}
+	}
+
+	OnVehicleFinished.Broadcast(Event);
+}
+
+void UTrafficSimSubsystem::SyncHeroTrackingFrame(FMassEntityManager* OptionalEntityManager)
+{
+	if (!HasActiveDemandSchedule())
+	{
+		return;
+	}
+
+	FMassEntityManager* EntityManager = OptionalEntityManager;
+	UWorld* OwnerWorld = GetWorld();
+	if (!EntityManager && OwnerWorld)
+	{
+		if (UMassEntitySubsystem* EntitySub = OwnerWorld->GetSubsystem<UMassEntitySubsystem>())
+		{
+			EntityManager = &EntitySub->GetMutableEntityManager();
+		}
+	}
+
+	const UTrafficCollisionCrashSubsystem* CrashSub = OwnerWorld
+		? OwnerWorld->GetSubsystem<UTrafficCollisionCrashSubsystem>()
+		: nullptr;
+
+	if (DispatchRuntime.UpdateHeroTrackingSnapshot(ZoneGraphStorage, ODRoutingTable, EntityManager, CrashSub))
+	{
+		OnHeroTrackingUpdated.Broadcast(DispatchRuntime.GetHeroTrackingSnapshot());
+	}
+}
+
+EStagingDockRuntimeMode UTrafficSimSubsystem::GetEffectiveStagingDockRuntimeMode() const
+{
+	const int32 OverrideVal = CVarTrafficStagingDockRuntimeModeOverride.GetValueOnGameThread();
+	if (OverrideVal == 0)
+	{
+		return EStagingDockRuntimeMode::FadeOutOnRun;
+	}
+	if (OverrideVal == 1)
+	{
+		return EStagingDockRuntimeMode::LiveDispatchQueue;
+	}
+	if (OverrideVal == 2)
+	{
+		return EStagingDockRuntimeMode::HeroGateOnly;
+	}
+	return IsValid(ActiveSimulationConfig)
+		? ActiveSimulationConfig->StagingDockRuntimeMode
+		: EStagingDockRuntimeMode::LiveDispatchQueue;
+}
+
+int32 UTrafficSimSubsystem::GetEffectiveMaxVisibleStagingSlotsPerGate() const
+{
+	const int32 OverrideVal = CVarTrafficStagingDockMaxVisibleSlotsOverride.GetValueOnGameThread();
+	if (OverrideVal > 0)
+	{
+		return FMath::Clamp(OverrideVal, 1, 12);
+	}
+	return IsValid(ActiveSimulationConfig)
+		? FMath::Clamp(ActiveSimulationConfig->MaxVisibleStagingSlotsPerGate, 1, 12)
+		: 5;
+}
+
+bool UTrafficSimSubsystem::IsEntryLaneClearForScheduledSpawn(
+	const int32 LaneIndex,
+	const int32 VehicleTypeIndex,
+	const float ClearanceCm) const
+{
+	if (!ZoneGraphStorage || !ZoneGraphStorage->Lanes.IsValidIndex(LaneIndex))
+	{
+		return false;
+	}
+	float LaneLength = 0.0f;
+	if (!UE::ZoneGraph::Query::GetLaneLength(*ZoneGraphStorage, static_cast<uint32>(LaneIndex), LaneLength) || LaneLength < 300.0f)
+	{
+		return false;
+	}
+
+	const float NewVehLen = GetCachedVehicleLengthForType(VehicleTypeIndex);
+	const float NewHalfLen = NewVehLen * 0.5f;
+	const float SpawnDist = FMath::Min(250.0f, LaneLength * 0.2f);
+	const float EffectiveSpawnDist = FMath::Clamp(
+		FMath::Max(SpawnDist, NewHalfLen + 50.0f),
+		0.0f,
+		FMath::Max(0.0f, LaneLength - 200.0f));
+	const float NewFrontDist = EffectiveSpawnDist + NewHalfLen;
+
+	if (const TArray<FLaneVehicle>* LaneVehs = LaneToEntitiesMap.Find(LaneIndex))
+	{
+		for (const FLaneVehicle& Existing : *LaneVehs)
+		{
+			const float ExistingDist = Existing.VehicleMovementFragment.LaneLocation.DistanceAlongLane;
+			const float ExistingHalfLen = FMath::Max(150.0f, Existing.VehicleMovementFragment.VehicleLength * 0.5f);
+			const float BumperGapCm = (ExistingDist - ExistingHalfLen) - NewFrontDist;
+			if (BumperGapCm < ClearanceCm)
+			{
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+int32 UTrafficSimSubsystem::GetLaneQueueCountForRouting(const int32 LaneIndex) const
+{
+	if (const TArray<FLaneVehicle>* LaneVehs = LaneToEntitiesMap.Find(LaneIndex))
+	{
+		return LaneVehs->Num();
+	}
+	return 0;
+}
+
+bool UTrafficSimSubsystem::TryBuildScheduledSpawnSpecForLane(
+	const int32 LaneIndex,
+	const FTrafficDispatchSpawnOrder& Order,
+	const float ClearanceCm,
+	const float InitialSpeedRatio,
+	const float YieldProb,
+	FManagedVehicleSpawnSpec& OutSpec) const
+{
+	if (!ZoneGraphStorage || !ZoneGraphStorage->Lanes.IsValidIndex(LaneIndex))
+	{
+		return false;
+	}
+	float LaneLength = 0.0f;
+	if (!UE::ZoneGraph::Query::GetLaneLength(*ZoneGraphStorage, static_cast<uint32>(LaneIndex), LaneLength) || LaneLength < 300.0f)
+	{
+		return false;
+	}
+
+	const float NewVehLen = GetCachedVehicleLengthForType(Order.VehicleTypeIndex);
+	const float NewHalfLen = NewVehLen * 0.5f;
+	const float SpawnDist = FMath::Min(250.0f, LaneLength * 0.2f);
+	const float EffectiveSpawnDist = Order.bUseExplicitSpawnDistance
+		? FMath::Clamp(Order.ExplicitSpawnDistanceCm, 50.0f, FMath::Max(50.0f, LaneLength - 50.0f))
+		: FMath::Clamp(FMath::Max(SpawnDist, NewHalfLen + 50.0f), 0.0f, FMath::Max(0.0f, LaneLength - 200.0f));
+	const float NewFrontDist = EffectiveSpawnDist + NewHalfLen;
+
+	bool bHasFrontInLane = false;
+	float NearestBumperGapCm = FLT_MAX;
+	float NearestFrontSpeedKmh = 0.0f;
+	if (!Order.bUseExplicitSpawnDistance)
+	{
+		if (const TArray<FLaneVehicle>* LaneVehs = LaneToEntitiesMap.Find(LaneIndex))
+		{
+			for (const FLaneVehicle& Existing : *LaneVehs)
+			{
+				const float ExistingDist = Existing.VehicleMovementFragment.LaneLocation.DistanceAlongLane;
+				const float ExistingHalfLen = FMath::Max(150.0f, Existing.VehicleMovementFragment.VehicleLength * 0.5f);
+				const float BumperGapCm = (ExistingDist - ExistingHalfLen) - NewFrontDist;
+				if (BumperGapCm < ClearanceCm)
+				{
+					return false;
+				}
+				if (ExistingDist > EffectiveSpawnDist && BumperGapCm < NearestBumperGapCm)
+				{
+					bHasFrontInLane = true;
+					NearestBumperGapCm = BumperGapCm;
+					NearestFrontSpeedKmh = Existing.VehicleMovementFragment.Speed;
+				}
+			}
+		}
+	}
+
+	constexpr float KmhToCmPerSec = 100000.0f / 3600.0f;
+	constexpr float SafeComfortDecelCm = 280.0f;
+	constexpr float SafeStandstillGapCm = 250.0f;
+
+	OutSpec = FManagedVehicleSpawnSpec();
+	OutSpec.VehicleTypeIndex = Order.VehicleTypeIndex;
+	OutSpec.LaneIndex = LaneIndex;
+	OutSpec.DistanceAlongLane = EffectiveSpawnDist;
+	OutSpec.InitialSpeedRatio = Order.bZeroInitialSpeed ? 0.0f : InitialSpeedRatio;
+	OutSpec.ConflictYieldProbability = YieldProb;
+	OutSpec.VehicleRunId = Order.VehicleRunId;
+	OutSpec.bIsPlayerHeroVehicle = Order.bIsPlayerHeroVehicle;
+	OutSpec.OriginGateIndex = Order.OriginGateIndex;
+	OutSpec.TargetGateIndex = Order.TargetGateIndex;
+	OutSpec.DesiredTurnMask = Order.DesiredTurnMask;
+	OutSpec.PaintRandomFraction = Order.PaintRandomFraction;
+
+	if (Order.bZeroInitialSpeed)
+	{
+		OutSpec.MaxInitialSpeedKmh = 0.0f;
+	}
+	else if (bHasFrontInLane)
+	{
+		const float FrontVCm = FMath::Max(0.0f, NearestFrontSpeedKmh) * KmhToCmPerSec;
+		const float SafeHeadwayCm = FMath::Max(0.0f, NearestBumperGapCm - SafeStandstillGapCm);
+		const float SafeVCm = FMath::Sqrt(FrontVCm * FrontVCm + 2.0f * SafeComfortDecelCm * SafeHeadwayCm);
+		OutSpec.MaxInitialSpeedKmh = SafeVCm / KmhToCmPerSec;
+	}
+	else
+	{
+		const float DistToLaneEndStopCm = FMath::Max(0.0f, LaneLength - NewFrontDist - 120.0f);
+		const float SafeEndStopVCm = FMath::Sqrt(2.0f * SafeComfortDecelCm * DistToLaneEndStopCm);
+		OutSpec.MaxInitialSpeedKmh = SafeEndStopVCm / KmhToCmPerSec;
+	}
+	return true;
+}
+
+void UTrafficSimSubsystem::TickDeterministicSupplementFlow(
+	const float DeltaSeconds,
+	const float ClearanceCm,
+	const float InitialSpeedRatio,
+	const float YieldProb)
+{
+	if (!IsValid(ActiveSimulationConfig) || !ZoneGraphStorage || !ODRoutingTable.IsBuilt() || EntityTemplates.IsEmpty())
+	{
+		return;
+	}
+
+	int32 ActiveVehicleCount = 0;
+	for (const TPair<int32, TArray<FLaneVehicle>>& Pair : LaneToEntitiesMap)
+	{
+		ActiveVehicleCount += Pair.Value.Num();
+	}
+	const int32 MaxActive = FMath::Max(1, ActiveSimulationConfig->MaxActiveVehicles);
+	if (ActiveVehicleCount >= MaxActive)
+	{
+		return;
+	}
+
+	const int32 NumGates = ODRoutingTable.GetGateCount();
+	if (SupplementGateCooldowns.Num() != NumGates)
+	{
+		SupplementGateCooldowns.Init(1.5f, NumGates);
+	}
+
+	const float BaseInterval = FMath::Max(0.6f, ActiveDemandSchedule.SupplementSpawnIntervalSeconds);
+	TArray<FManagedVehicleSpawnSpec> SupplementSpecs;
+
+	for (int32 GateIdx = 0; GateIdx < NumGates; ++GateIdx)
+	{
+		if (ActiveVehicleCount + SupplementSpecs.Num() >= MaxActive)
+		{
+			break;
+		}
+
+		const FTrafficResolvedGateBinding* Origin = ODRoutingTable.GetResolvedGate(GateIdx);
+		if (!Origin || !Origin->HasEntryLanes())
+		{
+			continue;
+		}
+
+		SupplementGateCooldowns[GateIdx] -= DeltaSeconds;
+		if (SupplementGateCooldowns[GateIdx] > 0.0f)
+		{
+			continue;
+		}
+		SupplementGateCooldowns[GateIdx] = BaseInterval * SupplementRandomStream.FRandRange(0.78f, 1.25f);
+
+		// 收集本口当前路网下所有合法可达的异口目标（后续补充车正常按路网流动，不刷死路干扰）
+		TArray<int32, TInlineAllocator<8>> ReachableTargets;
+		for (int32 TargetIdx = 0; TargetIdx < NumGates; ++TargetIdx)
+		{
+			if (TargetIdx == GateIdx)
+			{
+				continue;
+			}
+			const FTrafficResolvedGateBinding* Target = ODRoutingTable.GetResolvedGate(TargetIdx);
+			if (!Target || !Target->HasExitLanes())
+			{
+				continue;
+			}
+			for (const int32 EntryLane : Origin->EntryLaneIndices)
+			{
+				if (ODRoutingTable.IsLaneReachableToGate(EntryLane, TargetIdx))
+				{
+					ReachableTargets.Add(TargetIdx);
+					break;
+				}
+			}
+		}
+		if (ReachableTargets.IsEmpty())
+		{
+			continue;
+		}
+
+		const int32 PickedTargetIdx = ReachableTargets[SupplementRandomStream.RandHelper(ReachableTargets.Num())];
+		const int32 PickedTypeIdx = PickVehicleTypeIndexFromStream(SupplementRandomStream);
+
+		bool bReachable = false;
+		const int32 PickedLaneIdx = ODRoutingTable.ChooseSpawnLaneForOriginGate(
+			GateIdx,
+			PickedTargetIdx,
+			[this, PickedTypeIdx, ClearanceCm](const int32 LaneIndex) -> bool
+			{
+				return IsEntryLaneClearForScheduledSpawn(LaneIndex, PickedTypeIdx, ClearanceCm);
+			},
+			[this](const int32 LaneIndex) -> int32
+			{
+				return GetLaneQueueCountForRouting(LaneIndex);
+			},
+			bReachable);
+
+		if (PickedLaneIdx == INDEX_NONE || !bReachable)
+		{
+			continue;
+		}
+
+		const int32 SupSerial = NextSupplementVehicleSerial++;
+		FTrafficDispatchSpawnOrder SupOrder;
+		SupOrder.ScheduleIndex = INDEX_NONE;
+		SupOrder.VehicleRunId = INDEX_NONE; // 补充社会车不占排班名额，避免污染初始车阵守恒口径
+		SupOrder.bIsPlayerHeroVehicle = false;
+		SupOrder.VehicleTypeIndex = PickedTypeIdx;
+		SupOrder.OriginGateIndex = GateIdx;
+		SupOrder.TargetGateIndex = PickedTargetIdx;
+		SupOrder.SpawnLaneIndex = PickedLaneIdx;
+		SupOrder.DesiredTurnMask = ODRoutingTable.GetNextIntersectionTurnMask(PickedLaneIdx, PickedTargetIdx);
+		SupOrder.bRouteReachable = true;
+		SupOrder.PaintRandomFraction = TrafficVehicleVisualUtil::ComputeDeterministicPaintFraction(
+			ActiveDemandSchedule.RandomSeed + 997,
+			SupSerial,
+			PickedTypeIdx);
+
+		FManagedVehicleSpawnSpec Spec;
+		if (TryBuildScheduledSpawnSpecForLane(PickedLaneIdx, SupOrder, ClearanceCm, InitialSpeedRatio, YieldProb, Spec))
+		{
+			SupplementSpecs.Add(MoveTemp(Spec));
+		}
+	}
+
+	if (!SupplementSpecs.IsEmpty())
+	{
+		SpawnVehiclesBatch(SupplementSpecs);
+	}
+}
+
+void UTrafficSimSubsystem::BroadcastAllGateSnapshots()
+{
+	TArray<FTrafficGateDispatchQueueSnapshot> Snapshots;
+	GetStagingDockSnapshots(Snapshots);
+	for (const FTrafficGateDispatchQueueSnapshot& Snap : Snapshots)
+	{
+		OnGateDispatchQueueUpdated.Broadcast(Snap);
 	}
 }
 

@@ -4,6 +4,7 @@
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/World.h"
+#include "GameFramework/PlayerController.h"
 #include "HAL/IConsoleManager.h"
 #include "Kismet/GameplayStatics.h"
 #include "Materials/MaterialInstanceDynamic.h"
@@ -43,6 +44,12 @@ static TAutoConsoleVariable<int32> CVarTrafficCrashAudioEnable(
 	TEXT("Enable 3D metal impact SoundWaves on vehicle crashes (1=Enabled, 0=Disabled)."),
 	ECVF_Default);
 
+static TAutoConsoleVariable<float> CVarTrafficCrashMaxCameraDistanceCm(
+	TEXT("TrafficSim.CrashPhysics.MaxCameraDistanceCm"),
+	-1.0f,
+	TEXT("近景物理破坏表现最大相机距离覆盖 (cm): <0 跟随 DA_TrafficConfig, 0 不限距离, >0 指定最大触发距离"),
+	ECVF_Default);
+
 void UTrafficCollisionCrashSubsystem::SetCrashSeverityConfig(const FTrafficCrashSeverityConfig& InConfig)
 {
 	ActiveCrashSeverityConfig = InConfig;
@@ -51,6 +58,69 @@ void UTrafficCollisionCrashSubsystem::SetCrashSeverityConfig(const FTrafficCrash
 FTrafficCrashSeverityConfig UTrafficCollisionCrashSubsystem::GetEffectiveCrashSeverityConfig() const
 {
 	return FTrafficCrashSeverityConfig::ResolvePreset(ActiveCrashSeverityConfig);
+}
+
+bool UTrafficCollisionCrashSubsystem::ShouldSpawnCrashPhysicsAtLocation(const FVector& WorldLocation) const
+{
+	if (CVarTrafficCrashPhysicsEnable.GetValueOnGameThread() == 0)
+	{
+		return false;
+	}
+
+	const FTrafficCrashSeverityConfig EffectiveCfg = GetEffectiveCrashSeverityConfig();
+	const float CVarOverrideDist = CVarTrafficCrashMaxCameraDistanceCm.GetValueOnGameThread();
+	float MaxDistCm = 0.0f;
+	if (CVarOverrideDist > 0.0f)
+	{
+		MaxDistCm = CVarOverrideDist;
+	}
+	else if (FMath::IsNearlyZero(CVarOverrideDist))
+	{
+		return true;
+	}
+	else if (EffectiveCfg.bGateCrashPhysicsByCameraDistance)
+	{
+		MaxDistCm = FMath::Max(0.0f, EffectiveCfg.CrashPhysicsMaxCameraDistanceCm);
+	}
+
+	if (MaxDistCm <= KINDA_SMALL_NUMBER)
+	{
+		return true;
+	}
+
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return true;
+	}
+
+	// 读取主视口玩家相机坐标；无头自动化测试世界无 PlayerController 时默认放行
+	APlayerController* PC = World->GetFirstPlayerController();
+	if (!PC || !PC->PlayerCameraManager)
+	{
+		return true;
+	}
+
+	const FVector CameraLoc = PC->PlayerCameraManager->GetCameraLocation();
+	const double DistSq = FVector::DistSquared(CameraLoc, WorldLocation);
+	return DistSq <= static_cast<double>(MaxDistCm) * static_cast<double>(MaxDistCm);
+}
+
+bool UTrafficCollisionCrashSubsystem::GetCrashActorWorldLocation(
+	const FMassEntityHandle EntityHandle,
+	FVector& OutLocation) const
+{
+	const uint64 EntityKey = (static_cast<uint64>(static_cast<uint32>(EntityHandle.Index)) << 32)
+		| static_cast<uint64>(static_cast<uint32>(EntityHandle.SerialNumber));
+	if (const TWeakObjectPtr<ATrafficCrashVehicleActor>* Found = CrashActorByEntityKey.Find(EntityKey))
+	{
+		if (ATrafficCrashVehicleActor* CrashActor = Found->Get())
+		{
+			OutLocation = CrashActor->GetActorLocation();
+			return true;
+		}
+	}
+	return false;
 }
 
 void UTrafficCollisionCrashSubsystem::Initialize(FSubsystemCollectionBase& Collection)
@@ -182,6 +252,7 @@ ATrafficCrashVehicleActor* UTrafficCollisionCrashSubsystem::SpawnCrashVehicle(co
 
 	SpawnedEntityKeys.Add(EntityKey);
 	ActiveCrashActors.Add(CrashActor);
+	CrashActorByEntityKey.Add(EntityKey, CrashActor);
 	CrashActor->InitializeFromCrashRequest(Request, this);
 	return CrashActor;
 }
@@ -336,4 +407,5 @@ void UTrafficCollisionCrashSubsystem::ClearAllCrashActors()
 	}
 	ActiveDebrisActors.Reset();
 	SpawnedEntityKeys.Reset();
+	CrashActorByEntityKey.Reset();
 }

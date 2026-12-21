@@ -168,9 +168,126 @@ struct TRAFFICSIM_API FCNGantryAndFacilityStyle
 };
 
 USTRUCT(BlueprintType)
+struct TRAFFICSIM_API FModularRealisticBuildingKit
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RealisticBuilding", meta = (DisplayName = "套件风格标识"))
+	FName KitName = NAME_None;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RealisticBuilding", meta = (DisplayName = "首层主墙体变体"))
+	TArray<TObjectPtr<UStaticMesh>> L1_Walls;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RealisticBuilding", meta = (DisplayName = "首层入口门厅变体"))
+	TArray<TObjectPtr<UStaticMesh>> L1_Entrances;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RealisticBuilding", meta = (DisplayName = "首层外转角"))
+	TObjectPtr<UStaticMesh> L1_CornerEx;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RealisticBuilding", meta = (DisplayName = "二层主墙体变体"))
+	TArray<TObjectPtr<UStaticMesh>> L2_Walls;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RealisticBuilding", meta = (DisplayName = "二层外转角"))
+	TObjectPtr<UStaticMesh> L2_CornerEx;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RealisticBuilding", meta = (DisplayName = "顶层/三层主墙体变体"))
+	TArray<TObjectPtr<UStaticMesh>> L3_Walls;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RealisticBuilding", meta = (DisplayName = "顶层/三层外转角"))
+	TObjectPtr<UStaticMesh> L3_CornerEx;
+
+	/** 墙片本地沿立面水平延展跨度（cm，未缩放原始尺寸） */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RealisticBuilding|Metrics", meta = (DisplayName = "标准单跨墙宽(cm)", ClampMin = "50.0"))
+	float BayWidthCm = 150.0f;
+
+	/** 外转角沿局部 -X 方向延伸臂长（cm，未缩放原始尺寸） */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RealisticBuilding|Metrics", meta = (DisplayName = "外转角-X臂长(cm)", ClampMin = "0.0"))
+	float CornerArmXCm = 200.0f;
+
+	/** 外转角沿局部 +Y 方向延伸臂长（cm，未缩放原始尺寸） */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RealisticBuilding|Metrics", meta = (DisplayName = "外转角+Y臂长(cm)", ClampMin = "0.0"))
+	float CornerArmYCm = 200.0f;
+
+	/** 各层层高（cm，未缩放原始尺寸） */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RealisticBuilding|Metrics", meta = (DisplayName = "首层原始层高(cm)", ClampMin = "100.0"))
+	float L1HeightCm = 500.0f;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RealisticBuilding|Metrics", meta = (DisplayName = "二层原始层高(cm)", ClampMin = "100.0"))
+	float L2HeightCm = 400.0f;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RealisticBuilding|Metrics", meta = (DisplayName = "三层/顶层原始层高(cm)", ClampMin = "50.0"))
+	float L3HeightCm = 400.0f;
+
+	/** 整体缩放倍率（将高层建筑标准层高收敛至 3.4-3.8m 低矮美式街区尺度） */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RealisticBuilding|Metrics", meta = (DisplayName = "套件统一缩放倍率", ClampMin = "0.3", ClampMax = "1.5"))
+	float KitScale = 0.72f;
+
+	/** L3 是否属于顶层女儿墙压顶冠层（若为 true 则在主楼层顶自动加盖一层女儿墙） */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RealisticBuilding|Metrics", meta = (DisplayName = "L3为顶层女儿墙压顶"))
+	bool bL3IsParapetCrown = false;
+
+	/** 沿街方向最小/最大墙跨数（不含两端外转角） */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RealisticBuilding|Metrics", meta = (DisplayName = "沿街最小跨数", ClampMin = "0", ClampMax = "12"))
+	int32 MinBaysW = 5;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RealisticBuilding|Metrics", meta = (DisplayName = "沿街最大跨数", ClampMin = "0", ClampMax = "12"))
+	int32 MaxBaysW = 7;
+
+	/** 建筑进深方向最小/最大墙跨数（不含两端外转角） */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RealisticBuilding|Metrics", meta = (DisplayName = "进深最小跨数", ClampMin = "0", ClampMax = "12"))
+	int32 MinBaysD = 3;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RealisticBuilding|Metrics", meta = (DisplayName = "进深最大跨数", ClampMin = "0", ClampMax = "12"))
+	int32 MaxBaysD = 4;
+
+	/** 单栋最小与最大推荐层数（严守 AGENTS.md §4 1-3 层低矮街区视线净空红线） */
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RealisticBuilding", meta = (DisplayName = "推荐最小层数", ClampMin = "1", ClampMax = "3"))
+	int32 MinFloors = 2;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RealisticBuilding", meta = (DisplayName = "推荐最大层数", ClampMin = "1", ClampMax = "3"))
+	int32 MaxFloors = 3;
+
+	bool IsValidKit() const
+	{
+		return L1_Walls.Num() > 0 && L1_Walls[0] != nullptr;
+	}
+};
+
+USTRUCT(BlueprintType)
 struct TRAFFICSIM_API FRoadsideDistrictStyle
 {
 	GENERATED_BODY()
+
+	// 写实模块化建筑套件（CitySample SF/C、SF/D、NY/A 1-3层低矮街区）
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RoadsideDistrict|RealisticCitySample", meta = (DisplayName = "优先使用CitySample写实建筑套件"))
+	bool bPreferRealisticCitySampleBuildings = true;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RoadsideDistrict|RealisticCitySample", meta = (DisplayName = "写实住宅街区建筑套件表"))
+	TArray<FModularRealisticBuildingKit> RealisticResidentialKits;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RoadsideDistrict|RealisticCitySample", meta = (DisplayName = "写实商业街区建筑套件表"))
+	TArray<FModularRealisticBuildingKit> RealisticCommercialKits;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RoadsideDistrict|RealisticCitySample", meta = (DisplayName = "写实工业街区建筑套件表"))
+	TArray<FModularRealisticBuildingKit> RealisticIndustrialKits;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RoadsideDistrict|RealisticCitySample", meta = (DisplayName = "写实平屋顶混凝土封板网格(10x10m)"))
+	TObjectPtr<UStaticMesh> Roof_FlatCapSlab;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RoadsideDistrict|RealisticCitySample", meta = (DisplayName = "写实平屋顶混凝土封板材质"))
+	TObjectPtr<UMaterialInterface> RoofConcreteMaterial;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RoadsideDistrict|RealisticCitySample", meta = (DisplayName = "写实屋顶空调外机"))
+	TObjectPtr<UStaticMesh> Roof_ACUnit;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RoadsideDistrict|RealisticCitySample", meta = (DisplayName = "写实屋顶楼梯间"))
+	TObjectPtr<UStaticMesh> Roof_DoorStair;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RoadsideDistrict|RealisticCitySample", meta = (DisplayName = "写实屋顶排风管件"))
+	TObjectPtr<UStaticMesh> Roof_Exhaust;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RoadsideDistrict|RealisticCitySample", meta = (DisplayName = "写实屋顶女儿墙边框"))
+	TObjectPtr<UStaticMesh> Roof_Border;
 
 	// 住宅模组
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RoadsideDistrict|Residential", meta = (DisplayName = "住宅实心墙(4m)"))
@@ -279,8 +396,14 @@ struct TRAFFICSIM_API FRoadsideDistrictStyle
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RoadsideDistrict|StreetProps", meta = (DisplayName = "消火栓"))
 	TObjectPtr<UStaticMesh> Prop_FireHydrant;
 
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RoadsideDistrict|StreetProps", meta = (DisplayName = "行道树树池底座"))
+	TObjectPtr<UStaticMesh> Prop_TreeBase;
+
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RoadsideDistrict|Foliage", meta = (DisplayName = "圆形树冠行道树"))
 	TObjectPtr<UStaticMesh> Foliage_StreetTree_Round;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RoadsideDistrict|Foliage", meta = (DisplayName = "行道树备用变体"))
+	TObjectPtr<UStaticMesh> Foliage_StreetTree_Secondary;
 
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "RoadsideDistrict|Foliage", meta = (DisplayName = "西海岸棕榈树"))
 	TObjectPtr<UStaticMesh> Foliage_PalmTree_WestCoast;
@@ -381,8 +504,17 @@ struct TRAFFICSIM_API FRoadProceduralLayoutParams
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Layout|District", meta = (DisplayName = "L4 沿街路灯纵向间距(cm)", ClampMin = "800.0"))
 	float StreetLampSpacingCm = 2000.0f;
 
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Layout|District", meta = (DisplayName = "L4 沿街路灯目标归一化高度(cm)", ClampMin = "250.0", ClampMax = "1400.0"))
+	float StreetLampTargetHeightCm = 680.0f;
+
 	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Layout|District", meta = (DisplayName = "L4 沿街行道树纵向间距(cm)", ClampMin = "600.0"))
 	float StreetTreeSpacingCm = 1400.0f;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Layout|District", meta = (DisplayName = "L4 行道树目标归一化高度(cm)", ClampMin = "150.0", ClampMax = "1200.0"))
+	float StreetTreeTargetHeightCm = 520.0f;
+
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Layout|District", meta = (DisplayName = "L4 沿街休息长椅纵向间距(cm)", ClampMin = "800.0"))
+	float StreetBenchSpacingCm = 1800.0f;
 };
 
 UCLASS(BlueprintType)
