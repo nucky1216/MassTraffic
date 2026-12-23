@@ -3,6 +3,17 @@
 #include "ZoneGraphTypes.h"
 #include "MassVehicleMovementFragment.generated.h"
 
+/** 车辆自主变道状态枚举（紧凑 uint8 存储于 FMassVehicleMovementFragment） */
+enum class EVehicleLaneChangeState : uint8
+{
+	/** 正常沿道行驶 */
+	None = 0,
+	/** 已打转向灯并寻找相邻目标车道安全空隙（接近实线边界时减速等隙） */
+	Seeking = 1,
+	/** 逻辑车道已切换至目标车道，车身处于横向平滑平移与双车道防穿模占位阶段 */
+	Changing = 2
+};
+
 
 USTRUCT()
 struct TRAFFICSIM_API FMassVehicleMovementFragment : public FMassFragment
@@ -107,6 +118,37 @@ struct TRAFFICSIM_API FMassVehicleMovementFragment : public FMassFragment
     bool bForcedDetour = false;
     /** 确定性固定车漆色阶 [0.05..0.95]（提交至 PerInstanceCustomData[0] 低16位，保证编辑态与运行态零变色） */
     float PaintRandomFraction = 0.5f;
-    /** 车辆个性行为标签位掩码（ETrafficVehicleBehaviorTags：爱加塞/实习车/慢车/抢黄灯/紧急） */
+    /** 车辆个性行为标签位掩码（ETrafficVehicleBehaviorTags：爱加塞/实习车/慢车/抢黄灯/紧急/老司机/自私车/礼让车） */
     int32 BehaviorTagFlags = 0;
+    /** 单车变道主动礼让概率显式覆写（<0 表示自动按 SimulationConfig + BehaviorTagFlags 实时调制；[0..1] 表示单车强制覆盖） */
+    float LaneChangeYieldProbabilityOverride = -1.0f;
+    /** 当前步是否正主动为相邻车道打灯车减速拉链式礼让 */
+    bool bYieldingForLaneChange = false;
+    /** 当前连续为某打灯变道车主动礼让的累计等待时长（秒，超过 MaxYieldWaitSeconds 后放弃防死锁） */
+    float LaneChangeCoopYieldWaitTime = 0.0f;
+    /** 变道礼让超时放弃后的冷却倒计时（秒） */
+    float LaneChangeCoopYieldCooldown = 0.0f;
+    /** 当前绑定的礼让目标 Entity Index（INDEX_NONE 表示未绑定） */
+    int32 LaneChangeCoopYieldTargetIndex = INDEX_NONE;
+
+    /** 自主变道状态（EVehicleLaneChangeState：0=None, 1=Seeking, 2=Changing） */
+    uint8 LaneChangeState = 0;
+    /** 当前变道方向（-1=向左变道，0=无，+1=向右变道；驱动左右转向灯与可视化） */
+    int8 LaneChangeDirection = 0;
+    /** 变道起点原车道索引（Changing 阶段用于双车道防穿模占位与横向几何平滑插值） */
+    int32 LaneChangeSourceLane = INDEX_NONE;
+    /** 拟切入或正在切入的相邻目标车道索引 */
+    int32 LaneChangeTargetLane = INDEX_NONE;
+    /** 横向平移进度 [0..1]（0=完全在原车道，1=完全落位目标车道） */
+    float LaneChangeProgress = 0.0f;
+    /** 本次横向平移总时长（秒） */
+    float LaneChangeDuration = 1.6f;
+    /** 当前寻隙等待累计时长（秒，用于防永久滞留与超时放弃偏航） */
+    float LaneChangeSeekTime = 0.0f;
+    /** 变道冷却倒计时（秒，防止连续变道抖动或放弃后立即重入） */
+    float LaneChangeCooldown = 0.0f;
+    /** 寻隙阶段距实线起点前的柔性减速缓冲距离（cm，<0 表示无变道限速约束） */
+    float LaneChangeSlowdownGapCm = -1.0f;
+    /** 紧距多跨道或变道过渡期的柔和巡航速度上限（km/h，<0 表示无上限覆写） */
+    float LaneChangeSpeedCapKmh = -1.0f;
 };

@@ -28,6 +28,14 @@ struct TRAFFICSIM_API FSpeedControlEvalInput
 	float CurrentFreezeTime = 0.0f;
 	float CurrentConflictYieldWaitTime = 0.0f;
 	float MaxYieldWaitBeforeFreezeSec = 8.0f;
+	/** 自主变道寻隙阶段在实线边界前柔性减速等隙的目标净距（cm，<0 表示无变道减速约束） */
+	float LaneChangeSlowdownGapCm = -1.0f;
+	/** 相邻车道后车主动拉链式变道礼让约束开关 */
+	bool bHasCoopLaneChangeYield = false;
+	/** 主动拉链礼让的虚拟停靠/跟驰目标净距 (cm) */
+	float CoopLaneChangeYieldGapCm = FLT_MAX;
+	/** 主动拉链礼让的参考前车速度 (km/h，柔和匹配拉开空隙) */
+	float CoopLaneChangeYieldFrontSpeedKmh = 0.0f;
 };
 
 struct TRAFFICSIM_API FSpeedControlEvalOutput
@@ -40,6 +48,7 @@ struct TRAFFICSIM_API FSpeedControlEvalOutput
 	bool bWaitingForSignal = false;
 	bool bStopLineConstrained = false;
 	bool bYieldingAtConflict = false;
+	bool bYieldingForLaneChange = false;
 };
 
 /**

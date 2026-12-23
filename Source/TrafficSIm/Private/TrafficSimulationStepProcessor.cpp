@@ -9,6 +9,7 @@
 #include "TrafficLightSubsystem.h"
 #include "TrafficSimSubsystem.h"
 #include "VehDeletorProcessor.h"
+#include "VehicleLaneChangeProcessor.h"
 #include "VehicleMovementProcessor.h"
 
 UTrafficSimulationStepProcessor::UTrafficSimulationStepProcessor()
@@ -43,6 +44,7 @@ void UTrafficSimulationStepProcessor::Initialize(UObject& Owner)
 	TrafficLightCountingProcessor = InitSubProcessor(NewObject<UTrafficLightCountingProcessor>(&Owner));
 	CollectLaneVehiclesProcessor = InitSubProcessor(NewObject<UCollectLaneVehiclesProcessor>(&Owner));
 	ManagedTrafficSpawnProcessor = InitSubProcessor(NewObject<UManagedTrafficSpawnProcessor>(&Owner));
+	VehicleLaneChangeProcessor = InitSubProcessor(NewObject<UVehicleLaneChangeProcessor>(&Owner));
 	SpeedControlProcessor = InitSubProcessor(NewObject<USpeedControlProcessor>(&Owner));
 	VehicleMovementProcessor = InitSubProcessor(NewObject<UVehicleMovementProcessor>(&Owner));
 	VehDeletorProcessor = InitSubProcessor(NewObject<UVehDeletorProcessor>(&Owner));
@@ -62,10 +64,11 @@ void UTrafficSimulationStepProcessor::ExecuteSingleStep(
 	StepContext.SetDeferredCommandBuffer(MakeShared<FMassCommandBuffer>());
 	StepContext.SetExecutionType(EMassExecutionContextType::Processor);
 
-	UMassProcessor* Pipeline[6] = {
+	UMassProcessor* Pipeline[7] = {
 		TrafficLightCountingProcessor.Get(),
 		CollectLaneVehiclesProcessor.Get(),
 		ManagedTrafficSpawnProcessor.Get(),
+		VehicleLaneChangeProcessor.Get(),
 		SpeedControlProcessor.Get(),
 		VehicleMovementProcessor.Get(),
 		VehDeletorProcessor.Get()

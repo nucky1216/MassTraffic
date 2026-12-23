@@ -29,6 +29,36 @@ namespace
 		TEXT("入口路段预置早高峰车阵距路口停止线末端保留的安全缓冲距离(cm，默认220cm约2.2m，其余全路段填满)"),
 		ECVF_Default);
 
+	static TAutoConsoleVariable<int32> CVarTrafficSimLaneChangeEnable(
+		TEXT("TrafficSim.LaneChange.Enable"),
+		1,
+		TEXT("是否启用基于车道级导航表的分区自主变道系统 (1=启用, 0=关闭回退纯沿道模式)"),
+		ECVF_Default);
+
+	static TAutoConsoleVariable<float> CVarTrafficSimLaneChangeSolidApproachLengthCm(
+		TEXT("TrafficSim.LaneChange.SolidApproachLengthCm"),
+		2000.0f,
+		TEXT("停止线前白色实线禁止普通车变道区域长度(cm，默认2000cm=20m，与程序化路面SDF标线SolidApproachLengthM严格对齐)"),
+		ECVF_Default);
+
+	static TAutoConsoleVariable<float> CVarTrafficSimLaneChangeStopLineSetbackCm(
+		TEXT("TrafficSim.LaneChange.StopLineSetbackCm"),
+		350.0f,
+		TEXT("停止线距路口ZoneGraph车道末端的退让距离(cm，默认350cm=3.5m，与程序化路面StopLineSetbackCm对齐)"),
+		ECVF_Default);
+
+	static TAutoConsoleVariable<float> CVarTrafficSimLaneChangeMinDistPerShiftCm(
+		TEXT("TrafficSim.LaneChange.MinDistPerShiftCm"),
+		260.0f,
+		TEXT("单次自主变道在虚线区末端前所需的最小纵向安全缓冲距离(cm，默认260cm，多跨道按次数线性叠加)"),
+		ECVF_Default);
+
+	static TAutoConsoleVariable<float> CVarTrafficSimLaneChangeAggressiveKeepOutCm(
+		TEXT("TrafficSim.LaneChange.AggressiveKeepOutCm"),
+		550.0f,
+		TEXT("爱加塞个性车(AggressiveCutter)允许突破实线强行加塞的最小距路口末端禁区(cm，默认550cm约停止线前2m)"),
+		ECVF_Default);
+
 	struct FPeripheralLaneEndpoint
 	{
 		int32 LaneIndex = INDEX_NONE;
@@ -185,6 +215,31 @@ bool FTrafficODRoutingTable::IsDebugDrawGatesAndRoutesEnabled()
 	return CVarTrafficSimODDebugDrawGatesAndRoutes.GetValueOnAnyThread() != 0;
 }
 
+bool FTrafficODRoutingTable::IsAutonomousLaneChangeEnabled()
+{
+	return CVarTrafficSimLaneChangeEnable.GetValueOnAnyThread() != 0;
+}
+
+float FTrafficODRoutingTable::GetSolidApproachLineLengthCm()
+{
+	return FMath::Max(0.0f, CVarTrafficSimLaneChangeSolidApproachLengthCm.GetValueOnAnyThread());
+}
+
+float FTrafficODRoutingTable::GetStopLineSetbackCm()
+{
+	return FMath::Max(0.0f, CVarTrafficSimLaneChangeStopLineSetbackCm.GetValueOnAnyThread());
+}
+
+float FTrafficODRoutingTable::GetMinDistPerLaneChangeCm()
+{
+	return FMath::Max(50.0f, CVarTrafficSimLaneChangeMinDistPerShiftCm.GetValueOnAnyThread());
+}
+
+float FTrafficODRoutingTable::GetAggressiveCutterKeepOutCm()
+{
+	return FMath::Max(150.0f, CVarTrafficSimLaneChangeAggressiveKeepOutCm.GetValueOnAnyThread());
+}
+
 FString FTrafficODRoutingTable::MakeDefaultGateShortCode(const int32 GateIndex)
 {
 	const int32 SafeIdx = FMath::Max(0, GateIndex);
@@ -210,8 +265,15 @@ void FTrafficODRoutingTable::Reset()
 	LaneToEntryGateIndex.Reset();
 	LaneToExitGateIndex.Reset();
 	LaneIsIntersectionBits.Empty();
+	LaneIsTransitionBits.Empty();
+	LaneLeftAdjacent.Reset();
+	LaneRightAdjacent.Reset();
+	LaneLengthCache.Reset();
+	LaneDistToNextIntersectionFromEnd.Reset();
 	MinHopsFlat.Reset();
 	NextIntersectionTurnMaskFlat.Reset();
+	MinLaneChangesFlat.Reset();
+	RecommendedShiftDirFlat.Reset();
 }
 
 const FTrafficResolvedGateBinding* FTrafficODRoutingTable::GetResolvedGate(const int32 GateIndex) const
@@ -509,12 +571,73 @@ bool FTrafficODRoutingTable::Rebuild(
 
 	CachedLaneCount = Storage.Lanes.Num();
 	LaneIsIntersectionBits.Init(false, CachedLaneCount);
+	LaneIsTransitionBits.Init(false, CachedLaneCount);
+	LaneLeftAdjacent.Init(INDEX_NONE, CachedLaneCount);
+	LaneRightAdjacent.Init(INDEX_NONE, CachedLaneCount);
+	LaneLengthCache.Init(0.0f, CachedLaneCount);
+	LaneDistToNextIntersectionFromEnd.Init(FLT_MAX, CachedLaneCount);
+
 	for (int32 LaneIdx = 0; LaneIdx < CachedLaneCount; ++LaneIdx)
 	{
-		const int32 ZoneIdx = Storage.Lanes[LaneIdx].ZoneIndex;
-		if (Storage.Zones.IsValidIndex(ZoneIdx) && IsIntersectionZone[ZoneIdx])
+		const FZoneLaneData& Lane = Storage.Lanes[LaneIdx];
+		const int32 ZoneIdx = Lane.ZoneIndex;
+		if (Storage.Zones.IsValidIndex(ZoneIdx))
 		{
-			LaneIsIntersectionBits[LaneIdx] = true;
+			if (IsIntersectionZone[ZoneIdx])
+			{
+				LaneIsIntersectionBits[LaneIdx] = true;
+			}
+			else if (IsTransitionZone[ZoneIdx])
+			{
+				LaneIsTransitionBits[LaneIdx] = true;
+			}
+		}
+
+		float LenCm = 0.0f;
+		UE::ZoneGraph::Query::GetLaneLength(Storage, static_cast<uint32>(LaneIdx), LenCm);
+		LaneLengthCache[LaneIdx] = FMath::Max(0.0f, LenCm);
+	}
+
+	// 1B. 提取普通路段车道的同向左右相邻车道（排除逆向 OppositeDirection、路口与过渡段）
+	for (int32 LaneIdx = 0; LaneIdx < CachedLaneCount; ++LaneIdx)
+	{
+		if (LaneIsIntersectionBits[LaneIdx] || LaneIsTransitionBits[LaneIdx])
+		{
+			continue;
+		}
+		const FZoneLaneData& Lane = Storage.Lanes[LaneIdx];
+		for (int32 LinkIdx = Lane.LinksBegin; LinkIdx < Lane.LinksEnd; ++LinkIdx)
+		{
+			if (!Storage.LaneLinks.IsValidIndex(LinkIdx))
+			{
+				continue;
+			}
+			const FZoneLaneLinkData& Link = Storage.LaneLinks[LinkIdx];
+			if (Link.Type != EZoneLaneLinkType::Adjacent
+				|| Link.HasFlags(EZoneLaneLinkFlags::OppositeDirection)
+				|| !Storage.Lanes.IsValidIndex(Link.DestLaneIndex)
+				|| Link.DestLaneIndex == LaneIdx)
+			{
+				continue;
+			}
+			const int32 DestIdx = Link.DestLaneIndex;
+			if (LaneIsIntersectionBits[DestIdx] || LaneIsTransitionBits[DestIdx])
+			{
+				continue;
+			}
+			if (Storage.Lanes[DestIdx].ZoneIndex != Lane.ZoneIndex)
+			{
+				continue;
+			}
+
+			if (Link.HasFlags(EZoneLaneLinkFlags::Left) && LaneLeftAdjacent[LaneIdx] == INDEX_NONE)
+			{
+				LaneLeftAdjacent[LaneIdx] = DestIdx;
+			}
+			else if (Link.HasFlags(EZoneLaneLinkFlags::Right) && LaneRightAdjacent[LaneIdx] == INDEX_NONE)
+			{
+				LaneRightAdjacent[LaneIdx] = DestIdx;
+			}
 		}
 	}
 
@@ -837,13 +960,71 @@ bool FTrafficODRoutingTable::Rebuild(
 		}
 	}
 
-	// 5. 对每个 TargetGate 执行多源反向 BFS，并按 MinHops 严格递增 DAG 计算 NextIntersectionTurnMask
+	// 4B. 计算每条非路口车道末端到前方最近路口边界的下游累计长度（用于精确对齐视觉实线/虚线分区边界）
+	{
+		TArray<int32> DistQueue;
+		DistQueue.Reserve(CachedLaneCount);
+
+		for (int32 LaneIdx = 0; LaneIdx < CachedLaneCount; ++LaneIdx)
+		{
+			if (LaneIsIntersectionBits[LaneIdx])
+			{
+				continue;
+			}
+			const FZoneLaneData& Lane = Storage.Lanes[LaneIdx];
+			for (int32 LinkIdx = Lane.LinksBegin; LinkIdx < Lane.LinksEnd; ++LinkIdx)
+			{
+				if (!Storage.LaneLinks.IsValidIndex(LinkIdx))
+				{
+					continue;
+				}
+				const FZoneLaneLinkData& Link = Storage.LaneLinks[LinkIdx];
+				if (Link.Type == EZoneLaneLinkType::Outgoing
+					&& Storage.Lanes.IsValidIndex(Link.DestLaneIndex)
+					&& LaneIsIntersectionBits[Link.DestLaneIndex])
+				{
+					LaneDistToNextIntersectionFromEnd[LaneIdx] = 0.0f;
+					DistQueue.Add(LaneIdx);
+					break;
+				}
+			}
+		}
+
+		// 沿非路口 ReverseAdj 反向传播最短下游距路口距离（覆盖 红框 -> 过渡 -> 蓝框 链与串联路段）
+		int32 Head = 0;
+		while (Head < DistQueue.Num())
+		{
+			const int32 CurrLane = DistQueue[Head++];
+			const float DistThroughCurr = LaneDistToNextIntersectionFromEnd[CurrLane] + LaneLengthCache[CurrLane];
+			for (const int32 PrevLane : ReverseAdj[CurrLane])
+			{
+				if (LaneIsIntersectionBits[PrevLane])
+				{
+					continue;
+				}
+				if (DistThroughCurr + 1.0f < LaneDistToNextIntersectionFromEnd[PrevLane])
+				{
+					LaneDistToNextIntersectionFromEnd[PrevLane] = DistThroughCurr;
+					DistQueue.Add(PrevLane);
+				}
+			}
+		}
+	}
+
+	// 5. 对每个 TargetGate 执行多源反向 BFS（直达跳数）与分层变道代价反向搜索（车道级导航）
 	const int32 NumGates = ResolvedGates.Num();
 	MinHopsFlat.Init(UnreachableHops, CachedLaneCount * NumGates);
 	NextIntersectionTurnMaskFlat.Init(0, CachedLaneCount * NumGates);
+	MinLaneChangesFlat.Init(UnreachableLaneChanges, CachedLaneCount * NumGates);
+	RecommendedShiftDirFlat.Init(0, CachedLaneCount * NumGates);
 
 	TArray<int32> BfsQueue;
 	BfsQueue.Reserve(CachedLaneCount);
+	TArray<uint16> CombinedHops;
+	TArray<int32> CurrentChangeLayer;
+	TArray<int32> NextChangeLayer;
+	CurrentChangeLayer.Reserve(CachedLaneCount);
+	NextChangeLayer.Reserve(CachedLaneCount);
 
 	for (int32 GateIdx = 0; GateIdx < NumGates; ++GateIdx)
 	{
@@ -863,7 +1044,7 @@ bool FTrafficODRoutingTable::Rebuild(
 			}
 		}
 
-		// Step A: 反向 BFS 求全局最短跳数（BfsQueue 天然按 MinHops 非递减序排列）
+		// Step A: 反向 BFS 求不经变道的全局直达最短跳数（BfsQueue 天然按 MinHops 非递减序排列）
 		int32 QueueHead = 0;
 		while (QueueHead < BfsQueue.Num())
 		{
@@ -939,6 +1120,113 @@ bool FTrafficODRoutingTable::Rebuild(
 
 			NextIntersectionTurnMaskFlat[FlatIdx] = (IntersectionTurnMask != 0) ? IntersectionTurnMask : DownstreamInheritedMask;
 		}
+
+		// Step C: 按变道次数分层的 O(V+E) 反向导航搜索，计算同向换道的最少变道次数与推荐变道方向
+		CombinedHops.Init(UnreachableHops, CachedLaneCount);
+		CurrentChangeLayer.Reset();
+		for (const int32 DirectLane : BfsQueue)
+		{
+			const int32 FlatIdx = FlatIndex(DirectLane, GateIdx);
+			MinLaneChangesFlat[FlatIdx] = 0;
+			RecommendedShiftDirFlat[FlatIdx] = 0;
+			CombinedHops[DirectLane] = MinHopsFlat[FlatIdx];
+			CurrentChangeLayer.Add(DirectLane);
+		}
+
+		constexpr uint8 MaxLaneChangeDepth = 8;
+		for (uint8 Changes = 1; Changes <= MaxLaneChangeDepth && !CurrentChangeLayer.IsEmpty(); ++Changes)
+		{
+			NextChangeLayer.Reset();
+
+			auto TryLateralRelax = [&](const int32 SrcLane, const int32 DestLane, const int8 ShiftDirFromSrcToDest)
+			{
+				if (SrcLane == INDEX_NONE || LaneIsIntersectionBits[SrcLane] || LaneIsTransitionBits[SrcLane])
+				{
+					return;
+				}
+				const int32 SrcFlat = FlatIndex(SrcLane, GateIdx);
+				const uint16 DestHops = CombinedHops[DestLane];
+				if (MinLaneChangesFlat[SrcFlat] > Changes)
+				{
+					MinLaneChangesFlat[SrcFlat] = Changes;
+					RecommendedShiftDirFlat[SrcFlat] = ShiftDirFromSrcToDest;
+					CombinedHops[SrcLane] = DestHops;
+					NextChangeLayer.Add(SrcLane);
+				}
+				else if (MinLaneChangesFlat[SrcFlat] == Changes && DestHops < CombinedHops[SrcLane])
+				{
+					RecommendedShiftDirFlat[SrcFlat] = ShiftDirFromSrcToDest;
+					CombinedHops[SrcLane] = DestHops;
+				}
+			};
+
+			// 1) 从 Changes-1 层沿同向相邻车道横向反推 1 次变道
+			for (const int32 DestLane : CurrentChangeLayer)
+			{
+				if (LaneIsIntersectionBits[DestLane] || LaneIsTransitionBits[DestLane])
+				{
+					continue;
+				}
+				// DestLane 左侧的相邻道 -> 需向右变道 (+1) 才能进入 DestLane
+				const int32 LeftNeighbor = LaneLeftAdjacent[DestLane];
+				if (LeftNeighbor != INDEX_NONE && LaneRightAdjacent[LeftNeighbor] == DestLane)
+				{
+					TryLateralRelax(LeftNeighbor, DestLane, +1);
+				}
+				// DestLane 右侧的相邻道 -> 需向左变道 (-1) 才能进入 DestLane
+				const int32 RightNeighbor = LaneRightAdjacent[DestLane];
+				if (RightNeighbor != INDEX_NONE && LaneLeftAdjacent[RightNeighbor] == DestLane)
+				{
+					TryLateralRelax(RightNeighbor, DestLane, -1);
+				}
+			}
+
+			if (NextChangeLayer.IsEmpty())
+			{
+				break;
+			}
+
+			// 2) 在本变道次数层内沿 Outgoing 反向继续向上游传递（上游跨路口段标记为 ShiftDir=0，进入下游段后再变道）
+			NextChangeLayer.Sort([&CombinedHops](const int32 A, const int32 B)
+			{
+				if (CombinedHops[A] != CombinedHops[B])
+				{
+					return CombinedHops[A] < CombinedHops[B];
+				}
+				return A < B;
+			});
+
+			int32 LayerHead = 0;
+			while (LayerHead < NextChangeLayer.Num())
+			{
+				const int32 CurrLane = NextChangeLayer[LayerHead++];
+				const uint16 CurrHops = CombinedHops[CurrLane];
+				if (CurrHops >= UnreachableHops - 1)
+				{
+					continue;
+				}
+				const uint16 PrevNewHops = static_cast<uint16>(CurrHops + 1);
+				for (const int32 PrevLane : ReverseAdj[CurrLane])
+				{
+					const int32 PrevFlat = FlatIndex(PrevLane, GateIdx);
+					if (MinLaneChangesFlat[PrevFlat] > Changes)
+					{
+						MinLaneChangesFlat[PrevFlat] = Changes;
+						RecommendedShiftDirFlat[PrevFlat] = 0;
+						CombinedHops[PrevLane] = PrevNewHops;
+						NextChangeLayer.Add(PrevLane);
+					}
+					else if (MinLaneChangesFlat[PrevFlat] == Changes
+						&& RecommendedShiftDirFlat[PrevFlat] == 0
+						&& PrevNewHops < CombinedHops[PrevLane])
+					{
+						CombinedHops[PrevLane] = PrevNewHops;
+					}
+				}
+			}
+
+			Swap(CurrentChangeLayer, NextChangeLayer);
+		}
 	}
 
 	bIsBuilt = true;
@@ -960,6 +1248,32 @@ bool FTrafficODRoutingTable::IsIntersectionLane(const int32 LaneIndex) const
 	return LaneIsIntersectionBits.IsValidIndex(LaneIndex) && LaneIsIntersectionBits[LaneIndex];
 }
 
+bool FTrafficODRoutingTable::IsTransitionLane(const int32 LaneIndex) const
+{
+	return LaneIsTransitionBits.IsValidIndex(LaneIndex) && LaneIsTransitionBits[LaneIndex];
+}
+
+float FTrafficODRoutingTable::GetCachedLaneLength(const int32 LaneIndex) const
+{
+	return LaneLengthCache.IsValidIndex(LaneIndex) ? LaneLengthCache[LaneIndex] : 0.0f;
+}
+
+int32 FTrafficODRoutingTable::GetAdjacentSameDirLane(const int32 LaneIndex, const int8 ShiftDir) const
+{
+	if (!bIsBuilt || LaneIndex < 0 || LaneIndex >= CachedLaneCount || ShiftDir == 0)
+	{
+		return INDEX_NONE;
+	}
+	return (ShiftDir < 0) ? LaneLeftAdjacent[LaneIndex] : LaneRightAdjacent[LaneIndex];
+}
+
+float FTrafficODRoutingTable::GetDistToNextIntersectionFromEnd(const int32 LaneIndex) const
+{
+	return LaneDistToNextIntersectionFromEnd.IsValidIndex(LaneIndex)
+		? LaneDistToNextIntersectionFromEnd[LaneIndex]
+		: FLT_MAX;
+}
+
 uint16 FTrafficODRoutingTable::GetMinHopsToGate(const int32 LaneIndex, const int32 TargetGateIndex) const
 {
 	if (!bIsBuilt || LaneIndex < 0 || LaneIndex >= CachedLaneCount || !ResolvedGates.IsValidIndex(TargetGateIndex))
@@ -967,6 +1281,145 @@ uint16 FTrafficODRoutingTable::GetMinHopsToGate(const int32 LaneIndex, const int
 		return UnreachableHops;
 	}
 	return MinHopsFlat[FlatIndex(LaneIndex, TargetGateIndex)];
+}
+
+uint8 FTrafficODRoutingTable::GetMinLaneChangesToGate(const int32 LaneIndex, const int32 TargetGateIndex) const
+{
+	if (!bIsBuilt || LaneIndex < 0 || LaneIndex >= CachedLaneCount || !ResolvedGates.IsValidIndex(TargetGateIndex))
+	{
+		return UnreachableLaneChanges;
+	}
+	return MinLaneChangesFlat[FlatIndex(LaneIndex, TargetGateIndex)];
+}
+
+int8 FTrafficODRoutingTable::GetRecommendedLaneShiftDir(const int32 LaneIndex, const int32 TargetGateIndex) const
+{
+	if (!bIsBuilt || LaneIndex < 0 || LaneIndex >= CachedLaneCount || !ResolvedGates.IsValidIndex(TargetGateIndex))
+	{
+		return 0;
+	}
+	return RecommendedShiftDirFlat[FlatIndex(LaneIndex, TargetGateIndex)];
+}
+
+void FTrafficODRoutingTable::SetRoadMarkingBoundsOverrideCm(
+	const float InSolidApproachLenCm,
+	const float InStopLineSetbackCm)
+{
+	OverrideSolidApproachLengthCm = (InSolidApproachLenCm >= 0.0f) ? InSolidApproachLenCm : -1.0f;
+	OverrideStopLineSetbackCm = (InStopLineSetbackCm >= 0.0f) ? InStopLineSetbackCm : -1.0f;
+}
+
+float FTrafficODRoutingTable::GetEffectiveSolidApproachLineLengthCm() const
+{
+	return (OverrideSolidApproachLengthCm >= 0.0f)
+		? OverrideSolidApproachLengthCm
+		: GetSolidApproachLineLengthCm();
+}
+
+float FTrafficODRoutingTable::GetEffectiveStopLineSetbackCm() const
+{
+	return (OverrideStopLineSetbackCm >= 0.0f)
+		? OverrideStopLineSetbackCm
+		: GetStopLineSetbackCm();
+}
+
+FTrafficLaneChangeAdvice FTrafficODRoutingTable::EvaluateLaneChangeAdvice(
+	const int32 LaneIndex,
+	const float LeftDistanceCm,
+	const int32 TargetGateIndex,
+	const int32 BehaviorTagFlags) const
+{
+	FTrafficLaneChangeAdvice Advice;
+	if (!bIsBuilt || LaneIndex < 0 || LaneIndex >= CachedLaneCount || !ResolvedGates.IsValidIndex(TargetGateIndex))
+	{
+		return Advice;
+	}
+
+	const float SafeLeftCm = FMath::Max(0.0f, LeftDistanceCm);
+	const float DistFromEndCm = LaneDistToNextIntersectionFromEnd[LaneIndex];
+	Advice.DistToIntersectionFromEndCm = DistFromEndCm;
+	Advice.TotalDistToIntersectionCm = (DistFromEndCm < FLT_MAX * 0.5f)
+		? (SafeLeftCm + DistFromEndCm)
+		: FLT_MAX;
+
+	const bool bIsAggressive = (BehaviorTagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::AggressiveCutter)) != 0;
+	Advice.EffectiveSolidBoundaryCm = bIsAggressive
+		? GetAggressiveCutterKeepOutCm()
+		: (GetEffectiveStopLineSetbackCm() + GetEffectiveSolidApproachLineLengthCm());
+
+	const uint8 MinChanges = MinLaneChangesFlat[FlatIndex(LaneIndex, TargetGateIndex)];
+	Advice.RequiredLaneChanges = MinChanges;
+	if (MinChanges == 0)
+	{
+		Advice.RecommendedShiftDir = 0;
+		Advice.NextAdjacentLaneIndex = INDEX_NONE;
+		Advice.Feasibility = EODLaneChangeFeasibility::DirectReachable;
+		return Advice;
+	}
+
+	if (MinChanges == UnreachableLaneChanges)
+	{
+		Advice.RecommendedShiftDir = 0;
+		Advice.NextAdjacentLaneIndex = INDEX_NONE;
+		Advice.Feasibility = EODLaneChangeFeasibility::UnreachableOnRoad;
+		return Advice;
+	}
+
+	if (!IsAutonomousLaneChangeEnabled())
+	{
+		Advice.RecommendedShiftDir = 0;
+		Advice.NextAdjacentLaneIndex = INDEX_NONE;
+		Advice.Feasibility = EODLaneChangeFeasibility::BlockedBySolidLineOrDistance;
+		return Advice;
+	}
+
+	const int8 ShiftDir = RecommendedShiftDirFlat[FlatIndex(LaneIndex, TargetGateIndex)];
+	Advice.RecommendedShiftDir = ShiftDir;
+
+	// 多路口场景：当前车道沿 Outgoing 驶入下游路段后再变道，本段暂无需横向变道
+	if (ShiftDir == 0)
+	{
+		Advice.NextAdjacentLaneIndex = INDEX_NONE;
+		Advice.Feasibility = EODLaneChangeFeasibility::ReachableViaLaneChange;
+		return Advice;
+	}
+
+	// 路口多边形与过渡段内禁止横向跨车道变道
+	if (LaneIsIntersectionBits[LaneIndex] || LaneIsTransitionBits[LaneIndex])
+	{
+		Advice.NextAdjacentLaneIndex = INDEX_NONE;
+		Advice.Feasibility = EODLaneChangeFeasibility::BlockedBySolidLineOrDistance;
+		return Advice;
+	}
+
+	const int32 AdjLane = GetAdjacentSameDirLane(LaneIndex, ShiftDir);
+	if (AdjLane == INDEX_NONE)
+	{
+		Advice.Feasibility = EODLaneChangeFeasibility::UnreachableOnRoad;
+		return Advice;
+	}
+	Advice.NextAdjacentLaneIndex = AdjLane;
+
+	const float NeededDistCm = static_cast<float>(MinChanges) * GetMinDistPerLaneChangeCm();
+	if (Advice.TotalDistToIntersectionCm >= FLT_MAX * 0.5f)
+	{
+		// 下游无路口（如出口段），只要本车道剩余长度够完成变道即可
+		Advice.Feasibility = (SafeLeftCm >= NeededDistCm)
+			? EODLaneChangeFeasibility::ReachableViaLaneChange
+			: EODLaneChangeFeasibility::BlockedBySolidLineOrDistance;
+		return Advice;
+	}
+
+	const float AvailableDashedDistCm = Advice.TotalDistToIntersectionCm - Advice.EffectiveSolidBoundaryCm;
+	if (AvailableDashedDistCm >= NeededDistCm)
+	{
+		Advice.Feasibility = EODLaneChangeFeasibility::ReachableViaLaneChange;
+	}
+	else
+	{
+		Advice.Feasibility = EODLaneChangeFeasibility::BlockedBySolidLineOrDistance;
+	}
+	return Advice;
 }
 
 int32 FTrafficODRoutingTable::GetNextIntersectionTurnMask(const int32 LaneIndex, const int32 TargetGateIndex) const
@@ -1027,7 +1480,73 @@ int32 FTrafficODRoutingTable::ChooseNextLaneForTargetGate(
 
 	if (AllReachable.IsEmpty())
 	{
-		return INDEX_NONE;
+		// 多路口走廊支持：若当前车道无直达 Outgoing，但下游某路段可通过自主变道抵达目标出口，
+		// 则优先沿 MinLaneChanges 最小的 Outgoing 前进（进入下游虚线区后再执行横向变道）。
+		if (!IsAutonomousLaneChangeEnabled())
+		{
+			return INDEX_NONE;
+		}
+
+		uint8 BestChanges = UnreachableLaneChanges;
+		TArray<int32, TInlineAllocator<8>> ChangeCandidates;
+		for (int32 LinkIdx = CurLane.LinksBegin; LinkIdx < CurLane.LinksEnd; ++LinkIdx)
+		{
+			if (!Storage.LaneLinks.IsValidIndex(LinkIdx))
+			{
+				continue;
+			}
+			const FZoneLaneLinkData& Link = Storage.LaneLinks[LinkIdx];
+			if (Link.Type != EZoneLaneLinkType::Outgoing || !Storage.Lanes.IsValidIndex(Link.DestLaneIndex))
+			{
+				continue;
+			}
+			const uint8 DestChanges = GetMinLaneChangesToGate(Link.DestLaneIndex, TargetGateIndex);
+			if (DestChanges == UnreachableLaneChanges)
+			{
+				continue;
+			}
+			if (DestChanges < BestChanges)
+			{
+				BestChanges = DestChanges;
+				ChangeCandidates.Reset();
+				ChangeCandidates.Add(Link.DestLaneIndex);
+			}
+			else if (DestChanges == BestChanges)
+			{
+				ChangeCandidates.Add(Link.DestLaneIndex);
+			}
+		}
+
+		if (ChangeCandidates.IsEmpty())
+		{
+			return INDEX_NONE;
+		}
+
+		int32 MinQ = MAX_int32;
+		for (const int32 CandLane : ChangeCandidates)
+		{
+			MinQ = FMath::Min(MinQ, FMath::Max(0, GetLaneQueueCount(CandLane)));
+		}
+		TArray<int32, TInlineAllocator<8>> BalancedChange;
+		for (const int32 CandLane : ChangeCandidates)
+		{
+			if (FMath::Max(0, GetLaneQueueCount(CandLane)) == MinQ)
+			{
+				BalancedChange.Add(CandLane);
+			}
+		}
+		BalancedChange.Sort();
+		if (OutReachableCandidates)
+		{
+			OutReachableCandidates->Append(ChangeCandidates.GetData(), ChangeCandidates.Num());
+		}
+		if (BalancedChange.Num() == 1)
+		{
+			return BalancedChange[0];
+		}
+		const uint32 PickChangeIdx = static_cast<uint32>(TieBreakSeed >= 0 ? TieBreakSeed : -TieBreakSeed)
+			% static_cast<uint32>(BalancedChange.Num());
+		return BalancedChange[static_cast<int32>(PickChangeIdx)];
 	}
 
 	// 优先仅保留最短跳数层的候选，避免在有直达路径时绕远路

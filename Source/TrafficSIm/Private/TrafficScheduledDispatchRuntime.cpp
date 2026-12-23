@@ -905,13 +905,28 @@ void FTrafficScheduledDispatchRuntime::EvaluatePreplacedRouteStatuses(
 		const FText TargetName = QueryTarget ? QueryTarget->DisplayName : FText::FromName(Entry.TargetGateId);
 
 		int32 CheckLaneIdx = Plan.PreplacedLaneIndex;
+		float LeftDistOnCheckLaneCm = Plan.LockedDistBackFromStopLineCm;
 		if (QueryOrigin && QueryOrigin->EntryLaneAnchors.IsValidIndex(Plan.AssignedEntryColumnIndex))
 		{
 			const FTrafficGateEntryLaneAnchor& ColAnchor = QueryOrigin->EntryLaneAnchors[Plan.AssignedEntryColumnIndex];
-			// 优先检查最靠近停止线的末端车道（决定该车驶出进口道时的真实可选转向）
 			if (!ColAnchor.ApproachChainLaneIndices.IsEmpty())
 			{
+				// 沿停止线倒推定位车辆所在精确路段（未拆分单段路直接落本段；红框->过渡->蓝框拆分链自动落入对应分段）
+				float RemainingBackCm = FMath::Max(0.0f, Plan.LockedDistBackFromStopLineCm);
 				CheckLaneIdx = ColAnchor.ApproachChainLaneIndices.Last();
+				LeftDistOnCheckLaneCm = RemainingBackCm;
+				for (int32 ChainIdx = ColAnchor.ApproachChainLaneIndices.Num() - 1; ChainIdx >= 0; --ChainIdx)
+				{
+					const int32 SegLaneIdx = ColAnchor.ApproachChainLaneIndices[ChainIdx];
+					const float SegLenCm = QueryRoutingTable.GetCachedLaneLength(SegLaneIdx);
+					if (ChainIdx == 0 || RemainingBackCm <= SegLenCm + 1.0f)
+					{
+						CheckLaneIdx = SegLaneIdx;
+						LeftDistOnCheckLaneCm = FMath::Clamp(RemainingBackCm, 0.0f, SegLenCm > 0.0f ? SegLenCm : RemainingBackCm);
+						break;
+					}
+					RemainingBackCm -= SegLenCm;
+				}
 			}
 			else if (ColAnchor.LaneIndex != INDEX_NONE)
 			{
@@ -919,12 +934,29 @@ void FTrafficScheduledDispatchRuntime::EvaluatePreplacedRouteStatuses(
 			}
 		}
 
-		if (QueryTargetIdx != INDEX_NONE && CheckLaneIdx != INDEX_NONE
-			&& QueryRoutingTable.IsLaneReachableToGate(CheckLaneIdx, QueryTargetIdx))
+		if (QueryTargetIdx != INDEX_NONE && CheckLaneIdx != INDEX_NONE)
 		{
-			Plan.RouteStatus = EPreplacedVehicleRouteStatus::OnRoute;
-			Plan.RouteHintText = FText::GetEmpty();
-			continue;
+			const FTrafficLaneChangeAdvice Advice = QueryRoutingTable.EvaluateLaneChangeAdvice(
+				CheckLaneIdx, LeftDistOnCheckLaneCm, QueryTargetIdx, Entry.BehaviorTagFlags);
+			if (Advice.Feasibility == EODLaneChangeFeasibility::DirectReachable)
+			{
+				Plan.RouteStatus = EPreplacedVehicleRouteStatus::OnRoute;
+				Plan.RouteHintText = FText::GetEmpty();
+				continue;
+			}
+			if (Advice.Feasibility == EODLaneChangeFeasibility::ReachableViaLaneChange)
+			{
+				Plan.RouteStatus = EPreplacedVehicleRouteStatus::OnRoute;
+				const FString DirText = (Advice.RecommendedShiftDir < 0)
+					? TEXT("向左")
+					: ((Advice.RecommendedShiftDir > 0) ? TEXT("向右") : TEXT("在下游路段"));
+				Plan.RouteHintText = FText::Format(
+					NSLOCTEXT("TrafficSim", "PreplacedWillLaneChangeHintFmt", "⇄ 将在虚线区自主{0}变道 {1} 次前往 {2}"),
+					FText::FromString(DirText),
+					FText::AsNumber(static_cast<int32>(Advice.RequiredLaneChanges)),
+					TargetName);
+				continue;
+			}
 		}
 
 		const bool bHasOtherLegalTurn = (Storage != nullptr)
@@ -1908,6 +1940,15 @@ void FTrafficScheduledDispatchRuntime::RefreshHeroWaitingBriefText()
 			HeroTrackingSnapshot.LocationBriefText = FText::Format(
 				NSLOCTEXT("TrafficSim", "HeroPreplacedDeadEndBrief", "✕ 第{0}道前方断路，无法驶出路口！"),
 				FText::AsNumber(HeroPlan.AssignedEntryColumnIndex + 1));
+			return;
+		}
+		if (!HeroPlan.RouteHintText.IsEmpty())
+		{
+			HeroTrackingSnapshot.LocationBriefText = FText::Format(
+				NSLOCTEXT("TrafficSim", "HeroPreplacedLaneChangeBrief", "{0} · 第{1}道待发 · {2}"),
+				HeroTrackingSnapshot.OriginGateDisplayName,
+				FText::AsNumber(HeroPlan.AssignedEntryColumnIndex + 1),
+				HeroPlan.RouteHintText);
 			return;
 		}
 		HeroTrackingSnapshot.LocationBriefText = FText::Format(

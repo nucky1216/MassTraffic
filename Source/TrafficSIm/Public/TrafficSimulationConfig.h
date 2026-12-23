@@ -5,6 +5,7 @@
 #include "IntersectionConflictTypes.h"
 #include "MassSpawnerTypes.h"
 #include "TrafficCrashVehicleTypes.h"
+#include "TrafficODTypes.h"
 #include "TrafficStagingTypes.h"
 #include "TrafficTypes.h"
 #include "ZoneGraphTypes.h"
@@ -102,6 +103,10 @@ struct TRAFFICSIM_API FManagedVehicleSpawnSpec
 	/** 车辆个性行为标签位掩码（ETrafficVehicleBehaviorTags） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Behavior", meta = (DisplayName = "车辆个性标签"))
 	int32 BehaviorTagFlags = 0;
+
+	/** 单车变道主动礼让概率覆写（<0 按 SimulationConfig + 个性标签自动计算；[0..1] 显式锁定单车礼让概率） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Behavior", meta = (DisplayName = "单车变道礼让概率覆写(<0按标签)", ClampMin = "-1.0", ClampMax = "1.0"))
+	float LaneChangeYieldProbabilityOverride = -1.0f;
 };
 
 /**
@@ -172,6 +177,10 @@ public:
 	/** 是否启用路口交叉冲突礼让避让（开启后高礼让概率车辆将在冲突点前主动让行） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Behavior", meta = (DisplayName = "启用交叉口冲突礼让"))
 	bool bEnableIntersectionConflictYield = true;
+
+	/** 相邻车道变道主动拉链式礼让配置（支持默认概率与按车辆个性标签叠加调制） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Behavior", meta = (DisplayName = "变道主动礼让与标签调制配置"))
+	FTrafficLaneChangeYieldConfig LaneChangeYieldConfig;
 
 	/** 是否启用路口内 2D 碰撞事故检测总开关（设为 false 时强制关闭，0 开销） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Collision", meta = (DisplayName = "启用路口碰撞事故检测"))

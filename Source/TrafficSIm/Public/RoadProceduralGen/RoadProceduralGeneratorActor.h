@@ -136,6 +136,20 @@ public:
 	UFUNCTION(BlueprintPure, Category = "TrafficSim|RoadProcedural", meta = (DisplayName = "检测世界坐标是否允许L4建筑生成"))
 	bool IsWorldPointClearForBuilding(const FVector& WorldPoint, float BuildingRadiusCm = 250.0f) const;
 
+	/**
+	 * 读取当前场景实际生效的停止线前白色实线长度与停止线退让距离（cm）：
+	 * 优先实测读取 AsphaltMarkingMaterial 材质标量参数 SolidApproachLengthM / StopLineSetbackM，
+	 * 未命中时回退 StyleDataAsset->LayoutParams，实现画面白实线与自主变道禁止区的厘米级单源对齐。
+	 */
+	UFUNCTION(BlueprintPure, Category = "TrafficSim|RoadProcedural", meta = (DisplayName = "读取当前实线与停止线边界(cm)"))
+	bool QueryEffectiveRoadMarkingBoundsCm(float& OutSolidApproachLenCm, float& OutStopLineSetbackCm) const;
+
+	/** 从指定 World 中的程序化道路生成器读取实际生效的实线长度与停止线退让距离（cm） */
+	static bool FindEffectiveRoadMarkingBoundsInWorld(
+		const UWorld* World,
+		float& OutSolidApproachLenCm,
+		float& OutStopLineSetbackCm);
+
 	UFUNCTION(BlueprintPure, Category = "TrafficSim|RoadProcedural")
 	int32 GetBuiltSegmentCount() const { return ExtractedSegments.Num(); }
 

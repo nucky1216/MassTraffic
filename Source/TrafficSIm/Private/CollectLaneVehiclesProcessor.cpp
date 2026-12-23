@@ -4,6 +4,7 @@
 #include "CollectLaneVehiclesProcessor.h"
 #include "MassExecutionContext.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
+#include "VehicleKinematicsFragment.h"
 
 UCollectLaneVehiclesProcessor::UCollectLaneVehiclesProcessor():EntityQuery(*this)
 {
@@ -19,6 +20,7 @@ UCollectLaneVehiclesProcessor::UCollectLaneVehiclesProcessor():EntityQuery(*this
 void UCollectLaneVehiclesProcessor::ConfigureQueries()
 {
 	EntityQuery.AddRequirement<FMassVehicleMovementFragment>(EMassFragmentAccess::ReadOnly);
+	EntityQuery.AddRequirement<FVehicleKinematicsFragment>(EMassFragmentAccess::ReadOnly, EMassFragmentPresence::Optional);
 }
 
 void UCollectLaneVehiclesProcessor::Initialize(UObject& Owner)
@@ -39,8 +41,10 @@ void UCollectLaneVehiclesProcessor::Execute(FMassEntityManager& EntityManager, F
 	EntityQuery.ForEachEntityChunk(EntityManager, Context, [this](FMassExecutionContext& Context)
 	{
 		const TConstArrayView<FMassVehicleMovementFragment> VehicleMovementFragments = Context.GetFragmentView<FMassVehicleMovementFragment>();
-		int32 NumEntities = Context.GetNumEntities();
-		for (int32 i=0;i< NumEntities;i++)
+		const TConstArrayView<FVehicleKinematicsFragment> KinematicsFragments = Context.GetFragmentView<FVehicleKinematicsFragment>();
+		const bool bHasKinematics = !KinematicsFragments.IsEmpty();
+		const int32 NumEntities = Context.GetNumEntities();
+		for (int32 i = 0; i < NumEntities; ++i)
 		{
 			if (VehicleMovementFragments[i].bPendingDestroy)
 			{
@@ -48,8 +52,9 @@ void UCollectLaneVehiclesProcessor::Execute(FMassEntityManager& EntityManager, F
 			}
 			if (TrafficSimSubsystem)
 			{
-				TrafficSimSubsystem->CollectLaneVehicles(Context.GetEntity(i),VehicleMovementFragments[i]);
+				const FVehicleKinematicsFragment* KinPtr = bHasKinematics ? &KinematicsFragments[i] : nullptr;
+				TrafficSimSubsystem->CollectLaneVehicles(Context.GetEntity(i), VehicleMovementFragments[i], KinPtr);
 			}
 		}
-		});
+	});
 }

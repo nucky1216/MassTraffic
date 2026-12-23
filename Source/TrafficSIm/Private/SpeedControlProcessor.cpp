@@ -12,6 +12,8 @@
 #include "TrafficCrashVehicleTypes.h"
 #include "TrafficTypes.h"
 #include "VehicleKinematicsFragment.h"
+#include "VehicleLaneChangeProcessor.h"
+#include "ZoneGraphQuery.h"
 
 namespace
 {
@@ -166,13 +168,15 @@ FSpeedControlEvalOutput USpeedControlProcessor::EvaluateVehicleSpeedControl(cons
 		}
 	}
 
-	// 2. 在真实前车、虚拟停止线与交叉冲突礼让线之间选择最近的有效约束
+	// 2. 在真实前车、虚拟停止线、交叉冲突礼让线、变道寻隙边界与主动拉链礼让之间选择最近的有效约束
 	enum class EConstraintKind : uint8
 	{
 		None,
 		StopLine,
 		RealFront,
-		ConflictYield
+		ConflictYield,
+		LaneChangeYield,
+		CoopLaneChangeYield
 	};
 
 	EConstraintKind ActiveKind = EConstraintKind::None;
@@ -205,10 +209,22 @@ FSpeedControlEvalOutput USpeedControlProcessor::EvaluateVehicleSpeedControl(cons
 	{
 		TryPickConstraint(EConstraintKind::ConflictYield, Input.ConflictYieldGapCm, 0.0f);
 	}
+	if (Input.LaneChangeSlowdownGapCm >= 0.0f)
+	{
+		TryPickConstraint(EConstraintKind::LaneChangeYield, Input.LaneChangeSlowdownGapCm, 0.0f);
+	}
+	if (Input.bHasCoopLaneChangeYield)
+	{
+		TryPickConstraint(
+			EConstraintKind::CoopLaneChangeYield,
+			Input.CoopLaneChangeYieldGapCm,
+			Input.CoopLaneChangeYieldFrontSpeedKmh * KmhToCmPerSec);
+	}
 
 	const bool bUseFrontConstraint = (ActiveKind != EConstraintKind::None);
 	Out.bStopLineConstrained = (ActiveKind == EConstraintKind::StopLine);
 	Out.bYieldingAtConflict = (ActiveKind == EConstraintKind::ConflictYield);
+	Out.bYieldingForLaneChange = (ActiveKind == EConstraintKind::CoopLaneChangeYield);
 
 	// 3. 统一 cm/s 量纲 IDM 控速 + 防穿透/防越线紧急制动护栏
 	float AccelCm = aMaxCm * (1.0f - FMath::Pow(vCm / v0Cm, Delta));
@@ -222,7 +238,11 @@ FSpeedControlEvalOutput USpeedControlProcessor::EvaluateVehicleSpeedControl(cons
 		const float InteractionTerm = FMath::Pow(sStarCm / EffectiveGapCm, 2.0f);
 		AccelCm = aMaxCm * (FreeTerm - InteractionTerm);
 	}
-	AccelCm = FMath::Clamp(AccelCm, -bMaxBrakeCm, aMaxCm);
+	// 主动拉链礼让前方为虚拟让行线（非实体墙），将减速度温和钳位在舒适制动附近，避免突兀抱死点头
+	const float EffectiveMaxDecelCm = (ActiveKind == EConstraintKind::CoopLaneChangeYield)
+		? FMath::Min(bMaxBrakeCm, bComfortCm * 1.15f)
+		: bMaxBrakeCm;
+	AccelCm = FMath::Clamp(AccelCm, -EffectiveMaxDecelCm, aMaxCm);
 
 	float TargetVCm = FMath::Clamp(vCm + AccelCm * Input.DeltaTime, 0.0f, MaxVCm);
 
@@ -239,10 +259,12 @@ FSpeedControlEvalOutput USpeedControlProcessor::EvaluateVehicleSpeedControl(cons
 			TargetVCm = FMath::Min(TargetVCm, SafeMaxStepVCm);
 		}
 	}
-	else if (ActiveKind == EConstraintKind::RealFront || ActiveKind == EConstraintKind::ConflictYield)
+	else if (ActiveKind == EConstraintKind::RealFront || ActiveKind == EConstraintKind::ConflictYield || ActiveKind == EConstraintKind::LaneChangeYield)
 	{
 		const float MinSafeGapCm = (ActiveKind == EConstraintKind::RealFront) ? 120.0f : 20.0f;
-		const float RawGapCm = (ActiveKind == EConstraintKind::RealFront) ? Input.RealFrontGapCm : Input.ConflictYieldGapCm;
+		const float RawGapCm = (ActiveKind == EConstraintKind::RealFront)
+			? Input.RealFrontGapCm
+			: ((ActiveKind == EConstraintKind::ConflictYield) ? Input.ConflictYieldGapCm : Input.LaneChangeSlowdownGapCm);
 		if (RawGapCm <= MinSafeGapCm)
 		{
 			TargetVCm = (EffectiveFrontVCm <= 5.0f) ? 0.0f : FMath::Min(TargetVCm, EffectiveFrontVCm);
@@ -294,6 +316,8 @@ FSpeedControlEvalOutput USpeedControlProcessor::EvaluateVehicleSpeedControl(cons
 	const bool bSignalWait = bStopped && (
 		Out.bStopLineConstrained
 		|| bYieldWithinPermissiveWindow
+		|| (ActiveKind == EConstraintKind::LaneChangeYield)
+		|| Out.bYieldingForLaneChange
 		|| (Input.bHasRealFront && !Out.bStopLineConstrained && Input.bRealFrontWaitingForSignal && Input.RealFrontGapCm <= s0Cm + 300.0f));
 
 	if (bSignalWait)
@@ -337,6 +361,10 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 		: ETrafficCollisionDetectionMode::Off;
 	const float AccidentClearDuration = TrafficSimSubsystem->GetAccidentClearDurationSeconds();
 	const int32 ActiveRandomSeed = TrafficSimSubsystem->GetActiveRandomSeed();
+	const FTrafficLaneChangeYieldConfig EffectiveCoopYieldConfig = TrafficSimSubsystem->GetEffectiveLaneChangeYieldConfig();
+	const bool bEnableCoopLaneChangeYield = EffectiveCoopYieldConfig.bEnableCooperativeYield
+		&& !TrafficSimSubsystem->ActiveLaneChangeYieldRequests.IsEmpty();
+	const float GlobalCoopYieldProbOverride = TrafficSimSubsystem->GetGlobalLaneChangeYieldProbabilityOverride();
 	const bool bDrawCollisionMarker = (CVarTrafficCollisionDrawDebugMarker.GetValueOnGameThread() != 0);
 	const bool bDrawDebugHull = (CVarTrafficCollisionDrawDebugHull.GetValueOnGameThread() != 0);
 	UWorld* OwnerWorld = GetWorld();
@@ -673,7 +701,7 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 
 	// 3. 逐车速度控制与冲突礼让求解
 	EntityQuery.ForEachEntityChunk(EntityManager, Context,
-		[this, DeltaTime, bUseSnapshot, bEnableYield, SevereYieldProb, DeadlockBreakWaitSec, MaxYieldWaitBeforeFreezeSec, AccidentClearDuration, ActiveRandomSeed, bDrawCollisionMarker, OwnerWorld, CrashSubsystem, &LiveVehiclesByHandle, &EntityManager](FMassExecutionContext& ExecContext)
+		[this, DeltaTime, bUseSnapshot, bEnableYield, SevereYieldProb, DeadlockBreakWaitSec, MaxYieldWaitBeforeFreezeSec, AccidentClearDuration, ActiveRandomSeed, EffectiveCoopYieldConfig, bEnableCoopLaneChangeYield, GlobalCoopYieldProbOverride, bDrawCollisionMarker, OwnerWorld, CrashSubsystem, &LiveVehiclesByHandle, &EntityManager](FMassExecutionContext& ExecContext)
 		{
 			const int32 NumEntities = ExecContext.GetNumEntities();
 			TArrayView<FMassVehicleMovementFragment> VehicleMovementList =
@@ -786,6 +814,42 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 					RealFrontGapCm = ForwardGapCm;
 				}
 
+				// 变道切出前半段防刮蹭：车身尚未完全驶离原车道时，同步受原车道前车约束
+				if (VM.LaneChangeState == static_cast<uint8>(EVehicleLaneChangeState::Changing)
+					&& VM.LaneChangeProgress < 0.55f
+					&& VM.LaneChangeSourceLane != INDEX_NONE
+					&& VM.LaneChangeSourceLane != VM.LaneLocation.LaneHandle.Index
+					&& TrafficSimSubsystem->ZoneGraphStorage)
+				{
+					const FZoneGraphStorage& ZGStorage = *TrafficSimSubsystem->ZoneGraphStorage;
+					const int32 TgtLaneIdx = VM.LaneLocation.LaneHandle.Index;
+					if (ZGStorage.Lanes.IsValidIndex(TgtLaneIdx) && ZGStorage.Lanes.IsValidIndex(VM.LaneChangeSourceLane))
+					{
+						float TgtLen = 0.0f, SrcLen = 0.0f;
+						UE::ZoneGraph::Query::GetLaneLength(ZGStorage, static_cast<uint32>(TgtLaneIdx), TgtLen);
+						UE::ZoneGraph::Query::GetLaneLength(ZGStorage, static_cast<uint32>(VM.LaneChangeSourceLane), SrcLen);
+						const float Ratio = (TgtLen > KINDA_SMALL_NUMBER)
+							? FMath::Clamp(VM.LaneLocation.DistanceAlongLane / TgtLen, 0.0f, 1.0f)
+							: 0.0f;
+						const float ProjectedSrcDist = FMath::Clamp(Ratio * SrcLen, 0.0f, SrcLen);
+						const FMassVehicleMovementFragment* SrcFront = nullptr;
+						float SrcGapCm = FLT_MAX;
+						if (TrafficSimSubsystem->FindFrontVehicleOnSpecificLane(
+							VM.LaneChangeSourceLane,
+							ProjectedSrcDist,
+							VM.VehicleLength * 0.5f,
+							ExecContext.GetEntity(i),
+							SrcFront,
+							SrcGapCm)
+							&& SrcFront
+							&& SrcGapCm < RealFrontGapCm)
+						{
+							RealFront = SrcFront;
+							RealFrontGapCm = SrcGapCm;
+						}
+					}
+				}
+
 				bool bHasConflictYield = false;
 				float MinConflictYieldGapCm = FLT_MAX;
 				bool bBlockedByAccident = false;
@@ -881,10 +945,92 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 					}
 				}
 
+				// 3.5 相邻车道变道主动拉链式礼让（零帧延迟消费本步 VehicleLaneChangeProcessor 发布的打灯请求）
+				if (VM.LaneChangeCoopYieldCooldown > 0.0f)
+				{
+					VM.LaneChangeCoopYieldCooldown = FMath::Max(0.0f, VM.LaneChangeCoopYieldCooldown - DeltaTime);
+				}
+
+				bool bHasCoopLaneChangeYield = false;
+				float CoopYieldGapCm = FLT_MAX;
+				float CoopYieldFrontSpeedKmh = 0.0f;
+				const bool bCanConsiderCoopYield = bEnableCoopLaneChangeYield
+					&& VM.LaneChangeCoopYieldCooldown <= KINDA_SMALL_NUMBER
+					&& VM.LaneChangeState != static_cast<uint8>(EVehicleLaneChangeState::Changing)
+					&& !VM.bRouteBrokenAtStopLine;
+
+				if (bCanConsiderCoopYield)
+				{
+					const int32 CurLaneIdx = VM.LaneLocation.LaneHandle.Index;
+					const TArray<FLaneChangeYieldRequest>* LaneYieldReqs = TrafficSimSubsystem->GetLaneChangeYieldRequestsForLane(CurLaneIdx);
+					if (LaneYieldReqs && !LaneYieldReqs->IsEmpty())
+					{
+						const FMassEntityHandle SelfHandle = ExecContext.GetEntity(i);
+						const uint64 SelfSerial = (VM.VehicleRunId != INDEX_NONE)
+							? static_cast<uint64>(VM.VehicleRunId)
+							: (static_cast<uint64>(static_cast<uint32>(SelfHandle.Index)) + 0x100000000ull);
+
+						FCoopLaneChangeYieldEvalInput YInput;
+						YInput.SelfHandle = SelfHandle;
+						YInput.SelfSerial = SelfSerial;
+						YInput.CurrentLaneIndex = CurLaneIdx;
+						YInput.SelfDistAlongLaneCm = VM.LaneLocation.DistanceAlongLane;
+						YInput.SelfHalfLengthCm = FMath::Max(50.0f, VM.VehicleLength * 0.5f);
+						YInput.SelfBehaviorTagFlags = VM.BehaviorTagFlags;
+						YInput.SelfYieldProbOverride = VM.LaneChangeYieldProbabilityOverride;
+						YInput.GlobalYieldProbOverride = GlobalCoopYieldProbOverride;
+						YInput.RandomSeed = ActiveRandomSeed;
+						YInput.YieldConfig = EffectiveCoopYieldConfig;
+
+						const FCoopLaneChangeYieldEvalResult YOut =
+							UVehicleLaneChangeProcessor::EvaluateCooperativeYieldForTrailingVehicle(YInput, *LaneYieldReqs);
+						if (YOut.bShouldYield)
+						{
+							if (VM.LaneChangeCoopYieldTargetIndex != YOut.TargetSeekerEntityIndex)
+							{
+								VM.LaneChangeCoopYieldTargetIndex = YOut.TargetSeekerEntityIndex;
+								VM.LaneChangeCoopYieldWaitTime = 0.0f;
+							}
+							VM.LaneChangeCoopYieldWaitTime += DeltaTime;
+
+							if (VM.LaneChangeCoopYieldWaitTime <= EffectiveCoopYieldConfig.MaxYieldWaitSeconds)
+							{
+								bHasCoopLaneChangeYield = true;
+								CoopYieldGapCm = YOut.VirtualYieldGapCm;
+								CoopYieldFrontSpeedKmh = YOut.VirtualYieldFrontSpeedKmh;
+							}
+							else
+							{
+								// 防死锁破环：超出最长礼让时长仍未完成切入，主动放弃让行并进入冷却期
+								VM.LaneChangeCoopYieldWaitTime = 0.0f;
+								VM.LaneChangeCoopYieldTargetIndex = INDEX_NONE;
+								VM.LaneChangeCoopYieldCooldown = FMath::Max(0.5f, EffectiveCoopYieldConfig.YieldCooldownSeconds);
+							}
+						}
+						else
+						{
+							VM.LaneChangeCoopYieldWaitTime = 0.0f;
+							VM.LaneChangeCoopYieldTargetIndex = INDEX_NONE;
+						}
+					}
+					else
+					{
+						VM.LaneChangeCoopYieldWaitTime = 0.0f;
+						VM.LaneChangeCoopYieldTargetIndex = INDEX_NONE;
+					}
+				}
+				else
+				{
+					VM.LaneChangeCoopYieldWaitTime = 0.0f;
+					VM.LaneChangeCoopYieldTargetIndex = INDEX_NONE;
+				}
+
 				FSpeedControlEvalInput EvalInput;
 				EvalInput.DeltaTime = DeltaTime;
 				EvalInput.CurrentSpeedKmh = VM.Speed;
-				EvalInput.CruiseSpeedKmh = VM.CruiseSpeed;
+				EvalInput.CruiseSpeedKmh = (VM.LaneChangeSpeedCapKmh > KINDA_SMALL_NUMBER)
+					? FMath::Min(VM.CruiseSpeed, VM.LaneChangeSpeedCapKmh)
+					: VM.CruiseSpeed;
 				EvalInput.MaxSpeedKmh = VM.MaxSpeed;
 				EvalInput.VehicleLengthCm = VM.VehicleLength;
 				EvalInput.LeftDistanceCm = VM.LeftDistance;
@@ -900,6 +1046,10 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 				EvalInput.CurrentFreezeTime = VM.FreezeTime;
 				EvalInput.CurrentConflictYieldWaitTime = VM.ConflictYieldWaitTime;
 				EvalInput.MaxYieldWaitBeforeFreezeSec = MaxYieldWaitBeforeFreezeSec;
+				EvalInput.LaneChangeSlowdownGapCm = VM.LaneChangeSlowdownGapCm;
+				EvalInput.bHasCoopLaneChangeYield = bHasCoopLaneChangeYield;
+				EvalInput.CoopLaneChangeYieldGapCm = CoopYieldGapCm;
+				EvalInput.CoopLaneChangeYieldFrontSpeedKmh = CoopYieldFrontSpeedKmh;
 
 				const FSpeedControlEvalOutput EvalOut = EvaluateVehicleSpeedControl(EvalInput);
 				VM.TargetSpeed = EvalOut.NewTargetSpeedKmh;
@@ -909,6 +1059,7 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 				VM.ConflictYieldWaitTime = EvalOut.NewConflictYieldWaitTime;
 				VM.bWaitingForSignal = EvalOut.bWaitingForSignal;
 				VM.bYieldingAtConflict = EvalOut.bYieldingAtConflict;
+				VM.bYieldingForLaneChange = EvalOut.bYieldingForLaneChange;
 			}
 		});
 }

@@ -26,6 +26,7 @@ enum class ELaneCongestionMetric : uint8;
 class URoadTrafficEditSubsystem;
 class UMassSimulationSubsystem;
 class UTrafficSimulationStepProcessor;
+struct FVehicleKinematicsFragment;
 
 #include "TrafficSimSubsystem.generated.h"
 
@@ -64,6 +65,25 @@ DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam(FOnTrafficVehicleFinished,
 DECLARE_DYNAMIC_DELEGATE_OneParam(FEntityActorReady, AActor*, VeActor);
 
 
+
+/** 处于 Seeking（打转向灯寻隙）状态的车辆向目标相邻车道发布的瞬时拉链礼让请求（单子步生命周期） */
+struct TRAFFICSIM_API FLaneChangeYieldRequest
+{
+	FMassEntityHandle SeekerHandle;
+	/** 确定性稳定序列号（优先取 VehicleRunId，否则取 EntityHandle.Index 高位编码） */
+	uint64 SeekerSerial = 0;
+	int32 SourceLaneIndex = INDEX_NONE;
+	int32 TargetLaneIndex = INDEX_NONE;
+	/** 打灯车中心投影到目标相邻车道后的沿线弧长 (cm) */
+	float ProjectedDistOnTargetCm = 0.0f;
+	/** 打灯车半长 (cm) */
+	float SeekerHalfLengthCm = 210.0f;
+	/** 打灯车当前车速 (km/h) */
+	float SeekerSpeedKmh = 0.0f;
+	/** 打灯车个性行为标签位掩码（ETrafficVehicleBehaviorTags） */
+	int32 SeekerBehaviorTagFlags = 0;
+	bool bSeekerIsPlayerHero = false;
+};
 
 USTRUCT()
 struct FLaneVehicle
@@ -104,6 +124,8 @@ struct FLaneVehicle
 		VehicleMovementFragment.CollisionTimer = InFrag.CollisionTimer;
 		VehicleMovementFragment.bYieldingAtConflict = InFrag.bYieldingAtConflict;
 		VehicleMovementFragment.ConflictYieldProbability = InFrag.ConflictYieldProbability;
+		VehicleMovementFragment.BehaviorTagFlags = InFrag.BehaviorTagFlags;
+		VehicleMovementFragment.bYieldingForLaneChange = InFrag.bYieldingForLaneChange;
 		VehicleMovementFragment.VehID = InFrag.VehID;
 	}
 };
@@ -236,6 +258,13 @@ public:
 
 	int32 GetActiveRandomSeed() const;
 	bool IsIntersectionConflictYieldEnabled() const;
+	bool IsLaneChangeCooperativeYieldEnabled() const;
+	FTrafficLaneChangeYieldConfig GetEffectiveLaneChangeYieldConfig() const;
+	float GetGlobalLaneChangeYieldProbabilityOverride() const;
+	float ResolveLaneChangeYieldProbability(int32 YielderBehaviorTagFlags, int32 SeekerBehaviorTagFlags = 0, float PerVehicleOverride = -1.0f) const;
+	void ResetActiveLaneChangeYieldRequests();
+	void RegisterLaneChangeYieldRequest(const FLaneChangeYieldRequest& Request);
+	const TArray<FLaneChangeYieldRequest>* GetLaneChangeYieldRequestsForLane(int32 TargetLaneIndex) const;
 	bool IsIntersectionCollisionDetectionEnabled() const;
 	ETrafficCollisionDetectionMode GetEffectiveCollisionDetectionMode() const;
 	float GetAccidentClearDurationSeconds() const;
@@ -324,12 +353,25 @@ public:
 
 	bool SwitchToNextLane(FZoneGraphLaneLocation& LaneLocation, float NewDist);
 	bool FindFrontVehicle(int32 LaneIndex, int32 NextLaneIndex, FMassEntityHandle CurVehicle, const FMassVehicleMovementFragment*& FrontVehicle);
+	/** 在指定单条车道上沿弧长查找某查询点前方的最近车辆（忽略 IgnoreEntity），供变道切出防刮蹭与空隙检测使用 */
+	bool FindFrontVehicleOnSpecificLane(
+		int32 QueryLaneIndex,
+		float QueryDistAlongLaneCm,
+		float QueryHalfLengthCm,
+		FMassEntityHandle IgnoreEntity,
+		const FMassVehicleMovementFragment*& OutFrontVehicle,
+		float& OutGapCm) const;
 	bool WaitForMergeVehilce(FMassVehicleMovementFragment* CurVehicle, const FMassVehicleMovementFragment*& AheadVehicle);
 	void CollectAdjMergeLanes();
 	bool AreLanesSplittingSiblings(int32 LaneA, int32 LaneB) const;
 
 	void InitializeLaneToEntitiesMap();
-	void CollectLaneVehicles(FMassEntityHandle EntityHandle, const FMassVehicleMovementFragment& VehicleFragment);
+	void CollectLaneVehicles(
+		FMassEntityHandle EntityHandle,
+		const FMassVehicleMovementFragment& VehicleFragment,
+		const FVehicleKinematicsFragment* OptionalKinematics = nullptr);
+	/** 只读检测指定入口车道在当前占用表下是否具备足够发车净空（自动计入变道物理跨道占位） */
+	bool IsEntryLaneClearForScheduledSpawn(int32 LaneIndex, int32 VehicleTypeIndex, float ClearanceCm) const;
 	void GetLaneVehicles(int32 LaneIndex, TConstArrayView<FLaneVehicle>& Vehilces);
 
 	void InitializeTrafficTypes(TConstArrayView<FMassSpawnedEntityType> InTrafficTypes, FZoneGraphTag IntersectionTagIn);
@@ -410,6 +452,8 @@ public:
 	TMap<int32, TArray<int32>> AdjSplitLanes;
 	TMap<int32, TArray<int32>> AdjProximityLanes;
 	TMap<int32, TArray<FLaneVehicle>> LaneToEntitiesMap;
+	/** 当前固定步中按目标车道分桶的变道主动礼让请求表（由 VehicleLaneChangeProcessor 清空写入、SpeedControlProcessor 只读消费） */
+	TMap<int32, TArray<FLaneChangeYieldRequest>> ActiveLaneChangeYieldRequests;
 	TArray<FIntersectionConflictPair> IntersectionConflicts;
 	TMap<int32, TArray<int32>> LaneToConflictIndices;
 	TArray<FTrafficCollisionEvent> RecordedCollisions;
@@ -430,7 +474,6 @@ private:
 	bool TryBuildManagedSpawnSpecForSource(const FTrafficSpawnSource& Source, float ClearanceCm, float InitialSpeedRatio, float YieldProb, FManagedVehicleSpawnSpec& OutSpec);
 	bool TryBuildScheduledSpawnSpecForLane(int32 LaneIndex, const FTrafficDispatchSpawnOrder& Order, float ClearanceCm, float InitialSpeedRatio, float YieldProb, FManagedVehicleSpawnSpec& OutSpec) const;
 	void TickDeterministicSupplementFlow(float DeltaSeconds, float ClearanceCm, float InitialSpeedRatio, float YieldProb);
-	bool IsEntryLaneClearForScheduledSpawn(int32 LaneIndex, int32 VehicleTypeIndex, float ClearanceCm) const;
 	int32 GetLaneQueueCountForRouting(int32 LaneIndex) const;
 	int32 SpawnInitialWave();
 	void ResolveActiveZoneGraphPointers();

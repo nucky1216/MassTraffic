@@ -2,6 +2,8 @@
 
 
 #include "TrafficSimSubsystem.h"
+#include "RoadProceduralGen/RoadProceduralGeneratorActor.h"
+#include "VehicleKinematicsFragment.h"
 #include "CesiumGeoreference.h"
 #include "EngineUtils.h"
 #include "MassCommonFragments.h"
@@ -280,6 +282,7 @@ void UTrafficSimSubsystem::InitializeLaneToEntitiesMap()
 	//TODO:: 高效的结合Processor来管理车道到车辆映射
 
 	LaneToEntitiesMap.Empty();
+	ActiveLaneChangeYieldRequests.Reset();
 	if(!ZoneGraphStorage)
 	{
 		UE_LOG(LogTrafficSim, Error, TEXT("ZoneGraphStorage is not initialized! Cannot initialize lane to entities map."));
@@ -1132,6 +1135,7 @@ int32 UTrafficSimSubsystem::GetZoneLaneIndexByPoints(TArray<FVector> Points, FZo
 
 void UTrafficSimSubsystem::ClearAllEntities()
 {
+	ActiveLaneChangeYieldRequests.Reset();
 	UMassEntitySubsystem* EntitySubsystem = UWorld::GetSubsystem<UMassEntitySubsystem>(World);
 	if(!EntitySubsystem)
 	{
@@ -1945,7 +1949,52 @@ void UTrafficSimSubsystem::CollectAdjMergeLanes()
 	}
 }
 
-void UTrafficSimSubsystem::CollectLaneVehicles(FMassEntityHandle EntityHandle, const FMassVehicleMovementFragment& VehicleFragment)
+bool UTrafficSimSubsystem::FindFrontVehicleOnSpecificLane(
+	const int32 QueryLaneIndex,
+	const float QueryDistAlongLaneCm,
+	const float QueryHalfLengthCm,
+	const FMassEntityHandle IgnoreEntity,
+	const FMassVehicleMovementFragment*& OutFrontVehicle,
+	float& OutGapCm) const
+{
+	OutFrontVehicle = nullptr;
+	OutGapCm = FLT_MAX;
+
+	const TArray<FLaneVehicle>* LaneVehicles = LaneToEntitiesMap.Find(QueryLaneIndex);
+	if (!LaneVehicles || LaneVehicles->IsEmpty())
+	{
+		return false;
+	}
+
+	const float SafeSelfHalfLen = FMath::Max(50.0f, QueryHalfLengthCm);
+	for (const FLaneVehicle& V : *LaneVehicles)
+	{
+		if (V.EntityHandle == IgnoreEntity)
+		{
+			continue;
+		}
+		const FMassVehicleMovementFragment& OtherFrag = V.VehicleMovementFragment;
+		const float DistDiff = OtherFrag.LaneLocation.DistanceAlongLane - QueryDistAlongLaneCm;
+		if (DistDiff <= KINDA_SMALL_NUMBER)
+		{
+			continue;
+		}
+		const float OtherHalfLen = FMath::Max(50.0f, OtherFrag.VehicleLength * 0.5f);
+		const float ArcGap = DistDiff - (SafeSelfHalfLen + OtherHalfLen);
+		if (!OutFrontVehicle || ArcGap < OutGapCm)
+		{
+			OutFrontVehicle = &OtherFrag;
+			OutGapCm = ArcGap;
+		}
+	}
+
+	return OutFrontVehicle != nullptr;
+}
+
+void UTrafficSimSubsystem::CollectLaneVehicles(
+	FMassEntityHandle EntityHandle,
+	const FMassVehicleMovementFragment& VehicleFragment,
+	const FVehicleKinematicsFragment* OptionalKinematics)
 {
 	if(LaneToEntitiesMap.Num() == 0)
 	{
@@ -1953,21 +2002,179 @@ void UTrafficSimSubsystem::CollectLaneVehicles(FMassEntityHandle EntityHandle, c
 		return;
 	}
 
-	int32 LaneIndex = VehicleFragment.LaneLocation.LaneHandle.Index;
-	
-	TArray<FLaneVehicle>* LaneVehicles=LaneToEntitiesMap.Find(LaneIndex);
-
-	if(!LaneVehicles)
+	const int32 MainLaneIndex = VehicleFragment.LaneLocation.LaneHandle.Index;
+	TArray<FLaneVehicle>* MainLaneVehicles = LaneToEntitiesMap.Find(MainLaneIndex);
+	if (!MainLaneVehicles)
 	{
-		UE_LOG(LogTrafficSim, Warning, TEXT("No vehicles found in lane %d."), LaneIndex);
+		UE_LOG(LogTrafficSim, Warning, TEXT("No vehicles found in lane %d."), MainLaneIndex);
 		return;
 	}
 
-	FLaneVehicle NewVehicle(EntityHandle, VehicleFragment);
-	LaneVehicles->Add(NewVehicle);
-	LaneVehicles->Sort([](const FLaneVehicle& A, const FLaneVehicle& B) {
-		return A.VehicleMovementFragment.LaneLocation.DistanceAlongLane < B.VehicleMovementFragment.LaneLocation.DistanceAlongLane;
+	auto InsertSorted = [](TArray<FLaneVehicle>& List, FLaneVehicle&& Entry)
+	{
+		List.Add(MoveTemp(Entry));
+		List.Sort([](const FLaneVehicle& A, const FLaneVehicle& B)
+		{
+			return A.VehicleMovementFragment.LaneLocation.DistanceAlongLane < B.VehicleMovementFragment.LaneLocation.DistanceAlongLane;
 		});
+	};
+
+	const bool bHasActiveAckermannFootprint = (OptionalKinematics != nullptr)
+		&& OptionalKinematics->bAckermannLaneChangeActive
+		&& OptionalKinematics->bHasGroundTransform
+		&& ZoneGraphStorage != nullptr
+		&& ZoneGraphStorage->Lanes.IsValidIndex(MainLaneIndex);
+
+	// 1. 若车辆正处于近景阿克曼物理转向轨迹追踪期（即使逻辑层已切完多道变为 None，物理车身仍可能斜跨中道/原道），
+	//    用真实 2D 旋转车身 OBB 投影全覆盖本 Zone 内所有被侵占的同向平行车道，确保发车点与所有后车彻底零穿模！
+	if (bHasActiveAckermannFootprint)
+	{
+		const FTransform& RealGround = OptionalKinematics->GroundTransform;
+		const FVector BodyCenter = RealGround.GetLocation();
+		const FVector BodyFwd2D = RealGround.GetUnitAxis(EAxis::X).GetSafeNormal2D(UE_SMALL_NUMBER, FVector::ForwardVector);
+		const FVector BodyRight2D(-BodyFwd2D.Y, BodyFwd2D.X, 0.0);
+		const float HalfLen = FMath::Max(100.0f, VehicleFragment.VehicleLength * 0.5f);
+		const float HalfWidth = FMath::Max(60.0f, VehicleFragment.VehicleWidth * 0.5f);
+
+		float MainLaneLen = 0.0f;
+		UE::ZoneGraph::Query::GetLaneLength(*ZoneGraphStorage, static_cast<uint32>(MainLaneIndex), MainLaneLen);
+		const float MainRatio = (MainLaneLen > KINDA_SMALL_NUMBER)
+			? FMath::Clamp(VehicleFragment.LaneLocation.DistanceAlongLane / MainLaneLen, 0.0f, 1.0f)
+			: 0.0f;
+		const FVector MainLaneFwd2D = VehicleFragment.LaneLocation.Direction.GetSafeNormal2D(UE_SMALL_NUMBER, BodyFwd2D);
+
+		// 1A. 主车道条目同步真实物理位置与偏后保护弧长，防主车道后车追尾尚未完全追平的阿克曼车尾
+		FMassVehicleMovementFragment MainFrag = VehicleFragment;
+		{
+			const float LongDelta = static_cast<float>(FVector::DotProduct(BodyCenter - VehicleFragment.LaneLocation.Position, MainLaneFwd2D));
+			const float MainProjDist = FMath::Clamp(VehicleFragment.LaneLocation.DistanceAlongLane + LongDelta, 0.0f, MainLaneLen);
+			const float BodyLongHalf = FMath::Abs(static_cast<float>(FVector::DotProduct(BodyFwd2D, MainLaneFwd2D))) * HalfLen
+				+ FMath::Abs(static_cast<float>(FVector::DotProduct(BodyRight2D, MainLaneFwd2D))) * HalfWidth;
+			MainFrag.LaneLocation.Position = BodyCenter;
+			MainFrag.LaneLocation.Direction = BodyFwd2D;
+			MainFrag.LaneLocation.DistanceAlongLane = FMath::Min(VehicleFragment.LaneLocation.DistanceAlongLane, MainProjDist);
+			MainFrag.DistanceAlongLane = MainFrag.LaneLocation.DistanceAlongLane;
+			MainFrag.LeftDistance = FMath::Max(0.0f, MainLaneLen - MainFrag.DistanceAlongLane);
+			MainFrag.VehicleLength = FMath::Max(VehicleFragment.VehicleLength, BodyLongHalf * 2.0f);
+		}
+		InsertSorted(*MainLaneVehicles, FLaneVehicle(EntityHandle, MoveTemp(MainFrag)));
+
+		// 1B. 扫描同 Zone 全部同向平行车道（天然覆盖 2/3/4 车道连续跨道时斜压的中间车道与起终点车道）
+		const int32 MainZoneIdx = ZoneGraphStorage->Lanes[MainLaneIndex].ZoneIndex;
+		if (ZoneGraphStorage->Zones.IsValidIndex(MainZoneIdx))
+		{
+			const FZoneData& ZoneData = ZoneGraphStorage->Zones[MainZoneIdx];
+			constexpr float LateralFootprintMarginCm = 25.0f;
+
+			for (int32 CandLaneIdx = ZoneData.LanesBegin; CandLaneIdx < ZoneData.LanesEnd; ++CandLaneIdx)
+			{
+				if (CandLaneIdx == MainLaneIndex || !ZoneGraphStorage->Lanes.IsValidIndex(CandLaneIdx))
+				{
+					continue;
+				}
+				TArray<FLaneVehicle>* CandLaneVehicles = LaneToEntitiesMap.Find(CandLaneIdx);
+				if (!CandLaneVehicles)
+				{
+					continue;
+				}
+
+				float CandLen = 0.0f;
+				if (!UE::ZoneGraph::Query::GetLaneLength(*ZoneGraphStorage, static_cast<uint32>(CandLaneIdx), CandLen) || CandLen <= KINDA_SMALL_NUMBER)
+				{
+					continue;
+				}
+
+				const float GuessDist = FMath::Clamp(MainRatio * CandLen, 0.0f, CandLen);
+				FZoneGraphLaneLocation CandLoc;
+				if (!UE::ZoneGraph::Query::CalculateLocationAlongLane(*ZoneGraphStorage, static_cast<uint32>(CandLaneIdx), GuessDist, CandLoc))
+				{
+					continue;
+				}
+
+				const FVector CandFwd2D = CandLoc.Direction.GetSafeNormal2D(UE_SMALL_NUMBER, FVector::ForwardVector);
+				if (FVector::DotProduct(CandFwd2D, MainLaneFwd2D) < 0.3f)
+				{
+					// 跳过对向逆向车道（不误堵对面车流）
+					continue;
+				}
+
+				// 一次局部切线投影修正，精准定位真实车身中心在该平行车道上的弧长坐标
+				const float RefineShift = static_cast<float>(FVector::DotProduct(BodyCenter - CandLoc.Position, CandFwd2D));
+				const float ProjDist = FMath::Clamp(GuessDist + RefineShift, 0.0f, CandLen);
+				if (FMath::Abs(RefineShift) > 1.0f)
+				{
+					UE::ZoneGraph::Query::CalculateLocationAlongLane(*ZoneGraphStorage, static_cast<uint32>(CandLaneIdx), ProjDist, CandLoc);
+				}
+
+				const FVector FinalCandFwd2D = CandLoc.Direction.GetSafeNormal2D(UE_SMALL_NUMBER, CandFwd2D);
+				const FVector CandRight2D(-FinalCandFwd2D.Y, FinalCandFwd2D.X, 0.0);
+				const float LatOffsetCm = FMath::Abs(static_cast<float>(FVector::DotProduct(BodyCenter - CandLoc.Position, CandRight2D)));
+				const float BodyLatHalfExtent = FMath::Abs(static_cast<float>(FVector::DotProduct(BodyFwd2D, CandRight2D))) * HalfLen
+					+ FMath::Abs(static_cast<float>(FVector::DotProduct(BodyRight2D, CandRight2D))) * HalfWidth;
+				const float CandLaneHalfWidth = FMath::Max(150.0f, ZoneGraphStorage->Lanes[CandLaneIdx].Width * 0.5f);
+
+				if (LatOffsetCm < (CandLaneHalfWidth + BodyLatHalfExtent + LateralFootprintMarginCm))
+				{
+					const float BodyLongHalfExtent = FMath::Abs(static_cast<float>(FVector::DotProduct(BodyFwd2D, FinalCandFwd2D))) * HalfLen
+						+ FMath::Abs(static_cast<float>(FVector::DotProduct(BodyRight2D, FinalCandFwd2D))) * HalfWidth;
+
+					FMassVehicleMovementFragment ShadowFrag = VehicleFragment;
+					ShadowFrag.LaneLocation.LaneHandle.Index = CandLaneIdx;
+					ShadowFrag.LaneLocation.DistanceAlongLane = ProjDist;
+					ShadowFrag.LaneLocation.Position = BodyCenter;
+					ShadowFrag.LaneLocation.Direction = BodyFwd2D;
+					ShadowFrag.LaneLocation.Tangent = BodyFwd2D;
+					ShadowFrag.DistanceAlongLane = ProjDist;
+					ShadowFrag.LeftDistance = FMath::Max(0.0f, CandLen - ProjDist);
+					ShadowFrag.VehicleLength = FMath::Max(VehicleFragment.VehicleLength, BodyLongHalfExtent * 2.0f);
+
+					InsertSorted(*CandLaneVehicles, FLaneVehicle(EntityHandle, MoveTemp(ShadowFrag)));
+				}
+			}
+		}
+		return;
+	}
+
+	InsertSorted(*MainLaneVehicles, FLaneVehicle(EntityHandle, VehicleFragment));
+
+	// 2. 中远景（或无运动学组件）：沿用轻量双车道防穿模占位（Changing 且 Progress < 0.85 时保留原车道影子条目）
+	if (VehicleFragment.LaneChangeState == static_cast<uint8>(EVehicleLaneChangeState::Changing)
+		&& VehicleFragment.LaneChangeProgress < 0.85f
+		&& VehicleFragment.LaneChangeSourceLane != INDEX_NONE
+		&& VehicleFragment.LaneChangeSourceLane != MainLaneIndex
+		&& ZoneGraphStorage
+		&& ZoneGraphStorage->Lanes.IsValidIndex(VehicleFragment.LaneChangeSourceLane))
+	{
+		if (TArray<FLaneVehicle>* SourceLaneVehicles = LaneToEntitiesMap.Find(VehicleFragment.LaneChangeSourceLane))
+		{
+			float TargetLaneLen = 0.0f;
+			float SourceLaneLen = 0.0f;
+			UE::ZoneGraph::Query::GetLaneLength(*ZoneGraphStorage, static_cast<uint32>(MainLaneIndex), TargetLaneLen);
+			UE::ZoneGraph::Query::GetLaneLength(*ZoneGraphStorage, static_cast<uint32>(VehicleFragment.LaneChangeSourceLane), SourceLaneLen);
+
+			const float Ratio = (TargetLaneLen > KINDA_SMALL_NUMBER)
+				? FMath::Clamp(VehicleFragment.LaneLocation.DistanceAlongLane / TargetLaneLen, 0.0f, 1.0f)
+				: 0.0f;
+			const float ProjectedSrcDist = FMath::Clamp(Ratio * SourceLaneLen, 0.0f, SourceLaneLen);
+
+			FMassVehicleMovementFragment ShadowFrag = VehicleFragment;
+			ShadowFrag.LaneLocation.LaneHandle.Index = VehicleFragment.LaneChangeSourceLane;
+			ShadowFrag.LaneLocation.DistanceAlongLane = ProjectedSrcDist;
+			ShadowFrag.DistanceAlongLane = ProjectedSrcDist;
+			ShadowFrag.LeftDistance = FMath::Max(0.0f, SourceLaneLen - ProjectedSrcDist);
+
+			FZoneGraphLaneLocation SrcLoc;
+			if (UE::ZoneGraph::Query::CalculateLocationAlongLane(*ZoneGraphStorage, static_cast<uint32>(VehicleFragment.LaneChangeSourceLane), ProjectedSrcDist, SrcLoc))
+			{
+				const float Alpha = FMath::Clamp(VehicleFragment.LaneChangeProgress, 0.0f, 1.0f);
+				ShadowFrag.LaneLocation.Position = FMath::Lerp(SrcLoc.Position, VehicleFragment.LaneLocation.Position, Alpha);
+				ShadowFrag.LaneLocation.Direction = SrcLoc.Direction;
+				ShadowFrag.LaneLocation.Tangent = SrcLoc.Tangent;
+			}
+
+			InsertSorted(*SourceLaneVehicles, FLaneVehicle(EntityHandle, MoveTemp(ShadowFrag)));
+		}
+	}
 }
 
 void UTrafficSimSubsystem::GetLaneVehicles(int32 LaneIndex, TConstArrayView<FLaneVehicle>& Vehilces)
@@ -2950,6 +3157,7 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 		bool bForcedDetour = false;
 		float PaintRandomFraction = 0.5f;
 		int32 BehaviorTagFlags = 0;
+		float LaneChangeYieldProbOverride = -1.0f;
 	};
 
 	TMap<int32, TArray<FPreparedSpawnItem>> GroupedItems;
@@ -2996,6 +3204,7 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 		Item.TargetGateIndex = Spec.TargetGateIndex;
 		Item.DesiredTurnMask = Spec.DesiredTurnMask;
 		Item.BehaviorTagFlags = Spec.BehaviorTagFlags;
+		Item.LaneChangeYieldProbOverride = Spec.LaneChangeYieldProbabilityOverride;
 		if ((Item.BehaviorTagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::SlowVehicle)) != 0)
 		{
 			Item.CruiseSpeed *= 0.72f;
@@ -3004,6 +3213,18 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 		{
 			Item.CruiseSpeed *= 0.84f;
 			Item.ConflictYieldProb = FMath::Max(Item.ConflictYieldProb, 0.92f);
+		}
+		if ((Item.BehaviorTagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::VeteranDriver)) != 0)
+		{
+			Item.CruiseSpeed *= 1.05f;
+		}
+		if ((Item.BehaviorTagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::CourteousDriver)) != 0)
+		{
+			Item.ConflictYieldProb = FMath::Max(Item.ConflictYieldProb, 0.95f);
+		}
+		if ((Item.BehaviorTagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::SelfishDriver)) != 0)
+		{
+			Item.ConflictYieldProb = FMath::Min(Item.ConflictYieldProb, 0.35f);
 		}
 		if ((Item.BehaviorTagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::AggressiveCutter)) != 0)
 		{
@@ -3139,6 +3360,21 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 						MoveFrag->bForcedDetour = Item.bForcedDetour;
 						MoveFrag->PaintRandomFraction = Item.PaintRandomFraction;
 						MoveFrag->BehaviorTagFlags = Item.BehaviorTagFlags;
+						MoveFrag->LaneChangeYieldProbabilityOverride = Item.LaneChangeYieldProbOverride;
+						MoveFrag->bYieldingForLaneChange = false;
+						MoveFrag->LaneChangeCoopYieldWaitTime = 0.0f;
+						MoveFrag->LaneChangeCoopYieldCooldown = 0.0f;
+						MoveFrag->LaneChangeCoopYieldTargetIndex = INDEX_NONE;
+						MoveFrag->LaneChangeState = static_cast<uint8>(EVehicleLaneChangeState::None);
+						MoveFrag->LaneChangeDirection = 0;
+						MoveFrag->LaneChangeSourceLane = INDEX_NONE;
+						MoveFrag->LaneChangeTargetLane = INDEX_NONE;
+						MoveFrag->LaneChangeProgress = 0.0f;
+						MoveFrag->LaneChangeDuration = 1.6f;
+						MoveFrag->LaneChangeSeekTime = 0.0f;
+						MoveFrag->LaneChangeCooldown = 0.0f;
+						MoveFrag->LaneChangeSlowdownGapCm = -1.0f;
+						MoveFrag->LaneChangeSpeedCapKmh = -1.0f;
 					}
 
 					LiveSim->RegisterVehPlateID(Item.VehID, Entity);
@@ -3436,6 +3672,7 @@ void UTrafficSimSubsystem::StopManagedSimulation(const bool bClearVehicles)
 
 	const bool bWasRunning = bManagedSimulationRunning;
 	bManagedSimulationRunning = false;
+	ActiveLaneChangeYieldRequests.Reset();
 	ResetSimulationTimeControl();
 
 	if (bClearVehicles && World)
@@ -3690,6 +3927,128 @@ int32 UTrafficSimSubsystem::GetActiveRandomSeed() const
 bool UTrafficSimSubsystem::IsIntersectionConflictYieldEnabled() const
 {
 	return !IsValid(ActiveSimulationConfig) || ActiveSimulationConfig->bEnableIntersectionConflictYield;
+}
+
+static TAutoConsoleVariable<int32> CVarTrafficLaneChangeCoopYieldEnableOverride(
+	TEXT("TrafficSim.LaneChange.CoopYieldEnable"),
+	-1,
+	TEXT("变道主动拉链礼让总开关覆写 (-1=跟随 DA_TrafficConfig, 0=强制关闭, 1=强制开启)"),
+	ECVF_Default);
+
+static TAutoConsoleVariable<float> CVarTrafficLaneChangeYieldProbOverride(
+	TEXT("TrafficSim.LaneChange.YieldProbabilityOverride"),
+	-1.0f,
+	TEXT("全局强制覆写变道主动礼让概率 (<0=跟随 DA_TrafficConfig+车辆标签调制, [0.0..1.0]=全局统一礼让概率)"),
+	ECVF_Default);
+
+static TAutoConsoleVariable<float> CVarTrafficLaneChangeCoopYieldLookaheadCmOverride(
+	TEXT("TrafficSim.LaneChange.CoopYieldMaxLookaheadCm"),
+	-1.0f,
+	TEXT("覆写后车响应相邻车道打灯变道车的最大前瞻距离 (cm, <=0=跟随 DA_TrafficConfig)"),
+	ECVF_Default);
+
+static TAutoConsoleVariable<float> CVarTrafficLaneChangeCoopYieldStopBufferCmOverride(
+	TEXT("TrafficSim.LaneChange.CoopYieldStopBufferCm"),
+	-1.0f,
+	TEXT("覆写主动礼让在变道车投影车尾后方预留的切入净空 (cm, <=0=跟随 DA_TrafficConfig)"),
+	ECVF_Default);
+
+static TAutoConsoleVariable<float> CVarTrafficLaneChangeCoopYieldMaxWaitSecOverride(
+	TEXT("TrafficSim.LaneChange.CoopYieldMaxWaitSec"),
+	-1.0f,
+	TEXT("覆写主动礼让最长等待时长防死锁阈值 (秒, <=0=跟随 DA_TrafficConfig)"),
+	ECVF_Default);
+
+static TAutoConsoleVariable<float> CVarTrafficLaneChangeCoopYieldCooldownSecOverride(
+	TEXT("TrafficSim.LaneChange.CoopYieldCooldownSec"),
+	-1.0f,
+	TEXT("覆写礼让超时放弃后的冷却时长 (秒, <=0=跟随 DA_TrafficConfig)"),
+	ECVF_Default);
+
+bool UTrafficSimSubsystem::IsLaneChangeCooperativeYieldEnabled() const
+{
+	const int32 OverrideVal = CVarTrafficLaneChangeCoopYieldEnableOverride.GetValueOnGameThread();
+	if (OverrideVal == 0)
+	{
+		return false;
+	}
+	if (OverrideVal > 0)
+	{
+		return true;
+	}
+	return !IsValid(ActiveSimulationConfig) || ActiveSimulationConfig->LaneChangeYieldConfig.bEnableCooperativeYield;
+}
+
+FTrafficLaneChangeYieldConfig UTrafficSimSubsystem::GetEffectiveLaneChangeYieldConfig() const
+{
+	FTrafficLaneChangeYieldConfig Config = IsValid(ActiveSimulationConfig)
+		? ActiveSimulationConfig->LaneChangeYieldConfig
+		: FTrafficLaneChangeYieldConfig();
+
+	Config.bEnableCooperativeYield = IsLaneChangeCooperativeYieldEnabled();
+
+	const float LookaheadOverride = CVarTrafficLaneChangeCoopYieldLookaheadCmOverride.GetValueOnGameThread();
+	if (LookaheadOverride > 0.0f)
+	{
+		Config.MaxLookaheadDistanceCm = FMath::Max(400.0f, LookaheadOverride);
+	}
+	const float StopBufferOverride = CVarTrafficLaneChangeCoopYieldStopBufferCmOverride.GetValueOnGameThread();
+	if (StopBufferOverride > 0.0f)
+	{
+		Config.YieldStopBufferCm = FMath::Max(150.0f, StopBufferOverride);
+	}
+	const float MaxWaitOverride = CVarTrafficLaneChangeCoopYieldMaxWaitSecOverride.GetValueOnGameThread();
+	if (MaxWaitOverride > 0.0f)
+	{
+		Config.MaxYieldWaitSeconds = FMath::Max(0.5f, MaxWaitOverride);
+	}
+	const float CooldownOverride = CVarTrafficLaneChangeCoopYieldCooldownSecOverride.GetValueOnGameThread();
+	if (CooldownOverride > 0.0f)
+	{
+		Config.YieldCooldownSeconds = FMath::Max(0.5f, CooldownOverride);
+	}
+	return Config;
+}
+
+float UTrafficSimSubsystem::GetGlobalLaneChangeYieldProbabilityOverride() const
+{
+	return CVarTrafficLaneChangeYieldProbOverride.GetValueOnGameThread();
+}
+
+float UTrafficSimSubsystem::ResolveLaneChangeYieldProbability(
+	const int32 YielderBehaviorTagFlags,
+	const int32 SeekerBehaviorTagFlags,
+	const float PerVehicleOverride) const
+{
+	const float GlobalOverride = GetGlobalLaneChangeYieldProbabilityOverride();
+	if (GlobalOverride >= 0.0f)
+	{
+		return FMath::Clamp(GlobalOverride, 0.0f, 1.0f);
+	}
+	if (PerVehicleOverride >= 0.0f)
+	{
+		return FMath::Clamp(PerVehicleOverride, 0.0f, 1.0f);
+	}
+	return GetEffectiveLaneChangeYieldConfig().ComputeEffectiveYieldProbability(YielderBehaviorTagFlags, SeekerBehaviorTagFlags);
+}
+
+void UTrafficSimSubsystem::ResetActiveLaneChangeYieldRequests()
+{
+	ActiveLaneChangeYieldRequests.Reset();
+}
+
+void UTrafficSimSubsystem::RegisterLaneChangeYieldRequest(const FLaneChangeYieldRequest& Request)
+{
+	if (Request.TargetLaneIndex == INDEX_NONE)
+	{
+		return;
+	}
+	ActiveLaneChangeYieldRequests.FindOrAdd(Request.TargetLaneIndex).Add(Request);
+}
+
+const TArray<FLaneChangeYieldRequest>* UTrafficSimSubsystem::GetLaneChangeYieldRequestsForLane(const int32 TargetLaneIndex) const
+{
+	return ActiveLaneChangeYieldRequests.Find(TargetLaneIndex);
 }
 
 static TAutoConsoleVariable<int32> CVarTrafficCollisionDetectionModeOverride(
@@ -3981,6 +4340,18 @@ void UTrafficSimSubsystem::RebuildODRoutingForActiveGraph(FString* OutError)
 		ConnectorTag,
 		IntersectionFilter,
 		OutError);
+
+	// 自动从当前世界的程序化道路材质实测读取白实线与停止线退让距离，保证逻辑实线与渲染白实线 100% 同步
+	float SolidLenCm = -1.0f;
+	float SetbackCm = -1.0f;
+	if (ARoadProceduralGeneratorActor::FindEffectiveRoadMarkingBoundsInWorld(GetWorld(), SolidLenCm, SetbackCm))
+	{
+		ODRoutingTable.SetRoadMarkingBoundsOverrideCm(SolidLenCm, SetbackCm);
+	}
+	else
+	{
+		ODRoutingTable.SetRoadMarkingBoundsOverrideCm(-1.0f, -1.0f);
+	}
 }
 
 bool UTrafficSimSubsystem::ApplyDemandSchedule(const FTrafficDemandSchedule& Schedule, FString& OutError)

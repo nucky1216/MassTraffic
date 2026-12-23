@@ -157,6 +157,50 @@ struct TRAFFICSIM_API FVehicleKinematicsFragment : public FMassFragment
 
 	/** 在 UMassRepresentationSubsystem 中注册的车轮 ISM StaticMeshDesc 索引 */
 	int16 WheelStaticMeshDescIndex = INDEX_NONE;
+
+	/** 近景阿克曼物理变道轨迹追踪激活标记（纯视觉状态，不反写逻辑路网，保障跨倍速确定性） */
+	bool bAckermannLaneChangeActive = false;
+
+	/** 阿克曼追踪器物理后轴世界坐标（满足非完整零侧滑约束） */
+	FVector AckermannRearAxlePos = FVector::ZeroVector;
+
+	/** 阿克曼追踪器当前车身真实航向角 (rad) */
+	float AckermannHeadingYawRad = 0.0f;
+
+	/** 阿克曼追踪器当前前轮真实转向角 (rad，左负右正，受真实方向盘打轮角速率约束) */
+	float AckermannSteerAngleRad = 0.0f;
+
+	/** 阿克曼追踪器连续激活计时 (秒，用于收敛保护兜底) */
+	float AckermannActiveElapsedSec = 0.0f;
+};
+
+/**
+ * 单步阿克曼自行车模型 + Pure Pursuit 纯追踪物理变道输入（无状态纯函数，支持单元测试直调）
+ */
+struct TRAFFICSIM_API FAckermannLaneChangeStepInput
+{
+	float DeltaTime = 0.0f;
+	float SpeedCmPerSec = 0.0f;
+	float WheelbaseCm = 280.0f;
+	float MaxSteerAngleRad = 0.610865f; // ~35 deg
+	float MaxSteerRateRadPerSec = 2.0f; // ~115 deg/s 真实方向盘转速限制
+	FVector AimWorldPos = FVector::ZeroVector;
+	FVector LaneCenterWorldPos = FVector::ZeroVector;
+	FVector LaneForwardDir = FVector::ForwardVector;
+	FVector LaneUpDir = FVector::UpVector;
+	float MaxLongitudinalLagCm = 140.0f;
+};
+
+/**
+ * 单步阿克曼物理变道解算输出
+ */
+struct TRAFFICSIM_API FAckermannLaneChangeStepOutput
+{
+	FTransform BodyGroundTransform = FTransform::Identity;
+	float AppliedSteerAngleRad = 0.0f;
+	float LateralErrorCm = 0.0f;
+	float HeadingErrorRad = 0.0f;
+	bool bConvergedToLane = false;
 };
 
 /**
@@ -176,6 +220,9 @@ struct TRAFFICSIM_API FVehicleKinematicsEvalInput
 	uint8 TurnHintFlags = 0;
 	float PitchGain = 0.00009f;
 	float RollGain = 0.00010f;
+	/** 若为 true，则前轮转向角直接使用物理阿克曼解算出的 ExplicitSteerAngleRad（左负右正） */
+	bool bHasExplicitSteerAngle = false;
+	float ExplicitSteerAngleRad = 0.0f;
 };
 
 /**
@@ -185,6 +232,21 @@ struct TRAFFICSIM_API FVehicleKinematicsSolver
 {
 	/** 推进单帧车辆视觉运动学状态，同时维护 PrevWheelRollAngle / PrevFrontSteerAngle 连续性 */
 	static void StepKinematics(FVehicleKinematicsFragment& Fragment, const FVehicleKinematicsEvalInput& Input);
+
+	/**
+	 * 从当前真实地面车身 Transform 初始化阿克曼物理后轴追踪状态（零跳变衔接）。
+	 */
+	static void BeginAckermannTrackingFromTransform(
+		FVehicleKinematicsFragment& Fragment,
+		const FTransform& CurrentGroundTransform,
+		float WheelbaseCm);
+
+	/**
+	 * 推进单步近景阿克曼自行车动力学 + Pure Pursuit 轨迹追踪（精确圆弧积分，严格满足后轴零侧滑约束）。
+	 */
+	static FAckermannLaneChangeStepOutput StepAckermannPurePursuit(
+		FVehicleKinematicsFragment& Fragment,
+		const FAckermannLaneChangeStepInput& Input);
 
 	/** 计算单个独立车轮在世界坐标系下的精准变换（含左右镜像、滚动、前轮转向与轮径缩放） */
 	static FTransform ComputeWheelWorldTransform(

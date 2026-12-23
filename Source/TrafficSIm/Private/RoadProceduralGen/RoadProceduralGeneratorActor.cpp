@@ -8,6 +8,7 @@
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "HAL/IConsoleManager.h"
+#include "Materials/MaterialInterface.h"
 #include "Misc/ScopeLock.h"
 #include "ProceduralMeshComponent.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
@@ -1164,6 +1165,55 @@ bool ARoadProceduralGeneratorActor::IsWorldPointClearForBuilding(const FVector& 
 	}
 
 	return true;
+}
+
+bool ARoadProceduralGeneratorActor::QueryEffectiveRoadMarkingBoundsCm(
+	float& OutSolidApproachLenCm,
+	float& OutStopLineSetbackCm) const
+{
+	if (!IsValid(StyleDataAsset))
+	{
+		return false;
+	}
+
+	OutSolidApproachLenCm = FMath::Max(0.0f, StyleDataAsset->LayoutParams.SolidApproachLineLengthCm);
+	OutStopLineSetbackCm = FMath::Max(0.0f, StyleDataAsset->LayoutParams.StopLineSetbackCm);
+
+	if (const UMaterialInterface* AsphaltMat = StyleDataAsset->BaseMesh.AsphaltMarkingMaterial.Get())
+	{
+		float MatSolidM = 0.0f;
+		if (AsphaltMat->GetScalarParameterValue(FHashedMaterialParameterInfo(TEXT("SolidApproachLengthM")), MatSolidM))
+		{
+			OutSolidApproachLenCm = FMath::Max(0.0f, MatSolidM * 100.0f);
+		}
+		float MatSetbackM = 0.0f;
+		if (AsphaltMat->GetScalarParameterValue(FHashedMaterialParameterInfo(TEXT("StopLineSetbackM")), MatSetbackM))
+		{
+			OutStopLineSetbackCm = FMath::Max(0.0f, MatSetbackM * 100.0f);
+		}
+	}
+	return true;
+}
+
+bool ARoadProceduralGeneratorActor::FindEffectiveRoadMarkingBoundsInWorld(
+	const UWorld* World,
+	float& OutSolidApproachLenCm,
+	float& OutStopLineSetbackCm)
+{
+	if (!World)
+	{
+		return false;
+	}
+	for (TActorIterator<ARoadProceduralGeneratorActor> It(World); It; ++It)
+	{
+		const ARoadProceduralGeneratorActor* Gen = *It;
+		if (IsValid(Gen) && !Gen->IsActorBeingDestroyed()
+			&& Gen->QueryEffectiveRoadMarkingBoundsCm(OutSolidApproachLenCm, OutStopLineSetbackCm))
+		{
+			return true;
+		}
+	}
+	return false;
 }
 
 int32 ARoadProceduralGeneratorActor::GetBuiltSplineMeshCount() const

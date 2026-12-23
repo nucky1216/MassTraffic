@@ -875,6 +875,13 @@ void ATrafficStagingDockActor::RebuildFromSnapshots(
 			{
 				Item.TooltipText = Up.PreplacedRouteHintText;
 			}
+			else if (bPlaceOnRoad && !Up.PreplacedRouteHintText.IsEmpty())
+			{
+				Item.TooltipText = FText::Format(
+					NSLOCTEXT("TrafficSim", "RoadPreplacedLaneChangeTipFmt", "停放在第{0}进口道 · {1}"),
+					FText::AsNumber(Up.AssignedEntryColumnIndex + 1),
+					Up.PreplacedRouteHintText);
+			}
 			else if (bPlaceOnRoad && bIsInternalOrExitRoadSnap)
 			{
 				Item.TooltipText = FText::Format(

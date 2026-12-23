@@ -81,6 +81,9 @@ void FVehicleKinematicsSolver::StepKinematics(FVehicleKinematicsFragment& Fragme
 		Fragment.LightFlags = 0;
 		Fragment.PrevSpeedCmPerSec = Input.SpeedCmPerSec;
 		Fragment.PrevHeadingYawRad = Input.CurrentHeadingYawRad;
+		Fragment.bAckermannLaneChangeActive = false;
+		Fragment.AckermannSteerAngleRad = 0.0f;
+		Fragment.AckermannActiveElapsedSec = 0.0f;
 		Fragment.bInitialized = true;
 		return;
 	}
@@ -102,8 +105,22 @@ void FVehicleKinematicsSolver::StepKinematics(FVehicleKinematicsFragment& Fragme
 		Fragment.PrevWheelRollAngle = Fragment.bInitialized ? (NextRoll - DeltaAngle) : NextRoll;
 	}
 
-	// 2. 前轮转向偏角：仅当提供有效前轴切线时更新目标；静止等灯时保留当前已打轮角度
-	if (!Input.FrontAxleTangent.IsNearlyZero() && !Input.BodyForward.IsNearlyZero() && !Input.BodyRight.IsNearlyZero())
+	// 2. 前轮转向偏角：优先使用近景阿克曼物理显式转角；否则按前轴切线与车身夹角求解；静止等灯保持当前打轮角
+	if (Input.bHasExplicitSteerAngle)
+	{
+		const float ClampedExplicit = FMath::Clamp(Input.ExplicitSteerAngleRad, -MaxSteerRad, MaxSteerRad);
+		if (!Fragment.bInitialized || Dt <= KINDA_SMALL_NUMBER)
+		{
+			Fragment.FrontSteerAngle = ClampedExplicit;
+			Fragment.PrevFrontSteerAngle = ClampedExplicit;
+		}
+		else
+		{
+			const float Alpha = FMath::Clamp(1.0f - FMath::Exp(-(SteerInterpSpeed * 1.5f) * Dt), 0.0f, 1.0f);
+			Fragment.FrontSteerAngle = FMath::Lerp(Fragment.FrontSteerAngle, ClampedExplicit, Alpha);
+		}
+	}
+	else if (!Input.FrontAxleTangent.IsNearlyZero() && !Input.BodyForward.IsNearlyZero() && !Input.BodyRight.IsNearlyZero())
 	{
 		const FVector SafeTangent = Input.FrontAxleTangent.GetSafeNormal();
 		const FVector SafeFwd = Input.BodyForward.GetSafeNormal();
@@ -177,6 +194,128 @@ void FVehicleKinematicsSolver::StepKinematics(FVehicleKinematicsFragment& Fragme
 		Fragment.PrevFrontSteerAngle = Fragment.FrontSteerAngle;
 		Fragment.bInitialized = true;
 	}
+}
+
+void FVehicleKinematicsSolver::BeginAckermannTrackingFromTransform(
+	FVehicleKinematicsFragment& Fragment,
+	const FTransform& CurrentGroundTransform,
+	const float WheelbaseCm)
+{
+	const float SafeWB = FMath::Clamp(WheelbaseCm, 120.0f, 800.0f);
+	const FVector BodyFwd2D = CurrentGroundTransform.GetUnitAxis(EAxis::X).GetSafeNormal2D(UE_SMALL_NUMBER, FVector::ForwardVector);
+	Fragment.AckermannHeadingYawRad = FMath::Atan2(BodyFwd2D.Y, BodyFwd2D.X);
+	Fragment.AckermannRearAxlePos = CurrentGroundTransform.GetLocation() - BodyFwd2D * (SafeWB * 0.5f);
+	Fragment.AckermannSteerAngleRad = Fragment.FrontSteerAngle;
+	Fragment.AckermannActiveElapsedSec = 0.0f;
+	Fragment.bAckermannLaneChangeActive = true;
+}
+
+FAckermannLaneChangeStepOutput FVehicleKinematicsSolver::StepAckermannPurePursuit(
+	FVehicleKinematicsFragment& Fragment,
+	const FAckermannLaneChangeStepInput& Input)
+{
+	FAckermannLaneChangeStepOutput Out;
+
+	const float Dt = FMath::Max(0.0f, Input.DeltaTime);
+	const float SafeWB = FMath::Clamp(Input.WheelbaseCm, 120.0f, 800.0f);
+	const float HalfWB = SafeWB * 0.5f;
+	const float MaxSteer = FMath::Clamp(Input.MaxSteerAngleRad, FMath::DegreesToRadians(10.0f), FMath::DegreesToRadians(55.0f));
+	const float MaxSteerRate = FMath::Max(0.25f, Input.MaxSteerRateRadPerSec);
+	const FVector SafeLaneFwd = Input.LaneForwardDir.GetSafeNormal2D(UE_SMALL_NUMBER, FVector::ForwardVector);
+	const FVector SafeLaneUp = Input.LaneUpDir.GetSafeNormal(UE_SMALL_NUMBER, FVector::UpVector);
+	const FVector SafeLaneRight(-SafeLaneFwd.Y, SafeLaneFwd.X, 0.0);
+
+	// 1. 计算目标前瞻点在后轴局部坐标系下的横向偏移，应用 Pure Pursuit 精确曲率公式
+	const float CurYaw = Fragment.AckermannHeadingYawRad;
+	const float CosYaw = FMath::Cos(CurYaw);
+	const float SinYaw = FMath::Sin(CurYaw);
+	const FVector CurFwd2D(CosYaw, SinYaw, 0.0);
+	const FVector CurRight2D(-SinYaw, CosYaw, 0.0); // UE 左手坐标系：Yaw 增大顺时针向右，+Y 为车身右侧
+
+	const FVector ToAim2D(
+		Input.AimWorldPos.X - Fragment.AckermannRearAxlePos.X,
+		Input.AimWorldPos.Y - Fragment.AckermannRearAxlePos.Y,
+		0.0);
+	const float AimDistSq = FMath::Max(10000.0f, static_cast<float>(ToAim2D.SizeSquared()));
+	const float LocalRightOffset = static_cast<float>(FVector::DotProduct(ToAim2D, CurRight2D));
+
+	// Pure Pursuit: curvature kappa = 2 * y_local / Ld^2 -> delta = atan(L * kappa)
+	const float Curvature = (2.0f * LocalRightOffset) / AimDistSq;
+	const float DesiredSteerRad = FMath::Clamp(FMath::Atan(SafeWB * Curvature), -MaxSteer, MaxSteer);
+
+	// 2. 真实方向盘转向角速率限幅（仅当车轮滚动时推进打轮，静止时保持当前已打方向）
+	const float RawStepDist = FMath::Max(0.0f, Input.SpeedCmPerSec) * Dt;
+	if (Dt > KINDA_SMALL_NUMBER && Input.SpeedCmPerSec >= 10.0f)
+	{
+		const float MaxDeltaSteer = MaxSteerRate * Dt;
+		const float SteerDiff = FMath::Clamp(DesiredSteerRad - Fragment.AckermannSteerAngleRad, -MaxDeltaSteer, MaxDeltaSteer);
+		Fragment.AckermannSteerAngleRad = FMath::Clamp(Fragment.AckermannSteerAngleRad + SteerDiff, -MaxSteer, MaxSteer);
+	}
+
+	// 3. 弧长补偿：由于 S 弯弧长略长于直线投影，若后轴中心投影明显落后于逻辑车位则允许至多 1.15x 柔和追平（不破坏零侧滑）
+	float EffectiveStepDist = RawStepDist;
+	if (RawStepDist > KINDA_SMALL_NUMBER && Input.MaxLongitudinalLagCm > 10.0f)
+	{
+		const FVector CurCenterPos = Fragment.AckermannRearAxlePos + CurFwd2D * HalfWB;
+		const float LongLagCm = static_cast<float>(FVector::DotProduct(Input.LaneCenterWorldPos - CurCenterPos, SafeLaneFwd));
+		if (LongLagCm > 15.0f)
+		{
+			const float CatchupScale = FMath::Clamp(1.0f + (LongLagCm / Input.MaxLongitudinalLagCm) * 0.15f, 1.0f, 1.15f);
+			EffectiveStepDist = RawStepDist * CatchupScale;
+		}
+		else if (LongLagCm < -40.0f)
+		{
+			EffectiveStepDist = RawStepDist * 0.90f;
+		}
+	}
+
+	// 4. 精确圆弧阿克曼自行车积分（零侧滑非完整约束：后轴严格沿车身朝向滚动）
+	if (EffectiveStepDist > KINDA_SMALL_NUMBER)
+	{
+		const float TanDelta = FMath::Tan(Fragment.AckermannSteerAngleRad);
+		const float DeltaYaw = (EffectiveStepDist / SafeWB) * TanDelta;
+		const float MidYaw = CurYaw + DeltaYaw * 0.5f;
+		const FVector StepDir(FMath::Cos(MidYaw), FMath::Sin(MidYaw), 0.0);
+
+		Fragment.AckermannRearAxlePos.X += StepDir.X * EffectiveStepDist;
+		Fragment.AckermannRearAxlePos.Y += StepDir.Y * EffectiveStepDist;
+		Fragment.AckermannHeadingYawRad = FMath::UnwindRadians(CurYaw + DeltaYaw);
+	}
+
+	// 垂向 Z 紧贴目标路面高度（斜坡/高架平滑贴地）
+	Fragment.AckermannRearAxlePos.Z = Input.LaneCenterWorldPos.Z;
+	Fragment.AckermannActiveElapsedSec += Dt;
+
+	// 5. 由真实后轴坐标 + 航向还原车身中心世界变换
+	const FVector NewFwd(FMath::Cos(Fragment.AckermannHeadingYawRad), FMath::Sin(Fragment.AckermannHeadingYawRad), 0.0);
+	const FVector NewCenterPos(
+		Fragment.AckermannRearAxlePos.X + NewFwd.X * HalfWB,
+		Fragment.AckermannRearAxlePos.Y + NewFwd.Y * HalfWB,
+		Input.LaneCenterWorldPos.Z);
+
+	FQuat BodyRot;
+	if (FMath::Abs(FVector::DotProduct(NewFwd, SafeLaneUp)) > 0.99f)
+	{
+		BodyRot = FRotationMatrix::MakeFromX(NewFwd).ToQuat().GetNormalized();
+	}
+	else
+	{
+		BodyRot = FRotationMatrix::MakeFromXZ(NewFwd, SafeLaneUp).ToQuat().GetNormalized();
+	}
+
+	Out.BodyGroundTransform = FTransform(BodyRot, NewCenterPos, FVector::OneVector);
+	Out.AppliedSteerAngleRad = Fragment.AckermannSteerAngleRad;
+
+	// 6. 评估距目标车道中心线的横向误差与航向误差，判断是否已稳稳回正收敛
+	const FVector CenterDelta = NewCenterPos - Input.LaneCenterWorldPos;
+	Out.LateralErrorCm = static_cast<float>(FMath::Abs(FVector::DotProduct(CenterDelta, SafeLaneRight)));
+	const float LaneYaw = FMath::Atan2(SafeLaneFwd.Y, SafeLaneFwd.X);
+	Out.HeadingErrorRad = FMath::Abs(FMath::FindDeltaAngleRadians(Fragment.AckermannHeadingYawRad, LaneYaw));
+	Out.bConvergedToLane = (Out.LateralErrorCm <= 7.5f)
+		&& (Out.HeadingErrorRad <= FMath::DegreesToRadians(1.8f))
+		&& (FMath::Abs(Fragment.AckermannSteerAngleRad) <= FMath::DegreesToRadians(3.0f));
+
+	return Out;
 }
 
 FTransform FVehicleKinematicsSolver::ComputeWheelWorldTransform(

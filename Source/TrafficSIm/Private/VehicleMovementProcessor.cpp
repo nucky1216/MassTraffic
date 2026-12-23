@@ -10,6 +10,7 @@
 #include "MassRepresentationSubsystem.h"
 #include "MassLODTypes.h"
 #include "VehicleKinematicsFragment.h"
+#include "VehicleLaneChangeProcessor.h"
 #include "HAL/IConsoleManager.h"
 
 static TAutoConsoleVariable<int32> CVarTrafficSimSmoothSteeringMode(
@@ -66,6 +67,30 @@ static TAutoConsoleVariable<int32> CVarTrafficSimBodySuspensionEnable(
 	TEXT("Enable visual pitch/roll suspension transform on vehicle body ISM (1=Enabled, 0=Disabled)."),
 	ECVF_Default);
 
+static TAutoConsoleVariable<int32> CVarTrafficLaneChangeAckermannEnable(
+	TEXT("TrafficSim.LaneChange.AckermannEnable"),
+	1,
+	TEXT("近景 LOD 变道是否启用真实阿克曼自行车动力学 + Pure Pursuit 轨迹追踪 (1=启用物理转向, 0=全距离回退轻量S曲线)"),
+	ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarTrafficLaneChangeAckermannMaxLOD(
+	TEXT("TrafficSim.LaneChange.AckermannMaxLOD"),
+	0,
+	TEXT("启用近景阿克曼物理变道的最大 EMassLOD 级别 (0=仅High近景, 1=含Medium)"),
+	ECVF_Default);
+
+static TAutoConsoleVariable<float> CVarTrafficLaneChangeAckermannMaxSteerRateDeg(
+	TEXT("TrafficSim.LaneChange.AckermannMaxSteerRateDeg"),
+	125.0f,
+	TEXT("近景阿克曼变道时的真实方向盘最大转向角速率 (度/秒)"),
+	ECVF_Default);
+
+static TAutoConsoleVariable<float> CVarTrafficLaneChangeAckermannMinLookaheadCm(
+	TEXT("TrafficSim.LaneChange.AckermannMinLookaheadCm"),
+	190.0f,
+	TEXT("近景阿克曼 Pure Pursuit 相对车身中心的最小前瞻距离 (cm，叠加半轴距后构成真实后轴前瞻)"),
+	ECVF_Default);
+
 UVehicleMovementProcessor::UVehicleMovementProcessor():EntityQuery(*this)
 {
 	ExecutionOrder.ExecuteInGroup = FName(TEXT("TrafficSim"));
@@ -111,6 +136,10 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 	const int32 MaxKinematicsLOD = FMath::Clamp(CVarTrafficSimKinematicsMaxLOD.GetValueOnGameThread(), 0, static_cast<int32>(EMassLOD::Off));
 	const float PitchGain = CVarTrafficSimKinematicsPitchGain.GetValueOnGameThread();
 	const float RollGain = CVarTrafficSimKinematicsRollGain.GetValueOnGameThread();
+	const bool bAckermannEnabled = (CVarTrafficLaneChangeAckermannEnable.GetValueOnGameThread() != 0);
+	const int32 MaxAckermannLOD = FMath::Clamp(CVarTrafficLaneChangeAckermannMaxLOD.GetValueOnGameThread(), 0, static_cast<int32>(EMassLOD::Off));
+	const float AckermannMaxSteerRateRad = FMath::DegreesToRadians(FMath::Clamp(CVarTrafficLaneChangeAckermannMaxSteerRateDeg.GetValueOnGameThread(), 30.0f, 360.0f));
+	const float AckermannMinLookaheadCm = FMath::Clamp(CVarTrafficLaneChangeAckermannMinLookaheadCm.GetValueOnGameThread(), 100.0f, 600.0f);
 	const bool bDebugLog = (CVarTrafficSimKinematicsDebugLog.GetValueOnGameThread() != 0);
 	int32 DebugTotalEntities = 0;
 	int32 DebugWithKinematics = 0;
@@ -264,6 +293,8 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 
 					const FZoneLaneData& NewLane = Storage.Lanes[QueryLaneIndex];
 					TArray<int32> NextLanes;
+					const bool bUseODRouting = (VehicleMovementFragment.TargetGateIndex != INDEX_NONE)
+						&& TrafficSimSubsystem->HasActiveDemandSchedule();
 					if (TrafficSimSubsystem->IsManagedSimulationConfigured())
 					{
 						VehicleMovementFragment.CruiseSpeed = TrafficSimSubsystem->GetLaneSpeedByTagDeterministic(
@@ -271,7 +302,7 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 							VehicleMovementFragment.MaxSpeed,
 							VehicleMovementFragment.MinSpeed,
 							VehicleMovementFragment.LaneSpeedTag);
-						if (VehicleMovementFragment.TargetGateIndex != INDEX_NONE && TrafficSimSubsystem->HasActiveDemandSchedule())
+						if (bUseODRouting)
 						{
 							bool bStepDetour = false;
 							VehicleMovementFragment.NextLane = TrafficSimSubsystem->ChooseNextLaneForOD(
@@ -288,6 +319,20 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 						else
 						{
 							VehicleMovementFragment.NextLane = TrafficSimSubsystem->ChooseNextLaneDeterministic(QueryLaneIndex, NextLanes, VehicleMovementFragment.DesiredTurnMask);
+						}
+					}
+					else if (bUseODRouting)
+					{
+						bool bStepDetour = false;
+						VehicleMovementFragment.NextLane = TrafficSimSubsystem->ChooseNextLaneForOD(
+							QueryLaneIndex,
+							static_cast<int32>(VehicleMovementFragment.TargetGateIndex),
+							VehicleMovementFragment.DesiredTurnMask,
+							VehicleMovementFragment.VehicleRunId,
+							&bStepDetour);
+						if (bStepDetour)
+						{
+							VehicleMovementFragment.bForcedDetour = true;
 						}
 					}
 					else
@@ -312,6 +357,32 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 
 				VehicleMovementFragment.DistanceAlongLane = TargetDist;
 				VehicleMovementFragment.LeftDistance = FMath::Max(0.0f, CurLaneDistance - TargetDist);
+
+				// 推进自主变道横向平滑进度（按真实前行车速驱动，静止绝不原地螃蟹横移；跨段或到达 1.0 时原子收尾）
+				float LaneChangeSpeedFactor = 0.0f;
+				if (VehicleMovementFragment.LaneChangeState == static_cast<uint8>(EVehicleLaneChangeState::Changing))
+				{
+					const float SpeedCmPerSec = FMath::Max(0.0f, Speed) * 27.777778f;
+					if (SpeedCmPerSec >= 25.0f)
+					{
+						LaneChangeSpeedFactor = FMath::Clamp(SpeedCmPerSec / 180.0f, 0.25f, 1.35f);
+						const float SafeDuration = FMath::Max(0.4f, VehicleMovementFragment.LaneChangeDuration);
+						VehicleMovementFragment.LaneChangeProgress += (DeltaTime / SafeDuration) * LaneChangeSpeedFactor;
+					}
+
+					if (HopCount > 0 || VehicleMovementFragment.LaneChangeProgress >= 1.0f
+						|| !Storage.Lanes.IsValidIndex(VehicleMovementFragment.LaneChangeSourceLane))
+					{
+						VehicleMovementFragment.LaneChangeState = static_cast<uint8>(EVehicleLaneChangeState::None);
+						VehicleMovementFragment.LaneChangeDirection = 0;
+						VehicleMovementFragment.LaneChangeSourceLane = INDEX_NONE;
+						VehicleMovementFragment.LaneChangeTargetLane = INDEX_NONE;
+						VehicleMovementFragment.LaneChangeProgress = 0.0f;
+						VehicleMovementFragment.LaneChangeCooldown = FMath::Max(
+							VehicleMovementFragment.LaneChangeCooldown,
+							UVehicleLaneChangeProcessor::GetLaneChangeCooldownSeconds());
+					}
+				}
 				
 				// �ȶ���д�룺�ٶȽ�����λ�� / �Ƕȱ仯������ֵʱ����д Transform�����ⶶ��
 				if (VehicleMovementFragment.bHasVisualTransform
@@ -337,13 +408,23 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 						uint8 TurnHintFlags = static_cast<uint8>(EVehicleLightFlags::None);
 						if (bActiveKinematicsLOD)
 						{
-							TurnHintFlags = FVehicleKinematicsSolver::TurnFlagsFromZoneLaneSlotType(Storage.Lanes[QueryLaneIndex].TurnType);
-							if (TurnHintFlags == 0
-								&& VehicleMovementFragment.NextLane != INDEX_NONE
-								&& Storage.Lanes.IsValidIndex(VehicleMovementFragment.NextLane)
-								&& VehicleMovementFragment.LeftDistance < 1200.0f)
+							if (VehicleMovementFragment.LaneChangeState != static_cast<uint8>(EVehicleLaneChangeState::None)
+								&& VehicleMovementFragment.LaneChangeDirection != 0)
 							{
-								TurnHintFlags = FVehicleKinematicsSolver::TurnFlagsFromZoneLaneSlotType(Storage.Lanes[VehicleMovementFragment.NextLane].TurnType);
+								TurnHintFlags |= (VehicleMovementFragment.LaneChangeDirection < 0)
+									? static_cast<uint8>(EVehicleLightFlags::LeftTurn)
+									: static_cast<uint8>(EVehicleLightFlags::RightTurn);
+							}
+							if (TurnHintFlags == 0)
+							{
+								TurnHintFlags = FVehicleKinematicsSolver::TurnFlagsFromZoneLaneSlotType(Storage.Lanes[QueryLaneIndex].TurnType);
+								if (TurnHintFlags == 0
+									&& VehicleMovementFragment.NextLane != INDEX_NONE
+									&& Storage.Lanes.IsValidIndex(VehicleMovementFragment.NextLane)
+									&& VehicleMovementFragment.LeftDistance < 1200.0f)
+								{
+									TurnHintFlags = FVehicleKinematicsSolver::TurnFlagsFromZoneLaneSlotType(Storage.Lanes[VehicleMovementFragment.NextLane].TurnType);
+								}
 							}
 						}
 						const FTransform& StaticGround = KinFrag.GroundTransform;
@@ -387,12 +468,143 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 				PoseInput.FallbackCenterLocation = CurLaneLocation;
 
 				FVector FrontAxleTangent = FVector::ZeroVector;
-				const FTransform TargetPose = ComputeVehiclePoseWithFrontTangent(Storage, PoseInput, SteeringMode, WheelbaseRatio, FrontAxleTangent);
+				FTransform TargetPose = ComputeVehiclePoseWithFrontTangent(Storage, PoseInput, SteeringMode, WheelbaseRatio, FrontAxleTangent);
+
+				const bool bActiveKinematicsLOD = bKinematicsEnabled
+					&& (!bHasLOD || static_cast<int32>(LODFragments[EntityIndex].LOD) <= MaxKinematicsLOD);
+				const bool bNearAckermannLOD = bAckermannEnabled
+					&& bHasKinematics
+					&& bActiveKinematicsLOD
+					&& (!bHasLOD || static_cast<int32>(LODFragments[EntityIndex].LOD) <= MaxAckermannLOD);
+				const bool bLogicChanging = (VehicleMovementFragment.LaneChangeState == static_cast<uint8>(EVehicleLaneChangeState::Changing));
+
+				bool bUsedAckermannPose = false;
+				float AckermannAppliedSteerRad = 0.0f;
+
+				if (bNearAckermannLOD)
+				{
+					FVehicleKinematicsFragment& KinFrag = KinematicsFragments[EntityIndex];
+					const float EffectiveWB = FMath::Clamp(
+						VehicleMovementFragment.VehicleLength * FMath::Clamp(WheelbaseRatio, 0.25f, 0.85f),
+						120.0f,
+						800.0f);
+
+					if (bLogicChanging && !KinFrag.bAckermannLaneChangeActive)
+					{
+						// 零像素跳变切入阿克曼物理追踪：从当前真实视觉地面位姿初始化后轴坐标与航向
+						const FTransform InitGround = KinFrag.bHasGroundTransform
+							? KinFrag.GroundTransform
+							: TransformFragment.GetTransform();
+						FVehicleKinematicsSolver::BeginAckermannTrackingFromTransform(KinFrag, InitGround, EffectiveWB);
+					}
+
+					if (KinFrag.bAckermannLaneChangeActive)
+					{
+						const float SpeedCmPerSec = FMath::Max(0.0f, Speed) * 27.777778f;
+						const float CenterLookaheadCm = FMath::Clamp(
+							0.55f * EffectiveWB + 0.45f * SpeedCmPerSec,
+							AckermannMinLookaheadCm,
+							760.0f);
+
+						FVector AimPos = TargetPose.GetLocation();
+						FVector AimUp = FVector::UpVector;
+						SamplePointAlongLaneChain(Storage, PoseInput, TargetDist + CenterLookaheadCm, AimPos, AimUp);
+
+						FAckermannLaneChangeStepInput AckInput;
+						AckInput.DeltaTime = DeltaTime;
+						AckInput.SpeedCmPerSec = SpeedCmPerSec;
+						AckInput.WheelbaseCm = EffectiveWB;
+						AckInput.MaxSteerAngleRad = FMath::DegreesToRadians(FMath::Clamp(KinFrag.MaxSteerAngleDeg, 10.0f, 55.0f));
+						AckInput.MaxSteerRateRadPerSec = AckermannMaxSteerRateRad;
+						AckInput.AimWorldPos = AimPos;
+						AckInput.LaneCenterWorldPos = TargetPose.GetLocation();
+						AckInput.LaneForwardDir = TargetPose.GetUnitAxis(EAxis::X);
+						AckInput.LaneUpDir = TargetPose.GetUnitAxis(EAxis::Z);
+						AckInput.MaxLongitudinalLagCm = 140.0f;
+
+						const FAckermannLaneChangeStepOutput AckOut = FVehicleKinematicsSolver::StepAckermannPurePursuit(KinFrag, AckInput);
+						TargetPose = AckOut.BodyGroundTransform;
+						AckermannAppliedSteerRad = AckOut.AppliedSteerAngleRad;
+						bUsedAckermannPose = true;
+
+						// 仅在逻辑层已结束本次变道（且未立刻启动连跨下一道）并稳稳回正中心线后，平滑交还普通车道跟随
+						if (!bLogicChanging && (AckOut.bConvergedToLane || KinFrag.AckermannActiveElapsedSec >= 6.5f))
+						{
+							KinFrag.bAckermannLaneChangeActive = false;
+							KinFrag.AckermannActiveElapsedSec = 0.0f;
+						}
+					}
+				}
+				else if (bHasKinematics && KinematicsFragments[EntityIndex].bAckermannLaneChangeActive)
+				{
+					// 镜头拉远切出近景 LOD：立即清空阿克曼追踪态，零开销回退至轻量 S 曲线
+					KinematicsFragments[EntityIndex].bAckermannLaneChangeActive = false;
+					KinematicsFragments[EntityIndex].AckermannActiveElapsedSec = 0.0f;
+				}
+
+				// 中远景（或无运动学组件/关闭阿克曼开关）：沿用轻量 S 曲线横向位姿混合
+				if (!bUsedAckermannPose
+					&& bLogicChanging
+					&& Storage.Lanes.IsValidIndex(VehicleMovementFragment.LaneChangeSourceLane))
+				{
+					const int32 SrcLaneIdx = VehicleMovementFragment.LaneChangeSourceLane;
+					float SrcLaneLen = 0.0f;
+					if (UE::ZoneGraph::Query::GetLaneLength(Storage, static_cast<uint32>(SrcLaneIdx), SrcLaneLen) && SrcLaneLen > KINDA_SMALL_NUMBER)
+					{
+						const float Ratio = (CurLaneDistance > KINDA_SMALL_NUMBER)
+							? FMath::Clamp(TargetDist / CurLaneDistance, 0.0f, 1.0f)
+							: 0.0f;
+						const float SrcDist = FMath::Clamp(Ratio * SrcLaneLen, 0.0f, SrcLaneLen);
+						FZoneGraphLaneLocation SrcFallbackLoc;
+						if (UE::ZoneGraph::Query::CalculateLocationAlongLane(Storage, static_cast<uint32>(SrcLaneIdx), SrcDist, SrcFallbackLoc))
+						{
+							FVehiclePoseSampleInput SrcPoseInput;
+							SrcPoseInput.CurrentLaneIndex = SrcLaneIdx;
+							SrcPoseInput.DistanceAlongCurrentLane = SrcDist;
+							SrcPoseInput.CurrentLaneLength = SrcLaneLen;
+							SrcPoseInput.PrevLaneIndex = INDEX_NONE;
+							SrcPoseInput.PrevLaneLength = 0.0f;
+							SrcPoseInput.NextLaneIndex = INDEX_NONE;
+							SrcPoseInput.VehicleLength = VehicleMovementFragment.VehicleLength;
+							SrcPoseInput.FallbackCenterLocation = SrcFallbackLoc;
+
+							FVector UnusedSrcFrontTangent = FVector::ZeroVector;
+							const FTransform SourcePose = ComputeVehiclePoseWithFrontTangent(Storage, SrcPoseInput, SteeringMode, WheelbaseRatio, UnusedSrcFrontTangent);
+
+							float Alpha = 0.0f;
+							float Derivative = 0.0f;
+							UVehicleLaneChangeProcessor::EvaluateSmootherStep(VehicleMovementFragment.LaneChangeProgress, Alpha, Derivative);
+
+							const FVector BlendedPos = FMath::Lerp(SourcePose.GetLocation(), TargetPose.GetLocation(), Alpha);
+							const FQuat BaseRot = FQuat::Slerp(SourcePose.GetRotation(), TargetPose.GetRotation(), Alpha).GetNormalized();
+							const FVector BaseFwd = BaseRot.GetAxisX().GetSafeNormal(UE_SMALL_NUMBER, FVector::ForwardVector);
+							const FVector BaseUp = BaseRot.GetAxisZ().GetSafeNormal(UE_SMALL_NUMBER, FVector::UpVector);
+
+							const FVector LateralDelta = TargetPose.GetLocation() - SourcePose.GetLocation();
+							const FVector LateralPerp = LateralDelta - BaseFwd * FVector::DotProduct(LateralDelta, BaseFwd);
+							const float SafeDuration = FMath::Max(0.4f, VehicleMovementFragment.LaneChangeDuration);
+							const float EffectiveRate = (Derivative / SafeDuration) * FMath::Max(0.35f, LaneChangeSpeedFactor);
+							FVector LatVel = LateralPerp * EffectiveRate;
+
+							const float EffectiveLongSpeed = FMath::Max(FMath::Max(0.0f, Speed) * 27.777778f, 220.0f);
+							const float MaxLateralVel = EffectiveLongSpeed * 0.404f; // 限制最大斜切航向偏角 <= 22度
+							const float LatSpeedMag = LatVel.Size();
+							if (LatSpeedMag > MaxLateralVel && LatSpeedMag > KINDA_SMALL_NUMBER)
+							{
+								LatVel *= (MaxLateralVel / LatSpeedMag);
+							}
+
+							const FVector BlendedFwd = (BaseFwd * EffectiveLongSpeed + LatVel).GetSafeNormal(UE_SMALL_NUMBER, BaseFwd);
+							TargetPose = FTransform(MakeLaneOrientation(BlendedFwd, BaseUp), BlendedPos, FVector::OneVector);
+							FrontAxleTangent = BlendedFwd;
+						}
+					}
+				}
 				const FTransform& CurrentTransform = TransformFragment.GetTransform();
 				const FQuat BaseCurrentRot = (bHasKinematics && KinematicsFragments[EntityIndex].bHasGroundTransform)
 					? KinematicsFragments[EntityIndex].GroundTransform.GetRotation()
 					: CurrentTransform.GetRotation();
-				const bool bSnapImmediate = !VehicleMovementFragment.bHasVisualTransform || SteeringMode == 0;
+				const bool bSnapImmediate = !VehicleMovementFragment.bHasVisualTransform || SteeringMode == 0 || bUsedAckermannPose;
 				const FQuat SmoothedRot = SmoothVehicleRotation(
 					BaseCurrentRot,
 					TargetPose.GetRotation(),
@@ -410,18 +622,26 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 					KinFrag.GroundTransform = NewGroundTransform;
 					KinFrag.bHasGroundTransform = true;
 
-					const bool bActiveKinematicsLOD = bKinematicsEnabled
-						&& (!bHasLOD || static_cast<int32>(LODFragments[EntityIndex].LOD) <= MaxKinematicsLOD);
 					uint8 TurnHintFlags = static_cast<uint8>(EVehicleLightFlags::None);
 					if (bActiveKinematicsLOD)
 					{
-						TurnHintFlags = FVehicleKinematicsSolver::TurnFlagsFromZoneLaneSlotType(Storage.Lanes[QueryLaneIndex].TurnType);
-						if (TurnHintFlags == 0
-							&& VehicleMovementFragment.NextLane != INDEX_NONE
-							&& Storage.Lanes.IsValidIndex(VehicleMovementFragment.NextLane)
-							&& VehicleMovementFragment.LeftDistance < 1200.0f)
+						if (VehicleMovementFragment.LaneChangeState != static_cast<uint8>(EVehicleLaneChangeState::None)
+							&& VehicleMovementFragment.LaneChangeDirection != 0)
 						{
-							TurnHintFlags = FVehicleKinematicsSolver::TurnFlagsFromZoneLaneSlotType(Storage.Lanes[VehicleMovementFragment.NextLane].TurnType);
+							TurnHintFlags |= (VehicleMovementFragment.LaneChangeDirection < 0)
+								? static_cast<uint8>(EVehicleLightFlags::LeftTurn)
+								: static_cast<uint8>(EVehicleLightFlags::RightTurn);
+						}
+						if (TurnHintFlags == 0)
+						{
+							TurnHintFlags = FVehicleKinematicsSolver::TurnFlagsFromZoneLaneSlotType(Storage.Lanes[QueryLaneIndex].TurnType);
+							if (TurnHintFlags == 0
+								&& VehicleMovementFragment.NextLane != INDEX_NONE
+								&& Storage.Lanes.IsValidIndex(VehicleMovementFragment.NextLane)
+								&& VehicleMovementFragment.LeftDistance < 1200.0f)
+							{
+								TurnHintFlags = FVehicleKinematicsSolver::TurnFlagsFromZoneLaneSlotType(Storage.Lanes[VehicleMovementFragment.NextLane].TurnType);
+							}
 						}
 					}
 
@@ -438,6 +658,8 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 					KinInput.TurnHintFlags = TurnHintFlags;
 					KinInput.PitchGain = PitchGain;
 					KinInput.RollGain = RollGain;
+					KinInput.bHasExplicitSteerAngle = bUsedAckermannPose;
+					KinInput.ExplicitSteerAngleRad = AckermannAppliedSteerRad;
 					FVehicleKinematicsSolver::StepKinematics(KinFrag, KinInput);
 
 					if (bActiveKinematicsLOD && bRigAllowsSuspension)

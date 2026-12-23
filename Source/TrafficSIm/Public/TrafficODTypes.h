@@ -26,12 +26,128 @@ enum class ETrafficVehicleBehaviorTags : uint8
 {
 	None              = 0        UMETA(Hidden),
 	AggressiveCutter  = 1 << 0   UMETA(DisplayName = "爱加塞"),
-	NoviceDriver      = 1 << 1   UMETA(DisplayName = "实习车"),
+	NoviceDriver      = 1 << 1   UMETA(DisplayName = "新手/实习车"),
 	SlowVehicle       = 1 << 2   UMETA(DisplayName = "龟速慢车"),
 	YellowLightRunner = 1 << 3   UMETA(DisplayName = "抢黄灯"),
-	EmergencyPriority = 1 << 4   UMETA(DisplayName = "紧急优先")
+	EmergencyPriority = 1 << 4   UMETA(DisplayName = "紧急优先"),
+	VeteranDriver     = 1 << 5   UMETA(DisplayName = "老司机"),
+	SelfishDriver     = 1 << 6   UMETA(DisplayName = "自私车"),
+	CourteousDriver   = 1 << 7   UMETA(DisplayName = "礼让车")
 };
 ENUM_CLASS_FLAGS(ETrafficVehicleBehaviorTags);
+
+/**
+ * 相邻车道变道主动拉链式礼让配置（数据驱动，支持全局基准概率与按车辆个性标签叠加调制）
+ */
+USTRUCT(BlueprintType)
+struct TRAFFICSIM_API FTrafficLaneChangeYieldConfig
+{
+	GENERATED_BODY()
+
+	/** 是否启用相邻车道后车主动拉链式变道礼让 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LaneChangeYield", meta = (DisplayName = "启用变道主动礼让"))
+	bool bEnableCooperativeYield = true;
+
+	/** 无特殊个性标签的常规通勤车默认变道礼让概率 [0=绝不礼让, 1=必然礼让] */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LaneChangeYield", meta = (DisplayName = "常规车默认变道礼让概率", ClampMin = "0.0", ClampMax = "1.0"))
+	float DefaultYieldProbability = 0.65f;
+
+	/** [新手/实习车] 礼让概率修正增量（可正可负，叠加后钳位至 [0,1]；默认偏保守礼让） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LaneChangeYield", meta = (DisplayName = "新手/实习车礼让修正", ClampMin = "-1.0", ClampMax = "1.0"))
+	float NoviceDriverYieldDelta = 0.25f;
+
+	/** [老司机] 礼让概率修正增量（默认懂得有序拉链交替通行） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LaneChangeYield", meta = (DisplayName = "老司机礼让修正", ClampMin = "-1.0", ClampMax = "1.0"))
+	float VeteranDriverYieldDelta = 0.15f;
+
+	/** [礼让车] 礼让概率修正增量（默认文明礼貌几乎必然让行） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LaneChangeYield", meta = (DisplayName = "礼让车礼让修正", ClampMin = "-1.0", ClampMax = "1.0"))
+	float CourteousDriverYieldDelta = 0.35f;
+
+	/** [自私车] 礼让概率修正增量（默认强烈拒绝让行） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LaneChangeYield", meta = (DisplayName = "自私车礼让修正", ClampMin = "-1.0", ClampMax = "1.0"))
+	float SelfishDriverYieldDelta = -0.58f;
+
+	/** [爱加塞] 礼让概率修正增量（默认排斥他人并入自己前方） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LaneChangeYield", meta = (DisplayName = "爱加塞礼让修正", ClampMin = "-1.0", ClampMax = "1.0"))
+	float AggressiveCutterYieldDelta = -0.45f;
+
+	/** [抢黄灯] 礼让概率修正增量（默认赶时间较低礼让意愿） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LaneChangeYield", meta = (DisplayName = "抢黄灯礼让修正", ClampMin = "-1.0", ClampMax = "1.0"))
+	float YellowLightRunnerYieldDelta = -0.25f;
+
+	/** [龟速慢车] 礼让概率修正增量（默认平稳略愿意让行） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LaneChangeYield", meta = (DisplayName = "龟速慢车礼让修正", ClampMin = "-1.0", ClampMax = "1.0"))
+	float SlowVehicleYieldDelta = 0.10f;
+
+	/** [紧急优先] 礼让概率修正增量（紧急任务车辆不主动减速让普通社会车并入） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LaneChangeYield", meta = (DisplayName = "紧急优先礼让修正", ClampMin = "-1.0", ClampMax = "1.0"))
+	float EmergencyPriorityYieldDelta = -0.65f;
+
+	/** 当打灯求变道车辆带有[紧急优先]标签时，普通社会车为其让行的额外礼让概率加成 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LaneChangeYield", meta = (DisplayName = "对紧急车变道的额外让行加成", ClampMin = "0.0", ClampMax = "1.0"))
+	float YieldToEmergencySeekerBonus = 0.35f;
+
+	/** 后车最远响应相邻车道打灯变道车的前瞻距离 (cm) */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LaneChangeYield", meta = (DisplayName = "礼让响应前瞻距离(cm)", ClampMin = "400.0", Units = "cm"))
+	float MaxLookaheadDistanceCm = 1600.0f;
+
+	/** 后车主动让行时在变道车投影车尾后方额外预留的拉链切入净空 (cm，保证满足安全后距) */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LaneChangeYield", meta = (DisplayName = "礼让预留切入净空(cm)", ClampMin = "150.0", Units = "cm"))
+	float YieldStopBufferCm = 260.0f;
+
+	/** 单次主动礼让最长等待时长 (秒，超时后放弃让行并进入冷却防僵持死锁) */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LaneChangeYield", meta = (DisplayName = "礼让最长等待时长(秒)", ClampMin = "0.5", Units = "s"))
+	float MaxYieldWaitSeconds = 3.5f;
+
+	/** 礼让超时放弃后的冷却时长 (秒，防反复刹停抖动) */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LaneChangeYield", meta = (DisplayName = "礼让超时冷却时长(秒)", ClampMin = "0.5", Units = "s"))
+	float YieldCooldownSeconds = 2.5f;
+
+	/** 根据后车个性标签与打灯变道车个性标签，确定性计算最终变道礼让概率 [0.0, 1.0] */
+	float ComputeEffectiveYieldProbability(const int32 YielderBehaviorTagFlags, const int32 SeekerBehaviorTagFlags = 0) const
+	{
+		float Prob = DefaultYieldProbability;
+		if ((YielderBehaviorTagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::NoviceDriver)) != 0)
+		{
+			Prob += NoviceDriverYieldDelta;
+		}
+		if ((YielderBehaviorTagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::VeteranDriver)) != 0)
+		{
+			Prob += VeteranDriverYieldDelta;
+		}
+		if ((YielderBehaviorTagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::CourteousDriver)) != 0)
+		{
+			Prob += CourteousDriverYieldDelta;
+		}
+		if ((YielderBehaviorTagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::SelfishDriver)) != 0)
+		{
+			Prob += SelfishDriverYieldDelta;
+		}
+		if ((YielderBehaviorTagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::AggressiveCutter)) != 0)
+		{
+			Prob += AggressiveCutterYieldDelta;
+		}
+		if ((YielderBehaviorTagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::YellowLightRunner)) != 0)
+		{
+			Prob += YellowLightRunnerYieldDelta;
+		}
+		if ((YielderBehaviorTagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::SlowVehicle)) != 0)
+		{
+			Prob += SlowVehicleYieldDelta;
+		}
+		if ((YielderBehaviorTagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::EmergencyPriority)) != 0)
+		{
+			Prob += EmergencyPriorityYieldDelta;
+		}
+		if ((SeekerBehaviorTagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::EmergencyPriority)) != 0
+			&& (YielderBehaviorTagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::EmergencyPriority)) == 0)
+		{
+			Prob += YieldToEmergencySeekerBonus;
+		}
+		return FMath::Clamp(Prob, 0.0f, 1.0f);
+	}
+};
 
 namespace TrafficVehicleTagUtil
 {
@@ -57,6 +173,18 @@ namespace TrafficVehicleTagUtil
 		if ((TagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::EmergencyPriority)) != 0)
 		{
 			Parts.Add(TEXT("紧急"));
+		}
+		if ((TagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::VeteranDriver)) != 0)
+		{
+			Parts.Add(TEXT("老司机"));
+		}
+		if ((TagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::SelfishDriver)) != 0)
+		{
+			Parts.Add(TEXT("自私车"));
+		}
+		if ((TagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::CourteousDriver)) != 0)
+		{
+			Parts.Add(TEXT("礼让车"));
 		}
 		return FString::Join(Parts, TEXT("·"));
 	}

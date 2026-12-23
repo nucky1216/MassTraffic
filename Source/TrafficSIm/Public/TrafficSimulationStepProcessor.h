@@ -44,6 +44,9 @@ private:
 	TObjectPtr<UMassProcessor> ManagedTrafficSpawnProcessor = nullptr;
 
 	UPROPERTY(Transient)
+	TObjectPtr<UMassProcessor> VehicleLaneChangeProcessor = nullptr;
+
+	UPROPERTY(Transient)
 	TObjectPtr<UMassProcessor> SpeedControlProcessor = nullptr;
 
 	UPROPERTY(Transient)
