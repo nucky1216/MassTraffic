@@ -22,6 +22,12 @@ public:
 	static bool IsScheduledDemandEnabled();
 	static bool IsDebugDrawGatesAndRoutesEnabled();
 
+	/** 生成唯一默认终点短代号（0->A, 1->B, ..., 25->Z, 26->G1） */
+	static FString MakeDefaultGateShortCode(int32 GateIndex);
+
+	/** 返回 12 色高区分度出入口辨识色 */
+	static FLinearColor GetDefaultGatePaletteColor(int32 GateIndex);
+
 	void Reset();
 
 	bool IsBuilt() const { return bIsBuilt; }
@@ -109,14 +115,16 @@ public:
 		bool& OutIsRouteReachable) const;
 
 	/**
-	 * 将关卡 OD 波次需求确定性展开为按逻辑发车时刻严格排序的逐车排班序列（分配 1..N 连续 VehicleRunId）。
+	 * 将关卡显式摆车与 OD 波次需求确定性展开为逐车排班序列（分配 1..N 连续 VehicleRunId）。
 	 */
 	static bool ExpandDemandSchedule(
 		const FTrafficDemandSchedule& Schedule,
 		const FTrafficODRoutingTable& RoutingTable,
 		TConstArrayView<float> VehicleTypeWeights,
 		TArray<FTrafficScheduledVehicle>& OutScheduledVehicles,
-		FString& OutError);
+		FString& OutError,
+		TFunctionRef<int32(const TSoftObjectPtr<UMassEntityConfigAsset>&, int32)> ResolveExplicitVehicleType =
+			[](const TSoftObjectPtr<UMassEntityConfigAsset>&, const int32 FallbackIdx) { return FallbackIdx; });
 
 private:
 	int32 FlatIndex(const int32 LaneIndex, const int32 GateIndex) const

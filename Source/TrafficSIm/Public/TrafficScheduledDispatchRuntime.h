@@ -31,6 +31,8 @@ struct TRAFFICSIM_API FTrafficDispatchSpawnOrder
 	bool bZeroInitialSpeed = false;
 	/** 确定性车漆色阶（与编辑态预置车 100% 一致） */
 	float PaintRandomFraction = 0.5f;
+	/** 车辆个性行为标签位掩码（ETrafficVehicleBehaviorTags） */
+	int32 BehaviorTagFlags = 0;
 };
 
 /**
@@ -61,14 +63,16 @@ public:
 	const FHeroVehicleTrackingSnapshot& GetHeroTrackingSnapshot() const { return HeroTrackingSnapshot; }
 	const TArray<FTrafficScheduledVehicle>& GetAllScheduledVehicles() const { return AllScheduledVehicles; }
 
-	/** 展开需求排班包并构建分口待发桶与主角初始待发态 */
+	/** 展开需求排班包并构建分口待发桶与主角初始待发态（支持显式手摆车精确落位） */
 	bool BuildFromSchedule(
 		const FTrafficDemandSchedule& Schedule,
 		const FTrafficODRoutingTable& RoutingTable,
 		TConstArrayView<float> VehicleTypeWeights,
 		FString& OutError,
 		const FZoneGraphStorage* OptionalStorage = nullptr,
-		TFunctionRef<float(int32)> GetVehicleLengthCm = [](int32) { return 480.0f; });
+		TFunctionRef<float(int32)> GetVehicleLengthCm = [](int32) { return 480.0f; },
+		TFunctionRef<int32(const TSoftObjectPtr<UMassEntityConfigAsset>&, int32)> ResolveExplicitVehicleType =
+			[](const TSoftObjectPtr<UMassEntityConfigAsset>&, const int32 FallbackIdx) { return FallbackIdx; });
 
 	/** 重置回运行起点（t=0，所有游标归零，主角回到发车台/红框待发态） */
 	void ResetForNewRun(
@@ -201,12 +205,15 @@ private:
 
 	FTrafficHeroVehicleSpec CachedHeroSpec;
 	int32 CachedDetourPenaltyPerVehicle = 50;
+	TArray<FTrafficPlacedVehicleSpec> CachedExplicitPlacements;
 	TArray<FTrafficScheduledVehicle> AllScheduledVehicles;
 	TArray<FScheduledLanePlan> PlannedLaneAssignments;
 	TBitArray<> ScheduleDispatchedBits;
 	bool bHasLockedInitialPreplacement = false;
 	TArray<FGateDispatchBucket> GateBuckets;
 	TMap<int32, int32> GateIndexToBucketIndex;
+	/** 摆放在非入口内部连接路段（OriginGateIndex == INDEX_NONE）的显式摆车调度下标 */
+	TArray<int32> InternalExplicitScheduleIndices;
 
 	/** 按 (OriginGateIndex, TargetGateIndex) 缓存当前草稿可达性（key = (Origin << 16) | Target） */
 	TMap<uint32, bool> DraftReachabilityByGatePair;

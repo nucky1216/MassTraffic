@@ -2949,6 +2949,7 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 		int32 DesiredTurnMask = 0;
 		bool bForcedDetour = false;
 		float PaintRandomFraction = 0.5f;
+		int32 BehaviorTagFlags = 0;
 	};
 
 	TMap<int32, TArray<FPreparedSpawnItem>> GroupedItems;
@@ -2994,6 +2995,30 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 		Item.OriginGateIndex = Spec.OriginGateIndex;
 		Item.TargetGateIndex = Spec.TargetGateIndex;
 		Item.DesiredTurnMask = Spec.DesiredTurnMask;
+		Item.BehaviorTagFlags = Spec.BehaviorTagFlags;
+		if ((Item.BehaviorTagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::SlowVehicle)) != 0)
+		{
+			Item.CruiseSpeed *= 0.72f;
+		}
+		else if ((Item.BehaviorTagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::NoviceDriver)) != 0)
+		{
+			Item.CruiseSpeed *= 0.84f;
+			Item.ConflictYieldProb = FMath::Max(Item.ConflictYieldProb, 0.92f);
+		}
+		if ((Item.BehaviorTagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::AggressiveCutter)) != 0)
+		{
+			Item.CruiseSpeed *= 1.08f;
+			Item.ConflictYieldProb = FMath::Min(Item.ConflictYieldProb, 0.28f);
+		}
+		if ((Item.BehaviorTagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::YellowLightRunner)) != 0)
+		{
+			Item.ConflictYieldProb = FMath::Min(Item.ConflictYieldProb, 0.25f);
+		}
+		if ((Item.BehaviorTagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::EmergencyPriority)) != 0)
+		{
+			Item.CruiseSpeed *= 1.18f;
+		}
+		Item.InitialSpeed = FMath::Min(Item.InitialSpeed, Item.CruiseSpeed);
 		Item.PaintRandomFraction = (Spec.PaintRandomFraction > 0.01f && Spec.PaintRandomFraction < 0.99f)
 			? Spec.PaintRandomFraction
 			: TrafficVehicleVisualUtil::ComputeDeterministicPaintFraction(
@@ -3113,6 +3138,7 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 						MoveFrag->bRouteBrokenAtStopLine = false;
 						MoveFrag->bForcedDetour = Item.bForcedDetour;
 						MoveFrag->PaintRandomFraction = Item.PaintRandomFraction;
+						MoveFrag->BehaviorTagFlags = Item.BehaviorTagFlags;
 					}
 
 					LiveSim->RegisterVehPlateID(Item.VehID, Entity);
@@ -3356,7 +3382,11 @@ bool UTrafficSimSubsystem::StartManagedSimulation(FString& OutError)
 		const float BaseSupInterval = FMath::Max(0.6f, ActiveDemandSchedule.SupplementSpawnIntervalSeconds);
 		for (int32 g = 0; g < NumGates; ++g)
 		{
-			SupplementGateCooldowns[g] = SupplementRandomStream.FRandRange(BaseSupInterval * 0.6f, BaseSupInterval * 1.4f);
+			const FTrafficResolvedGateBinding* GateBinding = ODRoutingTable.GetResolvedGate(g);
+			const float GateInterval = (GateBinding && GateBinding->SupplementFlow.SpawnIntervalOverrideSeconds > 0.05f)
+				? FMath::Max(0.4f, GateBinding->SupplementFlow.SpawnIntervalOverrideSeconds)
+				: BaseSupInterval;
+			SupplementGateCooldowns[g] = SupplementRandomStream.FRandRange(GateInterval * 0.6f, GateInterval * 1.4f);
 		}
 
 		// t=0 瞬间将全路段预置停放的早高峰车阵（含队尾主角车）原地无缝交棒生成 Mass 实车起步
@@ -3973,13 +4003,30 @@ bool UTrafficSimSubsystem::ApplyDemandSchedule(const FTrafficDemandSchedule& Sch
 		Weights.Add(FMath::Max(0.0f, Type.Proportion));
 	}
 
+	auto ResolveExplicitVehicleType = [this](const TSoftObjectPtr<UMassEntityConfigAsset>& AssetRef, const int32 FallbackIdx) -> int32
+	{
+		if (!AssetRef.IsNull())
+		{
+			const FSoftObjectPath TargetPath = AssetRef.ToSoftObjectPath();
+			for (int32 i = 0; i < OwnedVehicleConfigTypes.Num(); ++i)
+			{
+				if (OwnedVehicleConfigTypes[i].EntityConfig.ToSoftObjectPath() == TargetPath)
+				{
+					return i;
+				}
+			}
+		}
+		return FallbackIdx;
+	};
+
 	if (!DispatchRuntime.BuildFromSchedule(
 		ActiveDemandSchedule,
 		ODRoutingTable,
 		Weights,
 		OutError,
 		ZoneGraphStorage,
-		[this](const int32 TypeIdx) { return GetCachedVehicleLengthForType(TypeIdx); }))
+		[this](const int32 TypeIdx) { return GetCachedVehicleLengthForType(TypeIdx); },
+		ResolveExplicitVehicleType))
 	{
 		bHasActiveDemandSchedule = false;
 		return false;
@@ -4467,7 +4514,8 @@ bool UTrafficSimSubsystem::TryBuildScheduledSpawnSpecForLane(
 		return false;
 	}
 	float LaneLength = 0.0f;
-	if (!UE::ZoneGraph::Query::GetLaneLength(*ZoneGraphStorage, static_cast<uint32>(LaneIndex), LaneLength) || LaneLength < 300.0f)
+	const float MinAllowedLaneLen = Order.bUseExplicitSpawnDistance ? 50.0f : 300.0f;
+	if (!UE::ZoneGraph::Query::GetLaneLength(*ZoneGraphStorage, static_cast<uint32>(LaneIndex), LaneLength) || LaneLength < MinAllowedLaneLen)
 	{
 		return false;
 	}
@@ -4522,6 +4570,7 @@ bool UTrafficSimSubsystem::TryBuildScheduledSpawnSpecForLane(
 	OutSpec.TargetGateIndex = Order.TargetGateIndex;
 	OutSpec.DesiredTurnMask = Order.DesiredTurnMask;
 	OutSpec.PaintRandomFraction = Order.PaintRandomFraction;
+	OutSpec.BehaviorTagFlags = Order.BehaviorTagFlags;
 
 	if (Order.bZeroInitialSpeed)
 	{
@@ -4582,17 +4631,21 @@ void UTrafficSimSubsystem::TickDeterministicSupplementFlow(
 		}
 
 		const FTrafficResolvedGateBinding* Origin = ODRoutingTable.GetResolvedGate(GateIdx);
-		if (!Origin || !Origin->HasEntryLanes())
+		if (!Origin || !Origin->HasEntryLanes() || !Origin->SupplementFlow.bEnableSupplementSpawn)
 		{
 			continue;
 		}
+
+		const float GateInterval = (Origin->SupplementFlow.SpawnIntervalOverrideSeconds > 0.05f)
+			? FMath::Max(0.4f, Origin->SupplementFlow.SpawnIntervalOverrideSeconds)
+			: BaseInterval;
 
 		SupplementGateCooldowns[GateIdx] -= DeltaSeconds;
 		if (SupplementGateCooldowns[GateIdx] > 0.0f)
 		{
 			continue;
 		}
-		SupplementGateCooldowns[GateIdx] = BaseInterval * SupplementRandomStream.FRandRange(0.78f, 1.25f);
+		SupplementGateCooldowns[GateIdx] = GateInterval * SupplementRandomStream.FRandRange(0.78f, 1.25f);
 
 		// 收集本口当前路网下所有合法可达的异口目标（后续补充车正常按路网流动，不刷死路干扰）
 		TArray<int32, TInlineAllocator<8>> ReachableTargets;
@@ -4621,8 +4674,62 @@ void UTrafficSimSubsystem::TickDeterministicSupplementFlow(
 			continue;
 		}
 
-		const int32 PickedTargetIdx = ReachableTargets[SupplementRandomStream.RandHelper(ReachableTargets.Num())];
-		const int32 PickedTypeIdx = PickVehicleTypeIndexFromStream(SupplementRandomStream);
+		// 方案 A：若本发车点配置了目标去向权重，严格按配置权重确定性抽样；否则对全部可达目标等权均匀抽取
+		int32 PickedTargetIdx = INDEX_NONE;
+		if (Origin->SupplementFlow.HasPositiveTargetWeights())
+		{
+			TArray<int32, TInlineAllocator<8>> WeightedTargetIds;
+			TArray<float, TInlineAllocator<8>> WeightedTargetValues;
+			for (const int32 TargetIdx : ReachableTargets)
+			{
+				if (const FTrafficResolvedGateBinding* Target = ODRoutingTable.GetResolvedGate(TargetIdx))
+				{
+					if (const float* WeightPtr = Origin->SupplementFlow.TargetGateWeights.Find(Target->GateId))
+					{
+						if (*WeightPtr > KINDA_SMALL_NUMBER)
+						{
+							WeightedTargetIds.Add(TargetIdx);
+							WeightedTargetValues.Add(*WeightPtr);
+						}
+					}
+				}
+			}
+			PickedTargetIdx = TrafficSupplementFlowUtil::PickWeightedIndexDeterministic(
+				WeightedTargetIds, WeightedTargetValues, SupplementRandomStream);
+			if (PickedTargetIdx == INDEX_NONE)
+			{
+				continue;
+			}
+		}
+		else
+		{
+			PickedTargetIdx = ReachableTargets[SupplementRandomStream.RandHelper(ReachableTargets.Num())];
+		}
+
+		// 方案 A：若本发车点配置了车型权重覆写，按覆写权重确定性抽取；否则沿用 SimulationConfig 全局权重
+		int32 PickedTypeIdx = INDEX_NONE;
+		if (Origin->SupplementFlow.HasPositiveVehicleTypeWeights())
+		{
+			TArray<int32, TInlineAllocator<12>> WeightedTypeIds;
+			TArray<float, TInlineAllocator<12>> WeightedTypeValues;
+			for (int32 TypeIdx = 0; TypeIdx < EntityTemplates.Num(); ++TypeIdx)
+			{
+				if (const float* WeightPtr = Origin->SupplementFlow.VehicleTypeWeights.Find(TypeIdx))
+				{
+					if (*WeightPtr > KINDA_SMALL_NUMBER)
+					{
+						WeightedTypeIds.Add(TypeIdx);
+						WeightedTypeValues.Add(*WeightPtr);
+					}
+				}
+			}
+			PickedTypeIdx = TrafficSupplementFlowUtil::PickWeightedIndexDeterministic(
+				WeightedTypeIds, WeightedTypeValues, SupplementRandomStream);
+		}
+		if (PickedTypeIdx == INDEX_NONE)
+		{
+			PickedTypeIdx = PickVehicleTypeIndexFromStream(SupplementRandomStream);
+		}
 
 		bool bReachable = false;
 		const int32 PickedLaneIdx = ODRoutingTable.ChooseSpawnLaneForOriginGate(

@@ -50,11 +50,20 @@ namespace
 		}
 	};
 
-	const FLinearColor DefaultGatePalette[4] = {
-		FLinearColor(0.12f, 0.48f, 0.88f, 1.0f), // East - 交通蓝
-		FLinearColor(0.08f, 0.60f, 0.34f, 1.0f), // South - 通行绿
-		FLinearColor(0.96f, 0.65f, 0.14f, 1.0f), // West - 琥珀黄
-		FLinearColor(0.85f, 0.26f, 0.31f, 1.0f)  // North - 警示红
+	// 12 色高区分度终点辨识色调色板（适配单十字路口到 3x3 组合街区）
+	const FLinearColor DefaultGatePalette[12] = {
+		FLinearColor(0.12f, 0.52f, 0.92f, 1.0f), // A - 智慧湖蓝
+		FLinearColor(0.08f, 0.66f, 0.38f, 1.0f), // B - 翡翠通行绿
+		FLinearColor(0.96f, 0.62f, 0.14f, 1.0f), // C - 暖琥珀橙
+		FLinearColor(0.86f, 0.26f, 0.34f, 1.0f), // D - 珊瑚红
+		FLinearColor(0.58f, 0.34f, 0.92f, 1.0f), // E - 霓虹紫罗兰
+		FLinearColor(0.06f, 0.72f, 0.76f, 1.0f), // F - 青碧青
+		FLinearColor(0.92f, 0.34f, 0.68f, 1.0f), // G - 玫红
+		FLinearColor(0.56f, 0.78f, 0.14f, 1.0f), // H - 柠绿
+		FLinearColor(0.96f, 0.44f, 0.12f, 1.0f), // I - 橘红
+		FLinearColor(0.24f, 0.42f, 0.96f, 1.0f), // J - 钴蓝
+		FLinearColor(0.18f, 0.78f, 0.56f, 1.0f), // K - 薄荷绿
+		FLinearColor(0.82f, 0.58f, 0.24f, 1.0f)  // L - 焦糖金
 	};
 
 	void CollectPeripheralEndpoints(
@@ -174,6 +183,22 @@ bool FTrafficODRoutingTable::IsScheduledDemandEnabled()
 bool FTrafficODRoutingTable::IsDebugDrawGatesAndRoutesEnabled()
 {
 	return CVarTrafficSimODDebugDrawGatesAndRoutes.GetValueOnAnyThread() != 0;
+}
+
+FString FTrafficODRoutingTable::MakeDefaultGateShortCode(const int32 GateIndex)
+{
+	const int32 SafeIdx = FMath::Max(0, GateIndex);
+	if (SafeIdx < 26)
+	{
+		TCHAR Ch = static_cast<TCHAR>(TEXT('A') + SafeIdx);
+		return FString(1, &Ch);
+	}
+	return FString::Printf(TEXT("G%d"), SafeIdx - 25);
+}
+
+FLinearColor FTrafficODRoutingTable::GetDefaultGatePaletteColor(const int32 GateIndex)
+{
+	return DefaultGatePalette[FMath::Abs(GateIndex) % UE_ARRAY_COUNT(DefaultGatePalette)];
 }
 
 void FTrafficODRoutingTable::Reset()
@@ -423,10 +448,11 @@ void FTrafficODRoutingTable::AutoDiscoverDefaultGates(
 
 		FTrafficGateDefinition Def;
 		Def.GateId = (Count == 1) ? BaseId : FName(*FString::Printf(TEXT("%s_%d"), *BaseId.ToString(), Count));
+		Def.ShortCode = MakeDefaultGateShortCode(ClusterIdx);
 		Def.DisplayName = (Count == 1)
 			? FText::FromString(BaseCnName)
 			: FText::FromString(FString::Printf(TEXT("%s #%d"), *BaseCnName, Count));
-		Def.AccentColor = DefaultGatePalette[PaletteIdx];
+		Def.AccentColor = GetDefaultGatePaletteColor(ClusterIdx);
 		Def.WorldAnchorLocation = Centroid;
 		Def.AnchorMatchRadiusCm = FMath::Max(200.0f, EndpointClusterRadiusCm);
 		OutGates.Add(MoveTemp(Def));
@@ -520,9 +546,11 @@ bool FTrafficODRoutingTable::Rebuild(
 
 		FTrafficResolvedGateBinding Binding;
 		Binding.GateId = Def.GateId;
+		Binding.ShortCode = Def.ShortCode.IsEmpty() ? MakeDefaultGateShortCode(NewIndex) : Def.ShortCode;
 		Binding.DisplayName = Def.DisplayName.IsEmpty() ? FText::FromName(Def.GateId) : Def.DisplayName;
 		Binding.AccentColor = Def.AccentColor;
 		Binding.ResolvedAnchorLocation = Def.WorldAnchorLocation;
+		Binding.SupplementFlow = Def.SupplementFlow;
 		ResolvedGates.Add(MoveTemp(Binding));
 	}
 
@@ -1098,7 +1126,8 @@ bool FTrafficODRoutingTable::ExpandDemandSchedule(
 	const FTrafficODRoutingTable& RoutingTable,
 	const TConstArrayView<float> VehicleTypeWeights,
 	TArray<FTrafficScheduledVehicle>& OutScheduledVehicles,
-	FString& OutError)
+	FString& OutError,
+	TFunctionRef<int32(const TSoftObjectPtr<UMassEntityConfigAsset>&, int32)> ResolveExplicitVehicleType)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(FTrafficODRoutingTable_ExpandDemandSchedule);
 	OutScheduledVehicles.Reset();
@@ -1110,21 +1139,77 @@ bool FTrafficODRoutingTable::ExpandDemandSchedule(
 		return false;
 	}
 
-	if (Schedule.Waves.IsEmpty() && !Schedule.HeroVehicle.bEnabled)
+	const bool bUseExplicit = Schedule.bPreferExplicitPlacedVehicles && !Schedule.ExplicitPlacedVehicles.IsEmpty();
+	const bool bExpandWaves = !bUseExplicit || Schedule.bIncludeWavesAfterExplicitVehicles;
+
+	if (!bUseExplicit && Schedule.Waves.IsEmpty() && !Schedule.HeroVehicle.bEnabled)
 	{
-		OutError = TEXT("关卡 OD 发车波次列表为空且未启用主角通勤车。");
+		OutError = TEXT("关卡既无显式摆车，也无 OD 发车波次且未启用主角通勤车。");
 		return false;
 	}
 
-	int32 EstimatedTotal = Schedule.HeroVehicle.bEnabled ? 1 : 0;
-	for (const FTrafficODWaveEntry& Wave : Schedule.Waves)
+	int32 EstimatedTotal = bUseExplicit ? Schedule.ExplicitPlacedVehicles.Num() : 0;
+	if (bExpandWaves)
 	{
-		EstimatedTotal += FMath::Max(0, Wave.VehicleCount);
+		EstimatedTotal += Schedule.HeroVehicle.bEnabled ? 1 : 0;
+		for (const FTrafficODWaveEntry& Wave : Schedule.Waves)
+		{
+			EstimatedTotal += FMath::Max(0, Wave.VehicleCount);
+		}
 	}
 	OutScheduledVehicles.Reserve(EstimatedTotal);
 
-	// 优先校验并合入主角通勤车
-	if (Schedule.HeroVehicle.bEnabled)
+	bool bExplicitContainsHero = false;
+
+	// 1. 优先展开编辑器手动摆放的显式车辆列表（支持入口道与内部路段，零依赖易变 LaneIndex）
+	if (bUseExplicit)
+	{
+		for (int32 ExplicitIdx = 0; ExplicitIdx < Schedule.ExplicitPlacedVehicles.Num(); ++ExplicitIdx)
+		{
+			const FTrafficPlacedVehicleSpec& Placed = Schedule.ExplicitPlacedVehicles[ExplicitIdx];
+			const int32 TargetIdx = RoutingTable.FindGateIndexById(Placed.TargetGateId);
+			if (TargetIdx == INDEX_NONE)
+			{
+				OutError = FString::Printf(
+					TEXT("显式摆车 #%d 的目的地出口 '%s' 未绑定到当前路网（可能已被拼关接缝吸收，请重新指定终点代号）。"),
+					ExplicitIdx, *Placed.TargetGateId.ToString());
+				OutScheduledVehicles.Reset();
+				return false;
+			}
+
+			// OriginGateId 允许为空（摆在非入口内部路段时由几何坐标近邻落位）
+			const int32 OriginIdx = (Placed.OriginGateId != NAME_None)
+				? RoutingTable.FindGateIndexById(Placed.OriginGateId)
+				: INDEX_NONE;
+
+			FTrafficScheduledVehicle Entry;
+			Entry.bIsPlayerHeroVehicle = Placed.bIsPlayerHeroVehicle && !bExplicitContainsHero;
+			if (Entry.bIsPlayerHeroVehicle)
+			{
+				bExplicitContainsHero = true;
+			}
+			Entry.OriginGateId = Placed.OriginGateId;
+			Entry.TargetGateId = Placed.TargetGateId;
+			Entry.OriginGateIndex = OriginIdx;
+			Entry.TargetGateIndex = TargetIdx;
+			Entry.ScheduledSpawnTime = 0.0f;
+			Entry.WaveIndex = -2; // 显式摆车优先序
+			Entry.IndexInWave = ExplicitIdx;
+			Entry.ExplicitPlacementIndex = ExplicitIdx;
+
+			const int32 ResolvedTypeIdx = ResolveExplicitVehicleType(Placed.VehicleConfigAsset, Placed.VehicleTypeIndex);
+			Entry.VehicleTypeIndex = VehicleTypeWeights.IsEmpty()
+				? FMath::Max(0, ResolvedTypeIdx)
+				: FMath::Clamp(ResolvedTypeIdx, 0, VehicleTypeWeights.Num() - 1);
+			Entry.PaintRandomFraction = FMath::Clamp(Placed.PaintRandomFraction, 0.04f, 0.96f);
+			Entry.BehaviorTagFlags = Placed.BehaviorTagFlags;
+
+			OutScheduledVehicles.Add(MoveTemp(Entry));
+		}
+	}
+
+	// 2. 校验并合入主角通勤车（若显式摆车中已放置主角车则不重复创建）
+	if (!bExplicitContainsHero && Schedule.HeroVehicle.bEnabled)
 	{
 		const int32 HeroOriginIdx = RoutingTable.FindGateIndexById(Schedule.HeroVehicle.OriginGateId);
 		if (HeroOriginIdx == INDEX_NONE)
@@ -1162,64 +1247,69 @@ bool FTrafficODRoutingTable::ExpandDemandSchedule(
 		OutScheduledVehicles.Add(MoveTemp(HeroEntry));
 	}
 
-	for (int32 WaveIdx = 0; WaveIdx < Schedule.Waves.Num(); ++WaveIdx)
+	if (bExpandWaves)
 	{
-		const FTrafficODWaveEntry& Wave = Schedule.Waves[WaveIdx];
-		if (Wave.VehicleCount <= 0)
+		for (int32 WaveIdx = 0; WaveIdx < Schedule.Waves.Num(); ++WaveIdx)
 		{
-			continue;
-		}
-
-		const int32 OriginIdx = RoutingTable.FindGateIndexById(Wave.OriginGateId);
-		if (OriginIdx == INDEX_NONE)
-		{
-			OutError = FString::Printf(TEXT("波次 #%d 的起点入口 '%s' 未绑定到当前路网。"), WaveIdx, *Wave.OriginGateId.ToString());
-			OutScheduledVehicles.Reset();
-			return false;
-		}
-
-		const int32 TargetIdx = RoutingTable.FindGateIndexById(Wave.TargetGateId);
-		if (TargetIdx == INDEX_NONE)
-		{
-			OutError = FString::Printf(TEXT("波次 #%d 的目标出口 '%s' 未绑定到当前路网。"), WaveIdx, *Wave.TargetGateId.ToString());
-			OutScheduledVehicles.Reset();
-			return false;
-		}
-
-		if (OriginIdx == TargetIdx)
-		{
-			OutError = FString::Printf(TEXT("波次 #%d 的起点与目标出口相同（'%s'）。"), WaveIdx, *Wave.OriginGateId.ToString());
-			OutScheduledVehicles.Reset();
-			return false;
-		}
-
-		const float SafeStart = FMath::Max(0.0f, Wave.StartTimeSeconds);
-		const float SafeInterval = FMath::Max(0.2f, Wave.IntervalSeconds);
-
-		for (int32 ItemIdx = 0; ItemIdx < Wave.VehicleCount; ++ItemIdx)
-		{
-			FTrafficScheduledVehicle Entry;
-			Entry.OriginGateId = Wave.OriginGateId;
-			Entry.TargetGateId = Wave.TargetGateId;
-			Entry.OriginGateIndex = OriginIdx;
-			Entry.TargetGateIndex = TargetIdx;
-			Entry.ScheduledSpawnTime = SafeStart + static_cast<float>(ItemIdx) * SafeInterval;
-			Entry.WaveIndex = WaveIdx;
-			Entry.IndexInWave = ItemIdx;
-
-			if (Wave.VehicleTypeIndex >= 0)
+			const FTrafficODWaveEntry& Wave = Schedule.Waves[WaveIdx];
+			if (Wave.VehicleCount <= 0)
 			{
-				Entry.VehicleTypeIndex = VehicleTypeWeights.IsEmpty()
-					? Wave.VehicleTypeIndex
-					: FMath::Clamp(Wave.VehicleTypeIndex, 0, VehicleTypeWeights.Num() - 1);
-			}
-			else
-			{
-				Entry.VehicleTypeIndex = PickDeterministicVehicleType(
-					VehicleTypeWeights, Schedule.RandomSeed, WaveIdx, ItemIdx);
+				continue;
 			}
 
-			OutScheduledVehicles.Add(MoveTemp(Entry));
+			const int32 OriginIdx = RoutingTable.FindGateIndexById(Wave.OriginGateId);
+			if (OriginIdx == INDEX_NONE)
+			{
+				OutError = FString::Printf(TEXT("波次 #%d 的起点入口 '%s' 未绑定到当前路网。"), WaveIdx, *Wave.OriginGateId.ToString());
+				OutScheduledVehicles.Reset();
+				return false;
+			}
+
+			const int32 TargetIdx = RoutingTable.FindGateIndexById(Wave.TargetGateId);
+			if (TargetIdx == INDEX_NONE)
+			{
+				OutError = FString::Printf(TEXT("波次 #%d 的目标出口 '%s' 未绑定到当前路网。"), WaveIdx, *Wave.TargetGateId.ToString());
+				OutScheduledVehicles.Reset();
+				return false;
+			}
+
+			if (OriginIdx == TargetIdx)
+			{
+				OutError = FString::Printf(TEXT("波次 #%d 的起点与目标出口相同（'%s'）。"), WaveIdx, *Wave.OriginGateId.ToString());
+				OutScheduledVehicles.Reset();
+				return false;
+			}
+
+			const float SafeStart = FMath::Max(0.0f, Wave.StartTimeSeconds);
+			const float SafeInterval = FMath::Max(0.2f, Wave.IntervalSeconds);
+
+			for (int32 ItemIdx = 0; ItemIdx < Wave.VehicleCount; ++ItemIdx)
+			{
+				FTrafficScheduledVehicle Entry;
+				Entry.OriginGateId = Wave.OriginGateId;
+				Entry.TargetGateId = Wave.TargetGateId;
+				Entry.OriginGateIndex = OriginIdx;
+				Entry.TargetGateIndex = TargetIdx;
+				Entry.ScheduledSpawnTime = SafeStart + static_cast<float>(ItemIdx) * SafeInterval;
+				Entry.WaveIndex = WaveIdx;
+				Entry.IndexInWave = ItemIdx;
+				Entry.BehaviorTagFlags = Wave.BehaviorTagFlags;
+
+				if (Wave.VehicleTypeIndex >= 0)
+				{
+					const int32 ResolvedType = ResolveExplicitVehicleType(Wave.VehicleConfigAsset, Wave.VehicleTypeIndex);
+					Entry.VehicleTypeIndex = VehicleTypeWeights.IsEmpty()
+						? FMath::Max(0, ResolvedType)
+						: FMath::Clamp(ResolvedType, 0, VehicleTypeWeights.Num() - 1);
+				}
+				else
+				{
+					Entry.VehicleTypeIndex = PickDeterministicVehicleType(
+						VehicleTypeWeights, Schedule.RandomSeed, WaveIdx, ItemIdx);
+				}
+
+				OutScheduledVehicles.Add(MoveTemp(Entry));
+			}
 		}
 	}
 
@@ -1229,12 +1319,22 @@ bool FTrafficODRoutingTable::ExpandDemandSchedule(
 		return false;
 	}
 
-	// 严格按逻辑时刻 -> 主角优先 -> 波次序 -> 波次内序号排序，保障跨倍速/跨平台确定性
+	// 严格按逻辑时刻 -> 显式摆车优先 -> 主角优先 -> 波次序 -> 波次内序号排序，保障跨倍速/跨平台确定性
 	OutScheduledVehicles.Sort([](const FTrafficScheduledVehicle& A, const FTrafficScheduledVehicle& B)
 	{
 		if (!FMath::IsNearlyEqual(A.ScheduledSpawnTime, B.ScheduledSpawnTime, 1e-4f))
 		{
 			return A.ScheduledSpawnTime < B.ScheduledSpawnTime;
+		}
+		const bool bAExplicit = (A.ExplicitPlacementIndex != INDEX_NONE);
+		const bool bBExplicit = (B.ExplicitPlacementIndex != INDEX_NONE);
+		if (bAExplicit != bBExplicit)
+		{
+			return bAExplicit;
+		}
+		if (bAExplicit && bBExplicit)
+		{
+			return A.ExplicitPlacementIndex < B.ExplicitPlacementIndex;
 		}
 		if (A.bIsPlayerHeroVehicle != B.bIsPlayerHeroVehicle)
 		{
@@ -1250,16 +1350,20 @@ bool FTrafficODRoutingTable::ExpandDemandSchedule(
 	for (int32 i = 0; i < OutScheduledVehicles.Num(); ++i)
 	{
 		OutScheduledVehicles[i].VehicleRunId = i + 1;
-		if (OutScheduledVehicles[i].bIsPlayerHeroVehicle)
+		// 显式摆车保留策划在编辑器里锁定的车漆色阶，波次车与旧主角按确定性公式生成
+		if (OutScheduledVehicles[i].ExplicitPlacementIndex == INDEX_NONE)
 		{
-			OutScheduledVehicles[i].PaintRandomFraction = FMath::Clamp(Schedule.HeroVehicle.HeroPaintFraction, 0.05f, 0.95f);
-		}
-		else
-		{
-			OutScheduledVehicles[i].PaintRandomFraction = TrafficVehicleVisualUtil::ComputeDeterministicPaintFraction(
-				Schedule.RandomSeed,
-				OutScheduledVehicles[i].VehicleRunId,
-				OutScheduledVehicles[i].VehicleTypeIndex);
+			if (OutScheduledVehicles[i].bIsPlayerHeroVehicle)
+			{
+				OutScheduledVehicles[i].PaintRandomFraction = FMath::Clamp(Schedule.HeroVehicle.HeroPaintFraction, 0.05f, 0.95f);
+			}
+			else
+			{
+				OutScheduledVehicles[i].PaintRandomFraction = TrafficVehicleVisualUtil::ComputeDeterministicPaintFraction(
+					Schedule.RandomSeed,
+					OutScheduledVehicles[i].VehicleRunId,
+					OutScheduledVehicles[i].VehicleTypeIndex);
+			}
 		}
 	}
 

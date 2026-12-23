@@ -5,23 +5,180 @@
 #include "CoreMinimal.h"
 #include "TrafficODTypes.generated.h"
 
+class UMassEntityConfigAsset;
+
+/** 车辆面向编辑摆车、发车台与读题系统的主行为角色分类 */
+UENUM(BlueprintType)
+enum class ETrafficVehicleRole : uint8
+{
+	StandardCommuter   UMETA(DisplayName = "常规通勤车"),
+	PlayerHero         UMETA(DisplayName = "主角通勤车"),
+	SlowHeavyTruck     UMETA(DisplayName = "龟速重卡/慢车"),
+	AggressiveCutter   UMETA(DisplayName = "爱变道加塞车"),
+	NoviceDriver       UMETA(DisplayName = "实习新手车"),
+	YellowLightRunner  UMETA(DisplayName = "抢黄灯激进车"),
+	EmergencyAmbulance UMETA(DisplayName = "紧急救护车")
+};
+
+/** 可自由多选叠加的车辆驾驶个性标签（位掩码，支持编辑器一键勾选并透传至运行时仿真行为） */
+UENUM(BlueprintType, meta = (Bitflags, UseEnumValuesAsMaskValuesInEditor = "true"))
+enum class ETrafficVehicleBehaviorTags : uint8
+{
+	None              = 0        UMETA(Hidden),
+	AggressiveCutter  = 1 << 0   UMETA(DisplayName = "爱加塞"),
+	NoviceDriver      = 1 << 1   UMETA(DisplayName = "实习车"),
+	SlowVehicle       = 1 << 2   UMETA(DisplayName = "龟速慢车"),
+	YellowLightRunner = 1 << 3   UMETA(DisplayName = "抢黄灯"),
+	EmergencyPriority = 1 << 4   UMETA(DisplayName = "紧急优先")
+};
+ENUM_CLASS_FLAGS(ETrafficVehicleBehaviorTags);
+
+namespace TrafficVehicleTagUtil
+{
+	inline FString FormatBehaviorTagsShort(const int32 TagFlags)
+	{
+		TArray<FString> Parts;
+		if ((TagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::AggressiveCutter)) != 0)
+		{
+			Parts.Add(TEXT("爱加塞"));
+		}
+		if ((TagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::NoviceDriver)) != 0)
+		{
+			Parts.Add(TEXT("实习车"));
+		}
+		if ((TagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::SlowVehicle)) != 0)
+		{
+			Parts.Add(TEXT("慢车"));
+		}
+		if ((TagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::YellowLightRunner)) != 0)
+		{
+			Parts.Add(TEXT("抢黄灯"));
+		}
+		if ((TagFlags & static_cast<int32>(ETrafficVehicleBehaviorTags::EmergencyPriority)) != 0)
+		{
+			Parts.Add(TEXT("紧急"));
+		}
+		return FString::Join(Parts, TEXT("·"));
+	}
+}
+
 /**
- * 关卡外部出入口定义（锚定在红框固定段外缘，跨蓝框渠化重建 100% 稳定）
+ * 单个外围发车点的后续稳态随机补充车流独立流控配置（方案 A：分口流控）
+ * - 支持按入口独立开关、独立发车间隔覆写、目标出口去向权重与车型权重覆写；
+ * - 全留空时保持 100% 向后兼容默认均匀补充车流行为。
+ */
+USTRUCT(BlueprintType)
+struct TRAFFICSIM_API FTrafficGateSupplementFlowConfig
+{
+	GENERATED_BODY()
+
+	/** 是否允许该发车点在开跑后继续补充发车（关闭则本口仅保留 t=0 路面车与显式波次） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|OD", meta = (DisplayName = "启用本口后续发车"))
+	bool bEnableSupplementSpawn = true;
+
+	/** 本口专属发车间隔（秒；<=0 表示沿用关卡全局 SupplementSpawnIntervalSeconds） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|OD", meta = (DisplayName = "本口发车间隔覆写(秒,0用全局)", ClampMin = "0.0", Units = "s"))
+	float SpawnIntervalOverrideSeconds = 0.0f;
+
+	/** 本口目标出口去向权重（TargetGateId -> 权重 > 0；留空或全 <= 0 表示对全部可达异口等权均匀分配） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|OD", meta = (DisplayName = "目标出口去向权重"))
+	TMap<FName, float> TargetGateWeights;
+
+	/** 本口车型权重覆写（VehicleTypeIndex -> 权重 > 0；留空或全 <= 0 表示沿用 SimulationConfig 全局权重） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|OD", meta = (DisplayName = "车型权重覆写"))
+	TMap<int32, float> VehicleTypeWeights;
+
+	bool HasPositiveTargetWeights() const
+	{
+		for (const TPair<FName, float>& Pair : TargetGateWeights)
+		{
+			if (Pair.Value > KINDA_SMALL_NUMBER)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	bool HasPositiveVehicleTypeWeights() const
+	{
+		for (const TPair<int32, float>& Pair : VehicleTypeWeights)
+		{
+			if (Pair.Value > KINDA_SMALL_NUMBER)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+};
+
+namespace TrafficSupplementFlowUtil
+{
+	/** 确定性按权重抽样一个候选下标（传入的 CandidateWeights 必须与 CandidateIds 同长且为非负值；无正权重时返回 INDEX_NONE） */
+	inline int32 PickWeightedIndexDeterministic(
+		const TConstArrayView<int32> CandidateIds,
+		const TConstArrayView<float> CandidateWeights,
+		FRandomStream& Stream)
+	{
+		if (CandidateIds.IsEmpty() || CandidateIds.Num() != CandidateWeights.Num())
+		{
+			return INDEX_NONE;
+		}
+		double TotalWeight = 0.0;
+		for (const float W : CandidateWeights)
+		{
+			if (W > 0.0f)
+			{
+				TotalWeight += static_cast<double>(W);
+			}
+		}
+		if (TotalWeight <= KINDA_SMALL_NUMBER)
+		{
+			return INDEX_NONE;
+		}
+		const double Sample = static_cast<double>(Stream.GetFraction()) * TotalWeight;
+		double Accum = 0.0;
+		int32 LastPositiveId = INDEX_NONE;
+		for (int32 i = 0; i < CandidateIds.Num(); ++i)
+		{
+			const float W = CandidateWeights[i];
+			if (W <= 0.0f)
+			{
+				continue;
+			}
+			LastPositiveId = CandidateIds[i];
+			Accum += static_cast<double>(W);
+			if (Sample <= Accum)
+			{
+				return CandidateIds[i];
+			}
+		}
+		return LastPositiveId;
+	}
+}
+
+/**
+ * 关卡外部出入口定义（锚定在红框固定段外缘，跨蓝框渠化重建与多关拼接 100% 稳定）
  */
 USTRUCT(BlueprintType)
 struct TRAFFICSIM_API FTrafficGateDefinition
 {
 	GENERATED_BODY()
 
-	/** 关卡内唯一稳定标识（如 "East"、"North_Main"） */
+	/** 关卡内唯一稳定标识（如 "East"、"Gate_A"、"BlockB_East"） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|OD", meta = (DisplayName = "出入口唯一标识"))
 	FName GateId = NAME_None;
+
+	/** 面向编辑器视口标牌与目的地选择的唯一短标签代号（如 "A"、"B"、"C"、"D"、"公司"） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|OD", meta = (DisplayName = "终点标签代号"))
+	FString ShortCode;
 
 	/** 面向玩家显示的中文方位或地名 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|OD", meta = (DisplayName = "显示名称"))
 	FText DisplayName;
 
-	/** 用于读题面板、引道集结台与去向色标的主题色 */
+	/** 用于读题面板、视口终点标牌与去向色标的主题色 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|OD", meta = (DisplayName = "方向辨识色"))
 	FLinearColor AccentColor = FLinearColor(0.12f, 0.48f, 0.88f, 1.0f);
 
@@ -32,6 +189,20 @@ struct TRAFFICSIM_API FTrafficGateDefinition
 	/** 锚点匹配半径容差（cm，默认覆盖标准双向 4~8 车道红框断面宽度） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|OD", meta = (DisplayName = "锚点匹配半径(cm)", ClampMin = "200.0", Units = "cm"))
 	float AnchorMatchRadiusCm = 2500.0f;
+
+	/** 本发车点的后续稳态补充车流独立流控配置（开关 / 间隔覆写 / 去向权重 / 车型权重） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|OD", meta = (DisplayName = "后续发车流控配置"))
+	FTrafficGateSupplementFlowConfig SupplementFlow;
+
+	FText GetFormattedLabel() const
+	{
+		const FText BaseName = DisplayName.IsEmpty() ? FText::FromName(GateId) : DisplayName;
+		if (!ShortCode.IsEmpty())
+		{
+			return FText::FromString(FString::Printf(TEXT("[%s] %s"), *ShortCode, *BaseName.ToString()));
+		}
+		return BaseName;
+	}
 };
 
 /**
@@ -86,8 +257,21 @@ struct TRAFFICSIM_API FTrafficResolvedGateBinding
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TrafficSim|OD", meta = (DisplayName = "出入口标识"))
 	FName GateId = NAME_None;
 
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TrafficSim|OD", meta = (DisplayName = "终点标签代号"))
+	FString ShortCode;
+
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TrafficSim|OD", meta = (DisplayName = "显示名称"))
 	FText DisplayName;
+
+	FText GetFormattedLabel() const
+	{
+		const FText BaseName = DisplayName.IsEmpty() ? FText::FromName(GateId) : DisplayName;
+		if (!ShortCode.IsEmpty())
+		{
+			return FText::FromString(FString::Printf(TEXT("[%s] %s"), *ShortCode, *BaseName.ToString()));
+		}
+		return BaseName;
+	}
 
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TrafficSim|OD", meta = (DisplayName = "方向辨识色"))
 	FLinearColor AccentColor = FLinearColor::White;
@@ -132,6 +316,10 @@ struct TRAFFICSIM_API FTrafficResolvedGateBinding
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TrafficSim|OD", meta = (DisplayName = "出口到达车道列表"))
 	TArray<int32> ExitLaneIndices;
 
+	/** 从 FTrafficGateDefinition 透传的本发车点后续稳态流控配置 */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TrafficSim|OD", meta = (DisplayName = "后续发车流控配置"))
+	FTrafficGateSupplementFlowConfig SupplementFlow;
+
 	bool HasEntryLanes() const { return !EntryLaneIndices.IsEmpty(); }
 	bool HasExitLanes() const { return !ExitLaneIndices.IsEmpty(); }
 	bool IsValidBinding() const { return GateId != NAME_None && (HasEntryLanes() || HasExitLanes()); }
@@ -157,6 +345,10 @@ struct TRAFFICSIM_API FTrafficODWaveEntry
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|OD", meta = (DisplayName = "车型下标(-1按权重)"))
 	int32 VehicleTypeIndex = -1;
 
+	/** 可选的波次车型资产软引用（VehicleTypeIndex >= 0 时优先按资产路径匹配防换表错位） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|OD", meta = (DisplayName = "波次车型资产引用"))
+	TSoftObjectPtr<UMassEntityConfigAsset> VehicleConfigAsset;
+
 	/** 本波次发车总辆数 */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|OD", meta = (DisplayName = "车辆数量", ClampMin = "1"))
 	int32 VehicleCount = 10;
@@ -168,6 +360,10 @@ struct TRAFFICSIM_API FTrafficODWaveEntry
 	/** 本波次内相邻发车逻辑间隔（秒） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|OD", meta = (DisplayName = "发车间隔(秒)", ClampMin = "0.5", Units = "s"))
 	float IntervalSeconds = 2.0f;
+
+	/** 可多选叠加的波次车辆个性标签位掩码（爱加塞 / 实习车 / 龟速慢车 / 抢黄灯 / 紧急优先） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|OD", meta = (DisplayName = "波次车辆个性标签", Bitmask, BitmaskEnum = "/Script/TrafficSIm.ETrafficVehicleBehaviorTags"))
+	int32 BehaviorTagFlags = 0;
 
 	/** 波次展示标签（供读题时间轴与高峰脉冲提示使用） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|OD", meta = (DisplayName = "波次标签"))
@@ -220,6 +416,81 @@ struct TRAFFICSIM_API FTrafficScheduledVehicle
 	/** 确定性车漆采样值 [0.05..0.95]（编辑态预摆 ISM 与运行态 Mass ISM 共享同一值，零变色） */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TrafficSim|OD", meta = (DisplayName = "固定车漆色阶"))
 	float PaintRandomFraction = 0.5f;
+
+	/** 若来源于编辑器手动摆放列表，记录其在 ExplicitPlacedVehicles 中的下标（否则 INDEX_NONE） */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TrafficSim|LevelAuthoring", meta = (DisplayName = "显式摆车源下标"))
+	int32 ExplicitPlacementIndex = INDEX_NONE;
+
+	/** 可叠加的车辆个性标签位掩码（ETrafficVehicleBehaviorTags） */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "TrafficSim|LevelAuthoring", meta = (DisplayName = "行为个性标签"))
+	int32 BehaviorTagFlags = 0;
+};
+
+/**
+ * 由关卡车辆可视化摆放编辑器烘焙产出的单辆显式摆车纯数据规格：
+ * - 不持久化易变的 ZoneGraph ZoneIndex/LaneIndex；
+ * - 通过 (OriginGateId, LockedLaneColumnIndex, DistBackFromStopLineCm) 语义锚点 + AuthoredWorldLocation 几何兜底，
+ *   实现跨路网重建与组合关拼接 100% 稳定重绑。
+ */
+USTRUCT(BlueprintType)
+struct TRAFFICSIM_API FTrafficPlacedVehicleSpec
+{
+	GENERATED_BODY()
+
+	/** 编辑器内唯一稳定标识（用于反向还原 Marker、差量更新与日志定位） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LevelAuthoring", meta = (DisplayName = "摆放槽位GUID"))
+	FGuid PlacementGuid;
+
+	/** 是否为本关唯一主角通勤车 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LevelAuthoring", meta = (DisplayName = "是否主角通勤车"))
+	bool bIsPlayerHeroVehicle = false;
+
+	/** 车型下标（对应 UTrafficSimulationConfig::VehicleTypes） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LevelAuthoring", meta = (DisplayName = "车型下标", ClampMin = "0"))
+	int32 VehicleTypeIndex = 0;
+
+	/** 可选的车型资产软引用（防止调整 VehicleTypes 顺序错位，优先按路径匹配回退下标） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LevelAuthoring", meta = (DisplayName = "车型资产引用"))
+	TSoftObjectPtr<UMassEntityConfigAsset> VehicleConfigAsset;
+
+	/** 所在入口出入口标识（摆在内部非入口路段时可为空，运行时按几何坐标近邻吸附） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LevelAuthoring", meta = (DisplayName = "所属起点入口(O)"))
+	FName OriginGateId = NAME_None;
+
+	/** 目的地出口标识（对应 FTrafficGateDefinition::GateId） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LevelAuthoring", meta = (DisplayName = "目的地出口(D)"))
+	FName TargetGateId = NAME_None;
+
+	/** 语义锚点 1：在 OriginGate 入口断面中的有序车道列下标 [0..EntryLaneCount-1] */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LevelAuthoring", meta = (DisplayName = "锁定进口道列下标"))
+	int32 LockedLaneColumnIndex = INDEX_NONE;
+
+	/** 语义锚点 2：距该进口道停止线前缘的倒推距离（cm） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LevelAuthoring", meta = (DisplayName = "距停止线倒推距离(cm)", ClampMin = "0.0", Units = "cm"))
+	float DistBackFromStopLineCm = 500.0f;
+
+	/** 几何兜底锚点：编辑器中最终吸附后的世界坐标与朝向 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LevelAuthoring", meta = (DisplayName = "烘焙世界坐标"))
+	FVector AuthoredWorldLocation = FVector::ZeroVector;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LevelAuthoring", meta = (DisplayName = "烘焙世界朝向"))
+	FRotator AuthoredWorldRotation = FRotator::ZeroRotator;
+
+	/** 确定性固定车漆色阶 [0.05..0.95]（编辑器、游戏编辑态与运行态三端一致） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LevelAuthoring", meta = (DisplayName = "固定车漆色阶", ClampMin = "0.05", ClampMax = "0.95"))
+	float PaintRandomFraction = 0.5f;
+
+	/** 车辆行为角色覆盖 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LevelAuthoring", meta = (DisplayName = "车辆行为角色"))
+	ETrafficVehicleRole VehicleRoleOverride = ETrafficVehicleRole::StandardCommuter;
+
+	/** 可多选叠加的个性标签位掩码（爱加塞 / 实习车 / 龟速慢车 / 抢黄灯 / 紧急优先） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LevelAuthoring", meta = (DisplayName = "车辆个性标签", Bitmask, BitmaskEnum = "/Script/TrafficSIm.ETrafficVehicleBehaviorTags"))
+	int32 BehaviorTagFlags = 0;
+
+	/** 策划备注 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LevelAuthoring", meta = (DisplayName = "策划备注"))
+	FString AuthorNote;
 };
 
 /**
@@ -295,6 +566,18 @@ struct TRAFFICSIM_API FTrafficDemandSchedule
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|OD", meta = (DisplayName = "OD发车波次列表"))
 	TArray<FTrafficODWaveEntry> Waves;
+
+	/** 由关卡摆车编辑器自动烘焙生成的显式手动摆车列表（优先作为 t=0 精准初始路面车阵） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LevelAuthoring", meta = (DisplayName = "编辑器显式摆车列表"))
+	TArray<FTrafficPlacedVehicleSpec> ExplicitPlacedVehicles;
+
+	/** 当 ExplicitPlacedVehicles 非空时，优先使用手动摆放的精确路面车阵 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LevelAuthoring", meta = (DisplayName = "优先使用显式摆车车阵"))
+	bool bPreferExplicitPlacedVehicles = true;
+
+	/** 使用显式摆车车阵时，是否同时叠加 Waves 中的定时波次车（默认关闭以免干扰手摆关卡节奏） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|LevelAuthoring", meta = (DisplayName = "显式摆车后叠加定时波次"))
+	bool bIncludeWavesAfterExplicitVehicles = false;
 };
 
 /**

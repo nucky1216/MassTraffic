@@ -2,9 +2,11 @@
 
 #include "Misc/AutomationTest.h"
 #include "RoadNetworkRebuilder.h"
+#include "TrafficLevelVehicleLayoutAsset.h"
 #include "TrafficODRoutingTable.h"
 #include "TrafficScheduledDispatchRuntime.h"
 #include "TrafficStagingDockActor.h"
+#include "ZoneGraphQuery.h"
 #include "ZoneGraphTypes.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -714,6 +716,273 @@ bool FTrafficStagingLockedLaneDetourAndPaintTest::RunTest(const FString& Paramet
 	TestFalse(TEXT("纯社会车偏航不触发硬事故阻断"), Telemetry.HasAnyIncident());
 	Telemetry.bHeroDetouredWrongExit = true;
 	TestTrue(TEXT("主角偏航误入非公司出口必须触发失败事故标记"), Telemetry.HasAnyIncident());
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTrafficStagingExplicitPlacedVehiclesAndSeamRemapTest,
+	"TrafficSim.Staging.ExplicitPlacedVehiclesAndShortCodeAndSeamRemap",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FTrafficStagingExplicitPlacedVehiclesAndSeamRemapTest::RunTest(const FString& Parameters)
+{
+	using namespace TrafficStagingTestHelpers;
+
+	// 1. 验证默认终点短代号唯一分配 [A/B/C/D] 与显式摆车精确落位（不依赖旧 LaneIndex）
+	TArray<FZoneShapeSnapshot> Snapshots;
+	TArray<FTrafficGateDefinition> AutoGates;
+	BuildSingleCross(Snapshots, AutoGates, FSlotInfor::AllTurnMask);
+	// 清空手填 Gates 让 Rebuild 走 AutoDiscoverDefaultGates 自动分配 ShortCode
+	FZoneGraphStorage Storage;
+	FString Error;
+	if (!TestTrue(TEXT("构建十字路网"), FRoadNetworkRebuilder::TryRebuild(Snapshots, Storage, Error)))
+	{
+		return false;
+	}
+
+	TArray<FTrafficGateDefinition> DiscoveredGates;
+	FTrafficODRoutingTable::AutoDiscoverDefaultGates(Storage, Snapshots, DiscoveredGates);
+	TestEqual(TEXT("应自动发现 4 个外围终点"), DiscoveredGates.Num(), 4);
+	TSet<FString> UniqueShortCodes;
+	for (const FTrafficGateDefinition& G : DiscoveredGates)
+	{
+		TestFalse(TEXT("每个自动发现的终点必须拥有非空短代号"), G.ShortCode.IsEmpty());
+		UniqueShortCodes.Add(G.ShortCode);
+	}
+	TestEqual(TEXT("4 个终点的短代号必须互不重复"), UniqueShortCodes.Num(), 4);
+
+	FTrafficODRoutingTable Routing;
+	if (!TestTrue(TEXT("构建路由表"), Routing.Rebuild(Storage, DiscoveredGates, Snapshots, FZoneGraphTag::None, nullptr, &Error)))
+	{
+		return false;
+	}
+
+	// 构造 3 辆编辑器显式摆车：2 辆在东口第1进口道，外加 1 辆直接摆放在西口出口车道上的带标签社会车
+	UTrafficLevelVehicleLayoutAsset* LayoutA = NewObject<UTrafficLevelVehicleLayoutAsset>();
+	LayoutA->BlockOriginTransform = FTransform::Identity;
+	LayoutA->Gates = DiscoveredGates;
+
+	const int32 ExitLaneTestFlags =
+		static_cast<int32>(ETrafficVehicleBehaviorTags::AggressiveCutter)
+		| static_cast<int32>(ETrafficVehicleBehaviorTags::NoviceDriver);
+
+	FTrafficPlacedVehicleSpec BusSpec;
+	BusSpec.PlacementGuid = FGuid::NewGuid();
+	BusSpec.VehicleTypeIndex = 1;
+	BusSpec.OriginGateId = TEXT("East");
+	BusSpec.TargetGateId = TEXT("West");
+	BusSpec.LockedLaneColumnIndex = 0;
+	BusSpec.DistBackFromStopLineCm = 700.0f;
+	BusSpec.PaintRandomFraction = 0.81f;
+	BusSpec.BehaviorTagFlags = static_cast<int32>(ETrafficVehicleBehaviorTags::SlowVehicle);
+	LayoutA->ExplicitPlacedVehicles.Add(BusSpec);
+
+	FTrafficPlacedVehicleSpec HeroSpec;
+	HeroSpec.PlacementGuid = FGuid::NewGuid();
+	HeroSpec.bIsPlayerHeroVehicle = true;
+	HeroSpec.VehicleTypeIndex = 0;
+	HeroSpec.OriginGateId = TEXT("East");
+	HeroSpec.TargetGateId = TEXT("West");
+	HeroSpec.LockedLaneColumnIndex = 0;
+	HeroSpec.DistBackFromStopLineCm = 2200.0f;
+	HeroSpec.PaintRandomFraction = 0.19f;
+	LayoutA->ExplicitPlacedVehicles.Add(HeroSpec);
+
+	// 取出西口真实出口车道中心位置，摆放 1 辆出口道车辆（验证不跨护栏吸附、编辑态可见、运行态带标签起步）
+	const int32 WestGateIdx = Routing.FindGateIndexById(TEXT("West"));
+	const FTrafficResolvedGateBinding* WestBinding = Routing.GetResolvedGate(WestGateIdx);
+	TestTrue(TEXT("西口应存在出口车道"), WestBinding != nullptr && !WestBinding->ExitLaneIndices.IsEmpty());
+	FZoneGraphLaneLocation WestExitMidLoc;
+	const int32 WestExitLaneIdx = WestBinding ? WestBinding->ExitLaneIndices[0] : INDEX_NONE;
+	float WestExitLaneLen = 0.0f;
+	UE::ZoneGraph::Query::GetLaneLength(Storage, static_cast<uint32>(WestExitLaneIdx), WestExitLaneLen);
+	UE::ZoneGraph::Query::CalculateLocationAlongLane(Storage, static_cast<uint32>(WestExitLaneIdx), WestExitLaneLen * 0.5f, WestExitMidLoc);
+
+	FTrafficPlacedVehicleSpec ExitLaneCarSpec;
+	ExitLaneCarSpec.PlacementGuid = FGuid::NewGuid();
+	ExitLaneCarSpec.VehicleTypeIndex = 0;
+	ExitLaneCarSpec.OriginGateId = NAME_None;
+	ExitLaneCarSpec.TargetGateId = TEXT("West");
+	ExitLaneCarSpec.LockedLaneColumnIndex = INDEX_NONE;
+	ExitLaneCarSpec.AuthoredWorldLocation = WestExitMidLoc.Position;
+	ExitLaneCarSpec.AuthoredWorldRotation = WestExitMidLoc.Tangent.Rotation();
+	ExitLaneCarSpec.PaintRandomFraction = 0.63f;
+	ExitLaneCarSpec.BehaviorTagFlags = ExitLaneTestFlags;
+	LayoutA->ExplicitPlacedVehicles.Add(ExitLaneCarSpec);
+
+	FTrafficDemandSchedule Schedule;
+	LayoutA->BuildDemandSchedule(Schedule);
+	TestEqual(TEXT("BuildDemandSchedule 应导出 3 辆显式摆车"), Schedule.ExplicitPlacedVehicles.Num(), 3);
+
+	FTrafficScheduledDispatchRuntime Runtime;
+	if (!TestTrue(TEXT("显式摆车运行时构建成功"),
+		Runtime.BuildFromSchedule(Schedule, Routing, TArray<float>{ 0.5f, 0.5f }, Error, &Storage,
+			[](int32 TypeIdx) { return TypeIdx == 1 ? 1134.0f : 480.0f; })))
+	{
+		return false;
+	}
+
+	const int32 EastIdx = Routing.FindGateIndexById(TEXT("East"));
+	FTrafficGateDispatchQueueSnapshot EastSnap;
+	TestTrue(TEXT("获取东口快照"), Runtime.BuildGateSnapshot(EastIdx, Routing, DefaultDisplayMeta, 12, EastSnap));
+	TestEqual(TEXT("东口路面显式预置车数应严格为 2"), EastSnap.PreplacedOnRoadCount, 2);
+	TestFalse(TEXT("东口快照应携带非空短代号 ShortCode"), EastSnap.ShortCode.IsEmpty());
+
+	// 验证 BuildAllActiveGateSnapshots 包含出口道车辆的独立预览组（GateIndex == INDEX_NONE）
+	TArray<FTrafficGateDispatchQueueSnapshot> AllSnaps;
+	Runtime.BuildAllActiveGateSnapshots(Routing, DefaultDisplayMeta, 12, AllSnaps);
+	bool bFoundExitPreviewGroup = false;
+	for (const FTrafficGateDispatchQueueSnapshot& Snap : AllSnaps)
+	{
+		if (Snap.GateIndex == INDEX_NONE && Snap.PreplacedOnRoadCount == 1 && Snap.UpcomingVehicles.Num() == 1)
+		{
+			TestEqual(TEXT("出口道预览车辆应完整透传个性标签位掩码"), Snap.UpcomingVehicles[0].BehaviorTagFlags, ExitLaneTestFlags);
+			bFoundExitPreviewGroup = true;
+		}
+	}
+	TestTrue(TEXT("BuildAllActiveGateSnapshots 应包含出口道预置车预览组以保证游戏编辑态可见"), bFoundExitPreviewGroup);
+
+	TArray<FTrafficDispatchSpawnOrder> PreplacedOrders;
+	Runtime.ConsumePreplacedVehiclesForRunStart(Routing, PreplacedOrders);
+	TestEqual(TEXT("t=0 消费车数应严格为 3（含出口道车辆）"), PreplacedOrders.Num(), 3);
+	bool bMatchedBusPaint = false;
+	bool bMatchedHeroPaint = false;
+	bool bMatchedExitCar = false;
+	for (const FTrafficDispatchSpawnOrder& Order : PreplacedOrders)
+	{
+		if (Order.VehicleTypeIndex == 1 && FMath::IsNearlyEqual(Order.PaintRandomFraction, 0.81f, 1e-3f))
+		{
+			bMatchedBusPaint = true;
+			TestEqual(TEXT("大巴应透传龟速慢车标签"), Order.BehaviorTagFlags, static_cast<int32>(ETrafficVehicleBehaviorTags::SlowVehicle));
+		}
+		if (Order.bIsPlayerHeroVehicle && FMath::IsNearlyEqual(Order.PaintRandomFraction, 0.19f, 1e-3f))
+		{
+			bMatchedHeroPaint = true;
+		}
+		if (Order.OriginGateIndex == INDEX_NONE && FMath::IsNearlyEqual(Order.PaintRandomFraction, 0.63f, 1e-3f))
+		{
+			TestEqual(TEXT("出口道摆车必须留在西口出口车道（绝不跨护栏误吸进入口道）"),
+				Routing.GetExitGateIndexForLane(Order.SpawnLaneIndex), WestGateIdx);
+			TestEqual(TEXT("出口道摆车必须透传爱加塞+实习车标签"), Order.BehaviorTagFlags, ExitLaneTestFlags);
+			bMatchedExitCar = true;
+		}
+	}
+	TestTrue(TEXT("显式摆放大巴必须精确保留编辑器锁定车漆 0.81"), bMatchedBusPaint);
+	TestTrue(TEXT("显式摆放主角必须精确保留编辑器锁定车漆 0.19"), bMatchedHeroPaint);
+	TestTrue(TEXT("显式摆放出口道社会车必须在 t=0 留在原出口道并透传标签"), bMatchedExitCar);
+
+	// 2. 验证组合关 A+B 拼接：盒体平移 + 前缀 + 接缝目的地重映射（A_West 拼通吸收后自动映射到 B_West）
+	FTrafficDemandSchedule CombinedSchedule;
+	TMap<FName, FName> SeamRemap;
+	SeamRemap.Add(TEXT("A_West"), TEXT("B_West")); // 模拟 A_West 变为内部接缝并顺延到 B_West
+	LayoutA->BuildDemandScheduleTransformed(
+		CombinedSchedule,
+		FTransform(FRotator::ZeroRotator, FVector(12000.0, 0.0, 0.0)),
+		TEXT("A_"),
+		&SeamRemap);
+
+	TestEqual(TEXT("被接缝吸收的 A_West 不应再作为外围终点保留（4-1=3）"), CombinedSchedule.Gates.Num(), 3);
+	TestEqual(TEXT("平移后显式车辆应全部保留并重映射目的地至 B_West"), CombinedSchedule.ExplicitPlacedVehicles.Num(), 3);
+	for (const FTrafficPlacedVehicleSpec& CombinedSpec : CombinedSchedule.ExplicitPlacedVehicles)
+	{
+		TestEqual(TEXT("原目标 A_West 应被自动重映射为 B_West"), CombinedSpec.TargetGateId, FName(TEXT("B_West")));
+	}
+
+	// 3. 验证方案 A（分口流控确定性权重抽样 + 拼关接缝目标权重重映射）与方案 B（显式摆车后叠加带个性标签的定时增援波次）
+	{
+		FRandomStream TestStream(2035);
+		const TArray<int32> CandIds = { 10, 20, 30 };
+		const TArray<float> CandWeights = { 0.0f, 1.0f, 9.0f };
+		int32 Hit10 = 0, Hit20 = 0, Hit30 = 0;
+		for (int32 Sample = 0; Sample < 200; ++Sample)
+		{
+			const int32 Picked = TrafficSupplementFlowUtil::PickWeightedIndexDeterministic(CandIds, CandWeights, TestStream);
+			if (Picked == 10) { ++Hit10; }
+			else if (Picked == 20) { ++Hit20; }
+			else if (Picked == 30) { ++Hit30; }
+		}
+		TestEqual(TEXT("权重为 0 的候选目标绝对不应被抽中"), Hit10, 0);
+		TestTrue(TEXT("权重 9 的候选命中次数应显著大于权重 1"), Hit30 > Hit20 * 3);
+
+		// 为 LayoutA 东口设置分口流控（1.6s 间隔 + 指向 West 权重 70）+ 1 条带紧急标签的定时增援波次
+		for (FTrafficGateDefinition& G : LayoutA->Gates)
+		{
+			if (G.GateId == TEXT("East"))
+			{
+				G.SupplementFlow.bEnableSupplementSpawn = true;
+				G.SupplementFlow.SpawnIntervalOverrideSeconds = 1.6f;
+				G.SupplementFlow.TargetGateWeights.Add(TEXT("West"), 70.0f);
+				G.SupplementFlow.TargetGateWeights.Add(TEXT("North"), 30.0f);
+			}
+		}
+		FTrafficODWaveEntry EmerWave;
+		EmerWave.OriginGateId = TEXT("East");
+		EmerWave.TargetGateId = TEXT("West");
+		EmerWave.VehicleTypeIndex = 1;
+		EmerWave.VehicleCount = 2;
+		EmerWave.StartTimeSeconds = 8.0f;
+		EmerWave.IntervalSeconds = 2.0f;
+		EmerWave.BehaviorTagFlags = static_cast<int32>(ETrafficVehicleBehaviorTags::EmergencyPriority);
+		LayoutA->AdditionalWaves.Add(EmerWave);
+
+		// 额外在「未手摆任何车的西口」加 1 条定时波次，验证显式摆车模式下西口 t=0 路面严格保持 0 辆（严禁偷铺路面！）
+		FTrafficODWaveEntry WestOnlyWave;
+		WestOnlyWave.OriginGateId = TEXT("West");
+		WestOnlyWave.TargetGateId = TEXT("East");
+		WestOnlyWave.VehicleTypeIndex = 0;
+		WestOnlyWave.VehicleCount = 4;
+		WestOnlyWave.StartTimeSeconds = 5.0f;
+		WestOnlyWave.IntervalSeconds = 2.0f;
+		LayoutA->AdditionalWaves.Add(WestOnlyWave);
+
+		FTrafficDemandSchedule WaveSchedule;
+		LayoutA->BuildDemandSchedule(WaveSchedule);
+		TestTrue(TEXT("存在 AdditionalWaves 时应自动启用 bIncludeWavesAfterExplicitVehicles"), WaveSchedule.bIncludeWavesAfterExplicitVehicles);
+
+		FTrafficODRoutingTable FlowRouting;
+		TestTrue(TEXT("含分口流控的路由表重建成功"), FlowRouting.Rebuild(Storage, WaveSchedule.Gates, Snapshots, FZoneGraphTag::None, nullptr, &Error));
+		const FTrafficResolvedGateBinding* EastFlowBinding = FlowRouting.GetResolvedGate(FlowRouting.FindGateIndexById(TEXT("East")));
+		TestTrue(TEXT("东口应透传分口间隔 1.6s"), EastFlowBinding && FMath::IsNearlyEqual(EastFlowBinding->SupplementFlow.SpawnIntervalOverrideSeconds, 1.6f, 1e-3f));
+
+		TArray<FTrafficScheduledVehicle> ExpandedWithWaves;
+		TestTrue(TEXT("显式摆车 + 定时波次合并展开成功"),
+			FTrafficODRoutingTable::ExpandDemandSchedule(WaveSchedule, FlowRouting, TArray<float>{ 0.5f, 0.5f }, ExpandedWithWaves, Error));
+		TestEqual(TEXT("3 辆路面显式车 + 2 辆东口波次 + 4 辆西口波次应共展开 9 辆"), ExpandedWithWaves.Num(), 9);
+		int32 EmerWaveCarCount = 0;
+		for (const FTrafficScheduledVehicle& S : ExpandedWithWaves)
+		{
+			if (S.WaveIndex == 0 && S.BehaviorTagFlags == EmerWave.BehaviorTagFlags && S.ScheduledSpawnTime >= 8.0f - KINDA_SMALL_NUMBER)
+			{
+				++EmerWaveCarCount;
+			}
+		}
+		TestEqual(TEXT("2 辆增援波次车均应完整透传紧急优先标签与起始时刻"), EmerWaveCarCount, 2);
+
+		// 验证关键回归：西口没有手动摆车，即使西口挂了 4 辆定时波次，t=0 路面预置车数必须严格为 0
+		FTrafficScheduledDispatchRuntime WaveRuntime;
+		TestTrue(TEXT("含未摆车入口定时波次的运行时构建成功"),
+			WaveRuntime.BuildFromSchedule(WaveSchedule, FlowRouting, TArray<float>{ 0.5f, 0.5f }, Error, &Storage,
+				[](int32 TypeIdx) { return TypeIdx == 1 ? 1134.0f : 480.0f; }));
+		FTrafficGateDispatchQueueSnapshot WestWaveSnap;
+		TestTrue(TEXT("获取西口快照"), WaveRuntime.BuildGateSnapshot(FlowRouting.FindGateIndexById(TEXT("West")), FlowRouting, DefaultDisplayMeta, 12, WestWaveSnap));
+		TestEqual(TEXT("未手动摆车的西口 t=0 路面预置车数必须严格为 0（严禁将定时波次提前铺满西口路面）"), WestWaveSnap.PreplacedOnRoadCount, 0);
+		TestEqual(TEXT("西口剩余待发定时波次车数应保持为 4"), WestWaveSnap.RemainingCount, 4);
+
+		// 验证组合关接缝重映射同步更新分口 TargetGateWeights（A_West -> B_West）
+		FTrafficDemandSchedule CombinedFlowSched;
+		LayoutA->BuildDemandScheduleTransformed(
+			CombinedFlowSched, FTransform::Identity, TEXT("A_"), &SeamRemap);
+		bool bFoundRemappedWeight = false;
+		for (const FTrafficGateDefinition& CG : CombinedFlowSched.Gates)
+		{
+			if (CG.GateId == TEXT("A_East"))
+			{
+				const float* BWestW = CG.SupplementFlow.TargetGateWeights.Find(TEXT("B_West"));
+				bFoundRemappedWeight = (BWestW && FMath::IsNearlyEqual(*BWestW, 70.0f, 1e-2f));
+			}
+		}
+		TestTrue(TEXT("组合关拼接时分口目标权重中的 A_West 必须自动重映射为 B_West"), bFoundRemappedWeight);
+	}
 
 	return true;
 }

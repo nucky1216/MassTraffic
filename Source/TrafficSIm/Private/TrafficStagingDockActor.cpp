@@ -494,6 +494,8 @@ void ATrafficStagingDockActor::ClearBuiltVisuals()
 	BuiltDocks.Reset();
 	GateIndexToBuiltDockIndex.Reset();
 	CurrentHoveredSlot = FStagingSlotHitIdentity();
+	SelectedSlot = FStagingSlotHitIdentity();
+	bHasSelectedSlot = false;
 	bHasHeroSlotTransform = false;
 }
 
@@ -766,6 +768,23 @@ void ATrafficStagingDockActor::RebuildFromSnapshots(
 
 	bool bAnyAdvanceAnimNeeded = false;
 
+	// 汇总全图所有外围出入口的精确世界坐标（用于单车悬停/点击时，从该车精准画出 1 条指向其目标出口的弧线）
+	TMap<FName, FVector> GateAnchorLocationById;
+	for (const FTrafficGateDispatchQueueSnapshot& AnySnap : Snapshots)
+	{
+		if (AnySnap.GateId != NAME_None && !AnySnap.AnchorLocation.IsNearlyZero())
+		{
+			GateAnchorLocationById.Add(AnySnap.GateId, AnySnap.AnchorLocation);
+		}
+		for (const FTrafficGateTargetDemandSummary& TargetSum : AnySnap.TargetSummaries)
+		{
+			if (TargetSum.TargetGateId != NAME_None && !TargetSum.TargetAnchorLocation.IsNearlyZero())
+			{
+				GateAnchorLocationById.Add(TargetSum.TargetGateId, TargetSum.TargetAnchorLocation);
+			}
+		}
+	}
+
 	for (const FTrafficGateDispatchQueueSnapshot& Snap : Snapshots)
 	{
 		if (Snap.TotalScheduledCount <= 0)
@@ -798,6 +817,10 @@ void ATrafficStagingDockActor::RebuildFromSnapshots(
 			float PaintRandomFraction = 0.5f;
 			EPreplacedVehicleRouteStatus RouteStatus = EPreplacedVehicleRouteStatus::OnRoute;
 			FTransform ExplicitWorldTransform = FTransform::Identity;
+			FName TargetGateId = NAME_None;
+			FVector TargetAnchorLocation = FVector::ZeroVector;
+			FLinearColor TargetAccentColor = FLinearColor::White;
+			bool bHasTargetAnchor = false;
 			FText TitleText;
 			FText TooltipText;
 			TArray<FLinearColor> TargetDotColors;
@@ -805,7 +828,8 @@ void ATrafficStagingDockActor::RebuildFromSnapshots(
 		TArray<FSlotBuildItem> RoadPreplacedItems;
 		TArray<FSlotBuildItem> DockQueueItems;
 
-		auto MakeQueueItemFromUpcoming = [](const FTrafficUpcomingVehicleEntry& Up, const bool bPlaceOnRoad) -> FSlotBuildItem
+		const bool bIsInternalOrExitRoadSnap = (Snap.GateIndex == INDEX_NONE);
+		auto MakeQueueItemFromUpcoming = [bIsInternalOrExitRoadSnap, &GateAnchorLocationById](const FTrafficUpcomingVehicleEntry& Up, const bool bPlaceOnRoad) -> FSlotBuildItem
 		{
 			FSlotBuildItem Item;
 			Item.VehicleTypeIndex = Up.VehicleTypeIndex;
@@ -815,33 +839,64 @@ void ATrafficStagingDockActor::RebuildFromSnapshots(
 			Item.AssignedColumnIndex = Up.AssignedEntryColumnIndex;
 			Item.PaintRandomFraction = Up.PaintRandomFraction;
 			Item.RouteStatus = Up.PreplacedRouteStatus;
+			Item.TargetGateId = Up.TargetGateId;
+			Item.TargetAccentColor = Up.TargetAccentColor;
+			if (const FVector* FoundTargetAnchor = GateAnchorLocationById.Find(Up.TargetGateId))
+			{
+				Item.TargetAnchorLocation = *FoundTargetAnchor;
+				Item.bHasTargetAnchor = true;
+			}
 			if (bPlaceOnRoad)
 			{
 				Item.ExplicitWorldTransform = FTransform(Up.PreplacedWorldRotation, Up.PreplacedWorldLocation, FVector::OneVector);
 			}
-			Item.TitleText = Up.bIsPlayerHeroVehicle
-				? FText::Format(NSLOCTEXT("TrafficSim", "QueueHeroTitleFmt", "★ {0} (第{1}道队尾)"),
-					Up.VehicleDisplayName, FText::AsNumber(Up.AssignedEntryColumnIndex + 1))
-				: FText::Format(NSLOCTEXT("TrafficSim", "QueueVehTitleFmt", "{0} (第{1}道)"),
-					Up.VehicleDisplayName, FText::AsNumber(Up.AssignedEntryColumnIndex + 1));
+
+			const FString TagShort = TrafficVehicleTagUtil::FormatBehaviorTagsShort(Up.BehaviorTagFlags);
+			const FText TagSuffix = TagShort.IsEmpty()
+				? FText::GetEmpty()
+				: FText::FromString(FString::Printf(TEXT(" [%s]"), *TagShort));
+
+			if (bIsInternalOrExitRoadSnap)
+			{
+				Item.TitleText = Up.bIsPlayerHeroVehicle
+					? FText::Format(NSLOCTEXT("TrafficSim", "QueueHeroInternalTitleFmt", "★ {0}{1}"), Up.VehicleDisplayName, TagSuffix)
+					: FText::Format(NSLOCTEXT("TrafficSim", "QueueVehInternalTitleFmt", "{0}{1}"), Up.VehicleDisplayName, TagSuffix);
+			}
+			else
+			{
+				Item.TitleText = Up.bIsPlayerHeroVehicle
+					? FText::Format(NSLOCTEXT("TrafficSim", "QueueHeroTitleFmt", "★ {0}{1} (第{2}道队尾)"),
+						Up.VehicleDisplayName, TagSuffix, FText::AsNumber(Up.AssignedEntryColumnIndex + 1))
+					: FText::Format(NSLOCTEXT("TrafficSim", "QueueVehTitleFmt", "{0}{1} (第{2}道)"),
+						Up.VehicleDisplayName, TagSuffix, FText::AsNumber(Up.AssignedEntryColumnIndex + 1));
+			}
 
 			if (bPlaceOnRoad && Up.PreplacedRouteStatus != EPreplacedVehicleRouteStatus::OnRoute && !Up.PreplacedRouteHintText.IsEmpty())
 			{
 				Item.TooltipText = Up.PreplacedRouteHintText;
 			}
+			else if (bPlaceOnRoad && bIsInternalOrExitRoadSnap)
+			{
+				Item.TooltipText = FText::Format(
+					NSLOCTEXT("TrafficSim", "RoadPreplacedExitTipFmt", "停放在出口/内部路段 · 目标：{0}{1}"),
+					Up.TargetGateDisplayName,
+					TagSuffix);
+			}
 			else if (bPlaceOnRoad)
 			{
 				Item.TooltipText = FText::Format(
-					NSLOCTEXT("TrafficSim", "RoadPreplacedTipFmt", "停放在第{0}进口道 · 目标：{1} · 按当前划定车道行驶"),
+					NSLOCTEXT("TrafficSim", "RoadPreplacedTipFmt", "停放在第{0}进口道 · 目标：{1}{2} · 按当前划定车道行驶"),
 					FText::AsNumber(Up.AssignedEntryColumnIndex + 1),
-					Up.TargetGateDisplayName);
+					Up.TargetGateDisplayName,
+					TagSuffix);
 			}
 			else
 			{
 				Item.TooltipText = FText::Format(
-					NSLOCTEXT("TrafficSim", "QueueTipFmt", "将在第{0}进口道发车 · 前往：{1} · {2}s 后出发{3}"),
+					NSLOCTEXT("TrafficSim", "QueueTipFmt", "将在第{0}进口道发车 · 前往：{1}{2} · {3}s 后出发{4}"),
 					FText::AsNumber(Up.AssignedEntryColumnIndex + 1),
 					Up.TargetGateDisplayName,
+					TagSuffix,
 					FText::AsNumber(FMath::CeilToInt(Up.SecondsUntilSpawn)),
 					Up.bDelayedByCongestion ? NSLOCTEXT("TrafficSim", "QueueBlockedSuffix", "（入口拥堵顺延）") : FText::GetEmpty());
 			}
@@ -1067,6 +1122,10 @@ void ATrafficStagingDockActor::RebuildFromSnapshots(
 		{
 			FBuiltVehicleVisualSlot VisualSlot;
 			VisualSlot.VehicleTypeIndex = Item.VehicleTypeIndex;
+			VisualSlot.TargetGateId = Item.TargetGateId;
+			VisualSlot.TargetAnchorLocation = Item.TargetAnchorLocation;
+			VisualSlot.TargetAccentColor = Item.TargetAccentColor;
+			VisualSlot.bHasTargetAnchor = Item.bHasTargetAnchor;
 			VisualSlot.TargetWorldTransform = TargetWorldTM;
 			VisualSlot.PrevWorldTransform = TargetWorldTM;
 
@@ -1183,28 +1242,31 @@ void ATrafficStagingDockActor::RebuildFromSnapshots(
 			HeroSlotWorldTransform = TailAnchorLocal * BaseTransform;
 		}
 
-		// 3. 屏幕空间入口路牌角标（无悬空台时紧贴街区边缘外侧高处，与车顶主角标牌错开不压字）
-		UWidgetComponent* BadgeComp = NewObject<UWidgetComponent>(this);
-		BadgeComp->SetupAttachment(DockRoot);
-		BadgeComp->SetWidgetSpace(EWidgetSpace::Screen);
-		BadgeComp->SetDrawAtDesiredSize(true);
-		BadgeComp->SetPivot(FVector2D(0.5f, 1.0f));
-		BadgeComp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-		BadgeComp->SetGenerateOverlapEvents(false);
-		BadgeComp->SetWidgetClass(BadgeClass);
-		const float BadgeOutwardCm = bShowExteriorPlatform
-			? FMath::Max(320.0f, DockGapCm + DockDepthCm + 80.0f)
-			: 240.0f;
-		const FTransform BadgeLocal(FQuat::Identity, FVector(-BadgeOutwardCm, 0.0, 380.0));
-		BadgeComp->SetWorldLocation((BadgeLocal * BaseTransform).GetLocation());
-		BadgeComp->RegisterComponent();
-		BadgeComp->InitWidget();
-		if (UTrafficStagingGateBadgeWidget* BadgeWidget = Cast<UTrafficStagingGateBadgeWidget>(BadgeComp->GetUserWidgetObject()))
+		// 3. 屏幕空间入口路牌角标（无悬空台时紧贴街区边缘外侧高处，与车顶主角标牌错开不压字；出口/内部路段合成组不生成路牌）
+		if (!bIsInternalOrExitRoadSnap)
 		{
-			BadgeWidget->UpdateGateSummary(Snap, bHeroOutOfWindow);
+			UWidgetComponent* BadgeComp = NewObject<UWidgetComponent>(this);
+			BadgeComp->SetupAttachment(DockRoot);
+			BadgeComp->SetWidgetSpace(EWidgetSpace::Screen);
+			BadgeComp->SetDrawAtDesiredSize(true);
+			BadgeComp->SetPivot(FVector2D(0.5f, 1.0f));
+			BadgeComp->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+			BadgeComp->SetGenerateOverlapEvents(false);
+			BadgeComp->SetWidgetClass(BadgeClass);
+			const float BadgeOutwardCm = bShowExteriorPlatform
+				? FMath::Max(320.0f, DockGapCm + DockDepthCm + 80.0f)
+				: 240.0f;
+			const FTransform BadgeLocal(FQuat::Identity, FVector(-BadgeOutwardCm, 0.0, 380.0));
+			BadgeComp->SetWorldLocation((BadgeLocal * BaseTransform).GetLocation());
+			BadgeComp->RegisterComponent();
+			BadgeComp->InitWidget();
+			if (UTrafficStagingGateBadgeWidget* BadgeWidget = Cast<UTrafficStagingGateBadgeWidget>(BadgeComp->GetUserWidgetObject()))
+			{
+				BadgeWidget->UpdateGateSummary(Snap, bHeroOutOfWindow);
+			}
+			ActiveBadgeWidgets.Add(BadgeComp);
+			Record.BadgeWidgetComp = BadgeComp;
 		}
-		ActiveBadgeWidgets.Add(BadgeComp);
-		Record.BadgeWidgetComp = BadgeComp;
 
 		const int32 NewDockIdx = BuiltDocks.Add(MoveTemp(Record));
 		GateIndexToBuiltDockIndex.Add(Snap.GateIndex, NewDockIdx);
@@ -1265,62 +1327,108 @@ void ATrafficStagingDockActor::RedrawODFlowRibbons()
 		return;
 	}
 	ODFlowLineBatcher->Flush();
-	if (!bShowODFlowRibbons)
+
+	constexpr int32 ArcSegments = 18;
+
+	auto DrawSingleArc = [this](const FVector& StartPos, const FVector& EndPos, const FLinearColor& Color, const float Thickness, const float PeakHeightCm, const bool bDrawHeroGoldCompanion)
 	{
-		return;
+		if (StartPos.Equals(EndPos, 50.0))
+		{
+			return;
+		}
+		const FVector MidControl = (StartPos + EndPos) * 0.5f + FVector(0.0, 0.0, PeakHeightCm);
+		FVector PrevPt = StartPos;
+		for (int32 s = 1; s <= ArcSegments; ++s)
+		{
+			const float T = static_cast<float>(s) / static_cast<float>(ArcSegments);
+			const float InvT = 1.0f - T;
+			const FVector CurrPt = (InvT * InvT) * StartPos + (2.0f * InvT * T) * MidControl + (T * T) * EndPos;
+			ODFlowLineBatcher->DrawLine(PrevPt, CurrPt, Color, SDPG_World, Thickness, -1.0f);
+			if (bDrawHeroGoldCompanion)
+			{
+				ODFlowLineBatcher->DrawLine(
+					PrevPt + FVector(0.0, 0.0, 40.0),
+					CurrPt + FVector(0.0, 0.0, 40.0),
+					FLinearColor(0.96f, 0.65f, 0.14f, 1.0f),
+					SDPG_World,
+					5.5f,
+					-1.0f);
+			}
+			PrevPt = CurrPt;
+		}
+	};
+
+	auto FindBuiltSlot = [this](const FStagingSlotHitIdentity& Identity) -> const FBuiltVehicleVisualSlot*
+	{
+		if (Identity.SlotIndex == INDEX_NONE)
+		{
+			return nullptr;
+		}
+		if (const int32* DockIdx = GateIndexToBuiltDockIndex.Find(Identity.GateIndex))
+		{
+			const FBuiltGateDockRecord& Dock = BuiltDocks[*DockIdx];
+			if (Dock.VehicleSlots.IsValidIndex(Identity.SlotIndex))
+			{
+				return &Dock.VehicleSlots[Identity.SlotIndex];
+			}
+		}
+		return nullptr;
+	};
+
+	// 1. 若玩家手动按 O 键开启了全局 OD 总览流线，绘制各口汇总流向线
+	if (bShowODFlowRibbons)
+	{
+		constexpr float BaseHeightCm = 320.0f;
+		constexpr float PeakExtraHeightCm = 420.0f;
+		for (const FBuiltGateDockRecord& Dock : BuiltDocks)
+		{
+			if (Dock.GateIndex == INDEX_NONE)
+			{
+				continue;
+			}
+			if (ODFlowFocusGateIndex != INDEX_NONE && Dock.GateIndex != ODFlowFocusGateIndex)
+			{
+				continue;
+			}
+			const FVector StartPos = Dock.LastSnapshot.AnchorLocation + FVector(0.0, 0.0, BaseHeightCm);
+			for (const FTrafficGateTargetDemandSummary& Target : Dock.LastSnapshot.TargetSummaries)
+			{
+				if (Target.RemainingCount <= 0 && bSimulationRunning)
+				{
+					continue;
+				}
+				const FVector EndPos = Target.TargetAnchorLocation + FVector(0.0, 0.0, BaseHeightCm);
+				const float LineThickness = FMath::Clamp(4.0f + static_cast<float>(Target.TotalCount) * 0.45f, 4.0f, 16.0f);
+				const FLinearColor LineColor = Target.bReachableInCurrentDraft
+					? Target.AccentColor
+					: FLinearColor(0.92f, 0.26f, 0.30f, 1.0f);
+				DrawSingleArc(StartPos, EndPos, LineColor, LineThickness, PeakExtraHeightCm, Target.bContainsHeroTarget);
+			}
+		}
 	}
 
-	constexpr int32 ArcSegments = 16;
-	constexpr float BaseHeightCm = 320.0f;
-	constexpr float PeakExtraHeightCm = 420.0f;
-
-	for (const FBuiltGateDockRecord& Dock : BuiltDocks)
+	// 2. 单车精准去向弧线：悬停或点击某辆具体车时，仅从「该车自身车顶」拉出 1 条指向「该车目标出口」的弧线，
+	//    绝不把整口所有车的多条 OD 线汇聚画到主角车或红框端点上！
+	const FBuiltVehicleVisualSlot* FocusSlot = FindBuiltSlot(CurrentHoveredSlot);
+	if (!FocusSlot && bHasSelectedSlot)
 	{
-		if (ODFlowFocusGateIndex != INDEX_NONE && Dock.GateIndex != ODFlowFocusGateIndex)
-		{
-			continue;
-		}
-
-		const FVector StartPos = Dock.LastSnapshot.AnchorLocation + FVector(0.0, 0.0, BaseHeightCm);
-		for (const FTrafficGateTargetDemandSummary& Target : Dock.LastSnapshot.TargetSummaries)
-		{
-			if (Target.RemainingCount <= 0 && bSimulationRunning)
-			{
-				continue;
-			}
-			const FVector EndPos = Target.TargetAnchorLocation + FVector(0.0, 0.0, BaseHeightCm);
-			if (StartPos.Equals(EndPos, 50.0))
-			{
-				continue;
-			}
-
-			const FVector MidControl = (StartPos + EndPos) * 0.5f + FVector(0.0, 0.0, PeakExtraHeightCm);
-			const float LineThickness = FMath::Clamp(4.0f + static_cast<float>(Target.TotalCount) * 0.45f, 4.0f, 16.0f);
-			const FLinearColor LineColor = Target.bReachableInCurrentDraft
-				? Target.AccentColor
-				: FLinearColor(0.92f, 0.26f, 0.30f, 1.0f);
-
-			FVector PrevPt = StartPos;
-			for (int32 s = 1; s <= ArcSegments; ++s)
-			{
-				const float T = static_cast<float>(s) / static_cast<float>(ArcSegments);
-				const float InvT = 1.0f - T;
-				const FVector CurrPt = (InvT * InvT) * StartPos + (2.0f * InvT * T) * MidControl + (T * T) * EndPos;
-				ODFlowLineBatcher->DrawLine(PrevPt, CurrPt, LineColor, SDPG_World, LineThickness, -1.0f);
-				if (Target.bContainsHeroTarget)
-				{
-					// 主角路线额外叠加一条抬高 45cm 的暖琥珀金标线
-					ODFlowLineBatcher->DrawLine(
-						PrevPt + FVector(0.0, 0.0, 45.0),
-						CurrPt + FVector(0.0, 0.0, 45.0),
-						FLinearColor(0.96f, 0.65f, 0.14f, 1.0f),
-						SDPG_World,
-						6.0f,
-						-1.0f);
-				}
-				PrevPt = CurrPt;
-			}
-		}
+		FocusSlot = FindBuiltSlot(SelectedSlot);
+	}
+	if (FocusSlot && FocusSlot->bHasTargetAnchor)
+	{
+		const FVector CarStart = FocusSlot->TargetWorldTransform.GetLocation() + FVector(0.0, 0.0, 145.0);
+		const FVector TargetEnd = FocusSlot->TargetAnchorLocation + FVector(0.0, 0.0, 260.0);
+		const bool bIsWarn = (FocusSlot->HitIdentity.RouteStatus != EPreplacedVehicleRouteStatus::OnRoute);
+		const FLinearColor SingleColor = bIsWarn
+			? FLinearColor(0.96f, 0.32f, 0.16f, 1.0f)
+			: FocusSlot->TargetAccentColor;
+		DrawSingleArc(
+			CarStart,
+			TargetEnd,
+			SingleColor,
+			FocusSlot->HitIdentity.bIsHeroSlot ? 7.5f : 6.0f,
+			FocusSlot->HitIdentity.bIsHeroSlot ? 460.0f : 340.0f,
+			FocusSlot->HitIdentity.bIsHeroSlot);
 	}
 }
 
@@ -1457,7 +1565,7 @@ void ATrafficStagingDockActor::HandleManagedSimulationStateChanged(const bool bI
 void ATrafficStagingDockActor::HandleHitBoxBeginCursorOver(UPrimitiveComponent* TouchedComponent)
 {
 	const FStagingSlotHitIdentity* Identity = HitComponentToIdentity.Find(TouchedComponent);
-	if (!Identity || !Identity->IsValid())
+	if (!Identity || Identity->SlotIndex == INDEX_NONE)
 	{
 		return;
 	}
@@ -1475,14 +1583,15 @@ void ATrafficStagingDockActor::HandleHitBoxBeginCursorOver(UPrimitiveComponent* 
 		}
 	}
 
-	SetODFlowRibbonsVisible(true, Identity->GateIndex);
+	// 仅刷新当前悬停单车的 1 条去向弧线（绝不开启整口汇总流线误连到红框端点/主角车）
+	RedrawODFlowRibbons();
 	OnStagingSlotHoverChanged.Broadcast(true, *Identity);
 }
 
 void ATrafficStagingDockActor::HandleHitBoxEndCursorOver(UPrimitiveComponent* TouchedComponent)
 {
 	const FStagingSlotHitIdentity* Identity = HitComponentToIdentity.Find(TouchedComponent);
-	if (!Identity || !Identity->IsValid())
+	if (!Identity || Identity->SlotIndex == INDEX_NONE)
 	{
 		return;
 	}
@@ -1496,16 +1605,31 @@ void ATrafficStagingDockActor::HandleHitBoxEndCursorOver(UPrimitiveComponent* To
 		}
 	}
 
-	SetODFlowRibbonsVisible(false, INDEX_NONE);
-	OnStagingSlotHoverChanged.Broadcast(false, *Identity);
 	CurrentHoveredSlot = FStagingSlotHitIdentity();
+	RedrawODFlowRibbons();
+	OnStagingSlotHoverChanged.Broadcast(false, *Identity);
 }
 
 void ATrafficStagingDockActor::HandleHitBoxClicked(UPrimitiveComponent* TouchedComponent, const FKey ButtonPressed)
 {
 	const FStagingSlotHitIdentity* Identity = HitComponentToIdentity.Find(TouchedComponent);
-	if (Identity && Identity->IsValid())
+	if (!Identity || Identity->SlotIndex == INDEX_NONE)
 	{
-		OnStagingDockClicked.Broadcast(Identity->GateIndex);
+		return;
 	}
+
+	// 点击场景中任意一辆车：切换锁定显示「这一辆车自己的单条去向弧线」，绝不强行抢镜头拉向主角或发车口！
+	if (bHasSelectedSlot
+		&& SelectedSlot.GateIndex == Identity->GateIndex
+		&& SelectedSlot.SlotIndex == Identity->SlotIndex)
+	{
+		bHasSelectedSlot = false;
+		SelectedSlot = FStagingSlotHitIdentity();
+	}
+	else
+	{
+		bHasSelectedSlot = true;
+		SelectedSlot = *Identity;
+	}
+	RedrawODFlowRibbons();
 }

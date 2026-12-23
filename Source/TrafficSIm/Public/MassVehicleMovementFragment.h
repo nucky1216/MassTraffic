@@ -107,4 +107,6 @@ struct TRAFFICSIM_API FMassVehicleMovementFragment : public FMassFragment
     bool bForcedDetour = false;
     /** 确定性固定车漆色阶 [0.05..0.95]（提交至 PerInstanceCustomData[0] 低16位，保证编辑态与运行态零变色） */
     float PaintRandomFraction = 0.5f;
+    /** 车辆个性行为标签位掩码（ETrafficVehicleBehaviorTags：爱加塞/实习车/慢车/抢黄灯/紧急） */
+    int32 BehaviorTagFlags = 0;
 };

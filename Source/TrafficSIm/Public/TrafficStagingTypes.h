@@ -63,18 +63,6 @@ class UMaterialInterface;
 class UStaticMesh;
 class UTexture2D;
 
-/** 车辆面向发车台与读题系统的行为角色分类 */
-UENUM(BlueprintType)
-enum class ETrafficVehicleRole : uint8
-{
-	StandardCommuter   UMETA(DisplayName = "常规通勤车"),
-	PlayerHero         UMETA(DisplayName = "主角通勤车"),
-	SlowHeavyTruck     UMETA(DisplayName = "龟速重卡/慢车"),
-	AggressiveCutter   UMETA(DisplayName = "爱变道加塞车"),
-	YellowLightRunner  UMETA(DisplayName = "抢黄灯激进车"),
-	EmergencyAmbulance UMETA(DisplayName = "紧急救护车")
-};
-
 /** 3D 发车台展示布局模式 */
 UENUM(BlueprintType)
 enum class EStagingDockDisplayMode : uint8
@@ -249,6 +237,10 @@ struct TRAFFICSIM_API FTrafficUpcomingVehicleEntry
 	/** 偏航或断路时的面向玩家说明文案 */
 	UPROPERTY(BlueprintReadOnly, Category = "TrafficSim|Staging", meta = (DisplayName = "导航状态说明"))
 	FText PreplacedRouteHintText;
+
+	/** 可叠加的车辆个性标签位掩码（ETrafficVehicleBehaviorTags） */
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficSim|Staging", meta = (DisplayName = "行为个性标签"))
+	int32 BehaviorTagFlags = 0;
 };
 
 /** 编辑态归并阵容中的一组车型代表统计 */
@@ -330,6 +322,9 @@ struct TRAFFICSIM_API FTrafficGateDispatchQueueSnapshot
 
 	UPROPERTY(BlueprintReadOnly, Category = "TrafficSim|Staging", meta = (DisplayName = "出入口标识"))
 	FName GateId = NAME_None;
+
+	UPROPERTY(BlueprintReadOnly, Category = "TrafficSim|Staging", meta = (DisplayName = "终点标签代号"))
+	FString ShortCode;
 
 	UPROPERTY(BlueprintReadOnly, Category = "TrafficSim|Staging", meta = (DisplayName = "显示名称"))
 	FText DisplayName;

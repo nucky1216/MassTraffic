@@ -137,12 +137,14 @@ void FTrafficScheduledDispatchRuntime::Reset()
 {
 	CachedHeroSpec = FTrafficHeroVehicleSpec();
 	CachedDetourPenaltyPerVehicle = 50;
+	CachedExplicitPlacements.Reset();
 	AllScheduledVehicles.Reset();
 	PlannedLaneAssignments.Reset();
 	ScheduleDispatchedBits.Empty();
 	bHasLockedInitialPreplacement = false;
 	GateBuckets.Reset();
 	GateIndexToBucketIndex.Reset();
+	InternalExplicitScheduleIndices.Reset();
 	DraftReachabilityByGatePair.Reset();
 	ElapsedSimTime = 0.0f;
 	HeroScheduleIndex = INDEX_NONE;
@@ -160,30 +162,47 @@ bool FTrafficScheduledDispatchRuntime::BuildFromSchedule(
 	const TConstArrayView<float> VehicleTypeWeights,
 	FString& OutError,
 	const FZoneGraphStorage* OptionalStorage,
-	TFunctionRef<float(int32)> GetVehicleLengthCm)
+	TFunctionRef<float(int32)> GetVehicleLengthCm,
+	TFunctionRef<int32(const TSoftObjectPtr<UMassEntityConfigAsset>&, int32)> ResolveExplicitVehicleType)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(TrafficSim_BuildDispatchRuntime);
 	Reset();
 
 	TArray<FTrafficScheduledVehicle> Expanded;
-	if (!FTrafficODRoutingTable::ExpandDemandSchedule(Schedule, RoutingTable, VehicleTypeWeights, Expanded, OutError))
+	if (!FTrafficODRoutingTable::ExpandDemandSchedule(
+		Schedule, RoutingTable, VehicleTypeWeights, Expanded, OutError, ResolveExplicitVehicleType))
 	{
 		return false;
 	}
 
 	CachedHeroSpec = Schedule.HeroVehicle;
 	CachedDetourPenaltyPerVehicle = FMath::Max(0, Schedule.DetourPenaltyPerVehicle);
+	if (Schedule.bPreferExplicitPlacedVehicles && !Schedule.ExplicitPlacedVehicles.IsEmpty())
+	{
+		CachedExplicitPlacements = Schedule.ExplicitPlacedVehicles;
+	}
 	AllScheduledVehicles = MoveTemp(Expanded);
 	PlannedLaneAssignments.SetNum(AllScheduledVehicles.Num());
 	ScheduleDispatchedBits.Init(false, AllScheduledVehicles.Num());
 	bHasLockedInitialPreplacement = false;
 
-	// 按 OriginGateIndex 归入分口排班桶（保持 AllScheduledVehicles 的确定性时间序）
+	// 按 OriginGateIndex 归入分口排班桶（非入口内部路段显式摆车归入 InternalExplicitScheduleIndices）
 	const int32 NumGates = RoutingTable.GetGateCount();
 	GateBuckets.Reserve(NumGates);
 	for (int32 SchedIdx = 0; SchedIdx < AllScheduledVehicles.Num(); ++SchedIdx)
 	{
 		const FTrafficScheduledVehicle& Entry = AllScheduledVehicles[SchedIdx];
+		if (Entry.OriginGateIndex == INDEX_NONE)
+		{
+			InternalExplicitScheduleIndices.Add(SchedIdx);
+			if (Entry.bIsPlayerHeroVehicle)
+			{
+				HeroScheduleIndex = SchedIdx;
+				HeroOriginGateIndex = INDEX_NONE;
+				HeroIndexInGateBucket = INDEX_NONE;
+			}
+			continue;
+		}
 		int32* BucketIdxPtr = GateIndexToBucketIndex.Find(Entry.OriginGateIndex);
 		int32 BucketIdx = INDEX_NONE;
 		if (!BucketIdxPtr)
@@ -259,10 +278,10 @@ void FTrafficScheduledDispatchRuntime::ResetForNewRun(
 		HeroTrackingSnapshot.HeroAccentColor = CachedHeroSpec.HeroAccentColor;
 		HeroTrackingSnapshot.OriginGateIndex = HeroEntry.OriginGateIndex;
 		HeroTrackingSnapshot.OriginGateId = HeroEntry.OriginGateId;
-		HeroTrackingSnapshot.OriginGateDisplayName = OriginGate ? OriginGate->DisplayName : FText::FromName(HeroEntry.OriginGateId);
+		HeroTrackingSnapshot.OriginGateDisplayName = OriginGate ? OriginGate->GetFormattedLabel() : FText::FromName(HeroEntry.OriginGateId);
 		HeroTrackingSnapshot.TargetGateIndex = HeroEntry.TargetGateIndex;
 		HeroTrackingSnapshot.TargetGateId = HeroEntry.TargetGateId;
-		HeroTrackingSnapshot.TargetGateDisplayName = TargetGate ? TargetGate->DisplayName : FText::FromName(HeroEntry.TargetGateId);
+		HeroTrackingSnapshot.TargetGateDisplayName = TargetGate ? TargetGate->GetFormattedLabel() : FText::FromName(HeroEntry.TargetGateId);
 		HeroTrackingSnapshot.ScheduledSpawnTime = HeroEntry.ScheduledSpawnTime;
 		HeroTrackingSnapshot.SecondsUntilSpawn = HeroEntry.ScheduledSpawnTime;
 		HeroTrackingSnapshot.QueuePositionInOriginGate = (HeroIndexInGateBucket != INDEX_NONE) ? (HeroIndexInGateBucket + 1) : 1;
@@ -483,7 +502,111 @@ void FTrafficScheduledDispatchRuntime::RecomputeLanePlansAndPreplacements(
 		}
 
 		// =========================================================================
-		// 首次全路段早高峰排阵：按每辆车真实长度从停止线前倒推填满所有进口车道，
+		// 首次排阵分支 A：只要整张关卡采用了编辑器显式摆车模式（!CachedExplicitPlacements.IsEmpty()），
+		// 所有入口均严格遵循「所见即所得」：只有设计师手动摆出的车辆才会停放在 t=0 路面，
+		// 任何口上的定时增援波次（Waves）一律不提前铺满路面，而是等待运行后按 ScheduledSpawnTime 从发车口驶出！
+		// =========================================================================
+		const bool bLevelUsesExplicitPlacements = !CachedExplicitPlacements.IsEmpty();
+
+		if (bLevelUsesExplicitPlacements)
+		{
+			for (const int32 SchedIdx : Bucket.ScheduleIndices)
+			{
+				PlannedLaneAssignments[SchedIdx] = FScheduledLanePlan();
+			}
+
+			for (const int32 SchedIdx : Bucket.ScheduleIndices)
+			{
+				const FTrafficScheduledVehicle& Entry = AllScheduledVehicles[SchedIdx];
+				FScheduledLanePlan& Plan = PlannedLaneAssignments[SchedIdx];
+
+				if (CachedExplicitPlacements.IsValidIndex(Entry.ExplicitPlacementIndex))
+				{
+					const FTrafficPlacedVehicleSpec& Placed = CachedExplicitPlacements[Entry.ExplicitPlacementIndex];
+					const float VehLen = FMath::Max(280.0f, GetVehicleLengthCm(Entry.VehicleTypeIndex));
+					const float HalfLen = VehLen * 0.5f;
+
+					bool bPlacedResolved = false;
+					if (bAllowPreplace && Storage && Anchors.IsValidIndex(Placed.LockedLaneColumnIndex))
+					{
+						const int32 ColIdx = Placed.LockedLaneColumnIndex;
+						const float TargetChainDist = FMath::Clamp(
+							ColTotalAvailCm[ColIdx] - FMath::Max(0.0f, Placed.DistBackFromStopLineCm),
+							HalfLen + 20.0f,
+							FMath::Max(HalfLen + 20.0f, ColTotalAvailCm[ColIdx] - HalfLen));
+
+						int32 ResLaneIdx = INDEX_NONE;
+						float ResDistInLane = 0.0f;
+						FVector ResLoc = FVector::ZeroVector;
+						FRotator ResRot = FRotator::ZeroRotator;
+						if (ResolvePositionAlongApproachChain(*Storage, Anchors[ColIdx], TargetChainDist, ResLaneIdx, ResDistInLane, ResLoc, ResRot))
+						{
+							Plan.bPreplacedOnFixedTrunk = true;
+							Plan.AssignedEntryColumnIndex = ColIdx;
+							Plan.AssignedEntryLaneIndex = Anchors[ColIdx].LaneIndex;
+							Plan.PreplacedLaneIndex = ResLaneIdx;
+							Plan.PreplacedDistanceAlongLane = ResDistInLane;
+							Plan.LockedDistBackFromStopLineCm = FMath::Max(0.0f, ColTotalAvailCm[ColIdx] - TargetChainDist);
+							Plan.PreplacedWorldLocation = ResLoc;
+							Plan.PreplacedWorldRotation = ResRot;
+							++ColPreplacedRows[ColIdx];
+							++ColumnLoad[ColIdx];
+							bPlacedResolved = true;
+						}
+					}
+
+					// 几何兜底：若原车道列越界或未指定列，按 AuthoredWorldLocation 空间近邻重绑至最新 ZoneGraph 车道
+					if (!bPlacedResolved && bAllowPreplace && Storage && !Placed.AuthoredWorldLocation.IsNearlyZero())
+					{
+						FZoneGraphLaneLocation NearestLoc;
+						float DistSq = 0.0f;
+						const FBox QueryBox = FBox::BuildAABB(Placed.AuthoredWorldLocation, FVector(900.0, 900.0, 400.0));
+						if (UE::ZoneGraph::Query::FindNearestLane(*Storage, QueryBox, FZoneGraphTagFilter(), NearestLoc, DistSq)
+							&& Storage->Lanes.IsValidIndex(NearestLoc.LaneHandle.Index))
+						{
+							Plan.bPreplacedOnFixedTrunk = true;
+							Plan.AssignedEntryColumnIndex = FMath::Clamp(Placed.LockedLaneColumnIndex, 0, NumCols - 1);
+							Plan.AssignedEntryLaneIndex = Anchors[Plan.AssignedEntryColumnIndex].LaneIndex;
+							Plan.PreplacedLaneIndex = NearestLoc.LaneHandle.Index;
+							Plan.PreplacedDistanceAlongLane = NearestLoc.DistanceAlongLane;
+							Plan.LockedDistBackFromStopLineCm = FMath::Max(0.0f, Placed.DistBackFromStopLineCm);
+							Plan.PreplacedWorldLocation = NearestLoc.Position;
+							const FVector SafeFwd = NearestLoc.Tangent.IsNearlyZero() ? Placed.AuthoredWorldRotation.Vector() : NearestLoc.Tangent.GetSafeNormal();
+							const FVector SafeUp = NearestLoc.Up.IsNearlyZero() ? FVector::UpVector : NearestLoc.Up.GetSafeNormal();
+							Plan.PreplacedWorldRotation = FRotationMatrix::MakeFromXZ(SafeFwd, SafeUp).Rotator();
+							bPlacedResolved = true;
+						}
+					}
+
+					if (!bPlacedResolved)
+					{
+						const int32 SafeCol = FMath::Clamp(Placed.LockedLaneColumnIndex, 0, NumCols - 1);
+						Plan.AssignedEntryColumnIndex = SafeCol;
+						Plan.AssignedEntryLaneIndex = Anchors[SafeCol].LaneIndex;
+					}
+					continue;
+				}
+
+				// 同口若还叠加了后续 Waves 波次车，分配可达列等待运行后按时刻发车
+				int32 ChosenCol = 0;
+				int32 BestLoad = MAX_int32;
+				for (int32 c = 0; c < NumCols; ++c)
+				{
+					if (RoutingTable.IsLaneReachableToGate(Anchors[c].LaneIndex, Entry.TargetGateIndex) && ColumnLoad[c] < BestLoad)
+					{
+						BestLoad = ColumnLoad[c];
+						ChosenCol = c;
+					}
+				}
+				Plan.AssignedEntryColumnIndex = ChosenCol;
+				Plan.AssignedEntryLaneIndex = Anchors[ChosenCol].LaneIndex;
+				++ColumnLoad[ChosenCol];
+			}
+			continue;
+		}
+
+		// =========================================================================
+		// 首次全路段早高峰排阵（波次自动填充模式）：按每辆车真实长度从停止线前倒推填满所有进口车道，
 		// 并为主角通勤车专属预留所在入口道某可达列的「队尾」实景车位（100% 在场景路面上可见）！
 		// =========================================================================
 		for (const int32 SchedIdx : Bucket.ScheduleIndices)
@@ -662,6 +785,86 @@ void FTrafficScheduledDispatchRuntime::RecomputeLanePlansAndPreplacements(
 		}
 	}
 
+	// 处理摆放在非入口内部连接路段或出口车道（OriginGateIndex == INDEX_NONE）的显式摆车：
+	// 每次路网重建均按几何坐标与同向切线重绑至最新非路口车道，严防跨护栏误吸对向车道
+	if (bAllowPreplace && Storage && !InternalExplicitScheduleIndices.IsEmpty())
+	{
+		for (const int32 SchedIdx : InternalExplicitScheduleIndices)
+		{
+			if (!AllScheduledVehicles.IsValidIndex(SchedIdx) || !PlannedLaneAssignments.IsValidIndex(SchedIdx))
+			{
+				continue;
+			}
+			const FTrafficScheduledVehicle& Entry = AllScheduledVehicles[SchedIdx];
+			if (!CachedExplicitPlacements.IsValidIndex(Entry.ExplicitPlacementIndex))
+			{
+				continue;
+			}
+			const FTrafficPlacedVehicleSpec& Placed = CachedExplicitPlacements[Entry.ExplicitPlacementIndex];
+			FScheduledLanePlan& Plan = PlannedLaneAssignments[SchedIdx];
+
+			const FBox QueryBox = FBox::BuildAABB(Placed.AuthoredWorldLocation, FVector(900.0, 900.0, 400.0));
+			const FVector AuthoredFwd = Placed.AuthoredWorldRotation.Vector().GetSafeNormal2D();
+			TArray<FZoneGraphLaneHandle> CandidateLanes;
+			UE::ZoneGraph::Query::FindOverlappingLanes(*Storage, QueryBox, FZoneGraphTagFilter(), CandidateLanes);
+
+			int32 BestLaneIdx = INDEX_NONE;
+			FZoneGraphLaneLocation BestLoc;
+			double BestWeightedSq = TNumericLimits<double>::Max();
+
+			for (const FZoneGraphLaneHandle& Handle : CandidateLanes)
+			{
+				const int32 CandLaneIdx = Handle.Index;
+				if (!Storage->Lanes.IsValidIndex(CandLaneIdx) || RoutingTable.IsIntersectionLane(CandLaneIdx))
+				{
+					continue;
+				}
+				FZoneGraphLaneLocation CandLoc;
+				float CandDistSq = 0.0f;
+				if (!UE::ZoneGraph::Query::FindNearestLocationOnLane(*Storage, Handle, Placed.AuthoredWorldLocation, 1200.0f, CandLoc, CandDistSq))
+				{
+					continue;
+				}
+				double ScoreSq = static_cast<double>(CandDistSq);
+				const FVector CandFwd = CandLoc.Tangent.GetSafeNormal2D();
+				if (!AuthoredFwd.IsNearlyZero() && !CandFwd.IsNearlyZero() && FVector::DotProduct(AuthoredFwd, CandFwd) < 0.25)
+				{
+					// 对向车道施加惩罚，优先锁定原摆放行驶方向
+					ScoreSq += 600.0 * 600.0;
+				}
+				if (ScoreSq < BestWeightedSq)
+				{
+					BestWeightedSq = ScoreSq;
+					BestLaneIdx = CandLaneIdx;
+					BestLoc = CandLoc;
+				}
+			}
+
+			if (BestLaneIdx == INDEX_NONE)
+			{
+				float DistSq = 0.0f;
+				if (UE::ZoneGraph::Query::FindNearestLane(*Storage, QueryBox, FZoneGraphTagFilter(), BestLoc, DistSq)
+					&& Storage->Lanes.IsValidIndex(BestLoc.LaneHandle.Index))
+				{
+					BestLaneIdx = BestLoc.LaneHandle.Index;
+				}
+			}
+
+			if (BestLaneIdx != INDEX_NONE)
+			{
+				Plan.bPreplacedOnFixedTrunk = true;
+				Plan.AssignedEntryColumnIndex = 0;
+				Plan.AssignedEntryLaneIndex = BestLaneIdx;
+				Plan.PreplacedLaneIndex = BestLaneIdx;
+				Plan.PreplacedDistanceAlongLane = BestLoc.DistanceAlongLane;
+				Plan.PreplacedWorldLocation = BestLoc.Position;
+				const FVector SafeFwd = BestLoc.Tangent.IsNearlyZero() ? Placed.AuthoredWorldRotation.Vector() : BestLoc.Tangent.GetSafeNormal();
+				const FVector SafeUp = BestLoc.Up.IsNearlyZero() ? FVector::UpVector : BestLoc.Up.GetSafeNormal();
+				Plan.PreplacedWorldRotation = FRotationMatrix::MakeFromXZ(SafeFwd, SafeUp).Rotator();
+			}
+		}
+	}
+
 	if (bAllowPreplace)
 	{
 		bHasLockedInitialPreplacement = true;
@@ -814,6 +1017,7 @@ void FTrafficScheduledDispatchRuntime::ConsumePreplacedVehiclesForRunStart(
 			Order.ExplicitSpawnDistanceCm = Plan.PreplacedDistanceAlongLane;
 			Order.bZeroInitialSpeed = true;
 			Order.PaintRandomFraction = Entry.PaintRandomFraction;
+			Order.BehaviorTagFlags = Entry.BehaviorTagFlags;
 			OutSpawnOrders.Add(Order);
 
 			ScheduleDispatchedBits[SchedIdx] = true;
@@ -839,6 +1043,46 @@ void FTrafficScheduledDispatchRuntime::ConsumePreplacedVehiclesForRunStart(
 			{
 				HeroTrackingSnapshot.QueuePositionInOriginGate = (HeroIndexInGateBucket - Bucket.NextCursor) + 1;
 			}
+		}
+	}
+	// 同样消费摆放在非入口内部连接路段的显式摆车，在 t=0 原地零初速起步
+	for (const int32 SchedIdx : InternalExplicitScheduleIndices)
+	{
+		if (ScheduleDispatchedBits.IsValidIndex(SchedIdx) && ScheduleDispatchedBits[SchedIdx])
+		{
+			continue;
+		}
+		if (!PlannedLaneAssignments.IsValidIndex(SchedIdx) || !PlannedLaneAssignments[SchedIdx].bPreplacedOnFixedTrunk)
+		{
+			continue;
+		}
+		const FTrafficScheduledVehicle& Entry = AllScheduledVehicles[SchedIdx];
+		const FScheduledLanePlan& Plan = PlannedLaneAssignments[SchedIdx];
+		if (Plan.PreplacedLaneIndex == INDEX_NONE)
+		{
+			continue;
+		}
+
+		FTrafficDispatchSpawnOrder Order;
+		Order.ScheduleIndex = SchedIdx;
+		Order.VehicleRunId = Entry.VehicleRunId;
+		Order.bIsPlayerHeroVehicle = Entry.bIsPlayerHeroVehicle;
+		Order.VehicleTypeIndex = Entry.VehicleTypeIndex;
+		Order.OriginGateIndex = INDEX_NONE;
+		Order.TargetGateIndex = Entry.TargetGateIndex;
+		Order.SpawnLaneIndex = Plan.PreplacedLaneIndex;
+		Order.DesiredTurnMask = RoutingTable.GetNextIntersectionTurnMask(Plan.PreplacedLaneIndex, Entry.TargetGateIndex);
+		Order.bRouteReachable = RoutingTable.IsLaneReachableToGate(Plan.PreplacedLaneIndex, Entry.TargetGateIndex);
+		Order.bUseExplicitSpawnDistance = true;
+		Order.ExplicitSpawnDistanceCm = Plan.PreplacedDistanceAlongLane;
+		Order.bZeroInitialSpeed = true;
+		Order.PaintRandomFraction = Entry.PaintRandomFraction;
+		Order.BehaviorTagFlags = Entry.BehaviorTagFlags;
+		OutSpawnOrders.Add(Order);
+
+		if (ScheduleDispatchedBits.IsValidIndex(SchedIdx))
+		{
+			ScheduleDispatchedBits[SchedIdx] = true;
 		}
 	}
 }
@@ -1008,6 +1252,7 @@ void FTrafficScheduledDispatchRuntime::AdvanceFixedStep(
 			Order.DesiredTurnMask = RoutingTable.GetNextIntersectionTurnMask(ChosenLane, Head.TargetGateIndex);
 			Order.bRouteReachable = bRouteReachable;
 			Order.PaintRandomFraction = Head.PaintRandomFraction;
+			Order.BehaviorTagFlags = Head.BehaviorTagFlags;
 			OutSpawnOrders.Add(Order);
 
 			if (ScheduleDispatchedBits.IsValidIndex(SchedIdx))
@@ -1321,7 +1566,8 @@ bool FTrafficScheduledDispatchRuntime::BuildGateSnapshot(
 	OutSnapshot = FTrafficGateDispatchQueueSnapshot();
 	OutSnapshot.GateIndex = GateIndex;
 	OutSnapshot.GateId = OriginBinding->GateId;
-	OutSnapshot.DisplayName = OriginBinding->DisplayName;
+	OutSnapshot.ShortCode = OriginBinding->ShortCode;
+	OutSnapshot.DisplayName = OriginBinding->GetFormattedLabel();
 	OutSnapshot.AccentColor = OriginBinding->AccentColor;
 	OutSnapshot.AnchorLocation = OriginBinding->ResolvedAnchorLocation;
 	OutSnapshot.EntryHalfAnchorLocation = OriginBinding->EntryHalfAnchorLocation;
@@ -1544,6 +1790,50 @@ void FTrafficScheduledDispatchRuntime::BuildAllActiveGateSnapshots(
 			OutSnapshots.Add(MoveTemp(Snapshot));
 		}
 	}
+
+	// 将摆放在出口车道与非入口内部路段上的显式预置车也汇总为独立无路牌快照，确保进入 PIE 编辑态时 1:1 可见
+	if (!InternalExplicitScheduleIndices.IsEmpty())
+	{
+		FTrafficGateDispatchQueueSnapshot InternalSnap;
+		InternalSnap.GateIndex = INDEX_NONE;
+		InternalSnap.GateId = FName(TEXT("InternalAndExitRoad"));
+		InternalSnap.DisplayName = NSLOCTEXT("TrafficSim", "InternalAndExitRoadSnapTitle", "出口与内部路段预置车");
+
+		int32 QueuePos = 1;
+		for (const int32 SchedIdx : InternalExplicitScheduleIndices)
+		{
+			if (!AllScheduledVehicles.IsValidIndex(SchedIdx) || !PlannedLaneAssignments.IsValidIndex(SchedIdx))
+			{
+				continue;
+			}
+			const bool bDispatched = ScheduleDispatchedBits.IsValidIndex(SchedIdx) && ScheduleDispatchedBits[SchedIdx];
+			if (bDispatched)
+			{
+				++InternalSnap.DispatchedCount;
+				++InternalSnap.TotalScheduledCount;
+				continue;
+			}
+			++InternalSnap.TotalScheduledCount;
+			++InternalSnap.RemainingCount;
+			if (PlannedLaneAssignments[SchedIdx].bPreplacedOnFixedTrunk)
+			{
+				++InternalSnap.PreplacedOnRoadCount;
+				FTrafficUpcomingVehicleEntry Upcoming;
+				PopulateUpcomingEntry(SchedIdx, QueuePos++, false, RoutingTable, ResolveDisplayMeta, Upcoming);
+				if (Upcoming.bIsPlayerHeroVehicle)
+				{
+					InternalSnap.bOwnsHeroVehicle = true;
+					InternalSnap.HeroQueuePositionInGate = 1;
+				}
+				InternalSnap.UpcomingVehicles.Add(MoveTemp(Upcoming));
+			}
+		}
+
+		if (!InternalSnap.UpcomingVehicles.IsEmpty())
+		{
+			OutSnapshots.Add(MoveTemp(InternalSnap));
+		}
+	}
 }
 
 void FTrafficScheduledDispatchRuntime::PopulateUpcomingEntry(
@@ -1568,13 +1858,14 @@ void FTrafficScheduledDispatchRuntime::PopulateUpcomingEntry(
 		: Meta.DisplayName;
 	OutEntry.OriginGateId = Item.OriginGateId;
 	OutEntry.TargetGateId = Item.TargetGateId;
-	OutEntry.TargetGateDisplayName = TargetBinding ? TargetBinding->DisplayName : FText::FromName(Item.TargetGateId);
+	OutEntry.TargetGateDisplayName = TargetBinding ? TargetBinding->GetFormattedLabel() : FText::FromName(Item.TargetGateId);
 	OutEntry.TargetAccentColor = TargetBinding ? TargetBinding->AccentColor : FLinearColor::White;
 	OutEntry.ScheduledSpawnTime = Item.ScheduledSpawnTime;
 	OutEntry.SecondsUntilSpawn = FMath::Max(0.0f, Item.ScheduledSpawnTime - ElapsedSimTime);
 	OutEntry.QueuePositionInGate = QueuePosition1Based;
 	OutEntry.bDelayedByCongestion = bDelayedByCongestion;
 	OutEntry.PaintRandomFraction = Item.PaintRandomFraction;
+	OutEntry.BehaviorTagFlags = Item.BehaviorTagFlags;
 
 	if (PlannedLaneAssignments.IsValidIndex(SchedIdx))
 	{

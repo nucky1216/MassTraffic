@@ -134,6 +134,10 @@ private:
 	{
 		FStagingSlotHitIdentity HitIdentity;
 		int32 VehicleTypeIndex = 0;
+		FName TargetGateId = NAME_None;
+		FVector TargetAnchorLocation = FVector::ZeroVector;
+		FLinearColor TargetAccentColor = FLinearColor::White;
+		bool bHasTargetAnchor = false;
 		FTransform TargetWorldTransform = FTransform::Identity;
 		FTransform PrevWorldTransform = FTransform::Identity;
 		TWeakObjectPtr<UInstancedStaticMeshComponent> BodyISM;
@@ -243,6 +247,8 @@ private:
 	int32 ODFlowFocusGateIndex = INDEX_NONE;
 
 	FStagingSlotHitIdentity CurrentHoveredSlot;
+	FStagingSlotHitIdentity SelectedSlot;
+	bool bHasSelectedSlot = false;
 
 	/** 短时动画状态（结束后自动 SetActorTickEnabled(false) 归零开销） */
 	bool bIsFadingOut = false;

@@ -98,6 +98,10 @@ struct TRAFFICSIM_API FManagedVehicleSpawnSpec
 	/** 确定性车漆色阶 [0.05..0.95]（与编辑态预置车 100% 一致） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Visual", meta = (DisplayName = "固定车漆色阶"))
 	float PaintRandomFraction = 0.5f;
+
+	/** 车辆个性行为标签位掩码（ETrafficVehicleBehaviorTags） */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "TrafficSim|Behavior", meta = (DisplayName = "车辆个性标签"))
+	int32 BehaviorTagFlags = 0;
 };
 
 /**
