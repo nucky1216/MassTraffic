@@ -126,6 +126,10 @@ struct FLaneVehicle
 		VehicleMovementFragment.ConflictYieldProbability = InFrag.ConflictYieldProbability;
 		VehicleMovementFragment.BehaviorTagFlags = InFrag.BehaviorTagFlags;
 		VehicleMovementFragment.bYieldingForLaneChange = InFrag.bYieldingForLaneChange;
+		VehicleMovementFragment.LaneChangeState = InFrag.LaneChangeState;
+		VehicleMovementFragment.LaneChangeTargetLane = InFrag.LaneChangeTargetLane;
+		VehicleMovementFragment.bIsPlayerHeroVehicle = InFrag.bIsPlayerHeroVehicle;
+		VehicleMovementFragment.VehicleRunId = InFrag.VehicleRunId;
 		VehicleMovementFragment.VehID = InFrag.VehID;
 	}
 };

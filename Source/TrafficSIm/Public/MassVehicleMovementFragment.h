@@ -81,6 +81,10 @@ struct TRAFFICSIM_API FMassVehicleMovementFragment : public FMassFragment
     float FreezeTime = 0.0f;
 	float SignalWaitTime = 0.0f;
 	bool bWaitingForSignal = false;
+	/** 因变道寻隙或主动拉链礼让短暂停车（与真实等红灯 bWaitingForSignal 严格分离，绝不污染红灯时长或阻塞寻隙超时） */
+	bool bWaitingForLaneChange = false;
+	/** 本步作为并排双向互换车道的错位先行方（免受反向拉链礼让减速干扰，利落驶离腾出空位） */
+	bool bMutualSwapAdvanceFirst = false;
 	bool bHasCollided = false;
 	bool bDetachedToCrashActor = false;
 	float CollisionTimer = 0.0f;

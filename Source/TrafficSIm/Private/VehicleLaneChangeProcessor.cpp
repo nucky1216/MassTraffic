@@ -249,6 +249,83 @@ FCoopLaneChangeYieldEvalResult UVehicleLaneChangeProcessor::EvaluateCooperativeY
 	return Out;
 }
 
+EMutualLaneSwapRole UVehicleLaneChangeProcessor::EvaluateMutualLaneSwapRole(
+	const FMutualLaneSwapEvalInput& Input,
+	const TConstArrayView<FMutualLaneSwapPeer> TargetLanePeers)
+{
+	if (Input.SelfLaneIndex == INDEX_NONE || Input.SelfTargetLaneIndex == INDEX_NONE || TargetLanePeers.IsEmpty())
+	{
+		return EMutualLaneSwapRole::None;
+	}
+
+	const float SelfHalfLen = FMath::Max(50.0f, Input.SelfHalfLengthCm);
+	const FMutualLaneSwapPeer* ClosestSwapPeer = nullptr;
+	float BestAbsDelta = FLT_MAX;
+
+	for (const FMutualLaneSwapPeer& Peer : TargetLanePeers)
+	{
+		if (Peer.PeerHandle == Input.SelfHandle)
+		{
+			continue;
+		}
+		if (Peer.LaneChangeState != static_cast<uint8>(EVehicleLaneChangeState::Seeking)
+			|| Peer.LaneChangeTargetLane != Input.SelfLaneIndex)
+		{
+			continue;
+		}
+
+		const float PeerHalfLen = FMath::Max(50.0f, Peer.HalfLengthCm);
+		const float ConflictSpanCm = SelfHalfLen + PeerHalfLen + 280.0f;
+		const float AbsDelta = FMath::Abs(Peer.DistanceAlongLaneCm - Input.SelfProjectedDistOnTargetCm);
+		if (AbsDelta < ConflictSpanCm && AbsDelta < BestAbsDelta)
+		{
+			BestAbsDelta = AbsDelta;
+			ClosestSwapPeer = &Peer;
+		}
+	}
+
+	if (!ClosestSwapPeer)
+	{
+		return EMutualLaneSwapRole::None;
+	}
+
+	// 计算严格对称的双方最小距实线余量：Adjacent 平行车道长度基本一致，PeerDistToSolid ≈ SelfDistToSolid - (PeerDist - SelfProjDist)
+	const float SignedSelfAheadCm = Input.SelfProjectedDistOnTargetCm - ClosestSwapPeer->DistanceAlongLaneCm;
+	const float EstPeerDistToSolidCm = (Input.SelfDistToSolidStartCm < FLT_MAX * 0.5f)
+		? (Input.SelfDistToSolidStartCm + SignedSelfAheadCm)
+		: FLT_MAX;
+	const float PairMinDistToSolidCm = FMath::Min(Input.SelfDistToSolidStartCm, EstPeerDistToSolidCm);
+
+	// 情况 1：临近实线口（剩余虚线 < 5.5m），留在原地的一方稳留虚线区可成功切入，另一方先驶离腾位
+	if (PairMinDistToSolidCm < 550.0f)
+	{
+		if (Input.bSelfIsPlayerHero != ClosestSwapPeer->bIsPlayerHero)
+		{
+			return Input.bSelfIsPlayerHero ? EMutualLaneSwapRole::HoldAndWait : EMutualLaneSwapRole::AdvanceFirst;
+		}
+		if (FMath::Abs(SignedSelfAheadCm) > 35.0f)
+		{
+			return (SignedSelfAheadCm > 0.0f) ? EMutualLaneSwapRole::AdvanceFirst : EMutualLaneSwapRole::HoldAndWait;
+		}
+		return (Input.SelfSerial < ClosestSwapPeer->PeerSerial)
+			? EMutualLaneSwapRole::AdvanceFirst
+			: EMutualLaneSwapRole::HoldAndWait;
+	}
+
+	// 情况 2：虚线尚宽敞（>= 5.5m），更靠前的车（或主角车）先加速错开 5.5m，两车均可在虚线区内双赢互换
+	if (FMath::Abs(SignedSelfAheadCm) > 35.0f)
+	{
+		return (SignedSelfAheadCm > 0.0f) ? EMutualLaneSwapRole::AdvanceFirst : EMutualLaneSwapRole::HoldAndWait;
+	}
+	if (Input.bSelfIsPlayerHero != ClosestSwapPeer->bIsPlayerHero)
+	{
+		return Input.bSelfIsPlayerHero ? EMutualLaneSwapRole::AdvanceFirst : EMutualLaneSwapRole::HoldAndWait;
+	}
+	return (Input.SelfSerial < ClosestSwapPeer->PeerSerial)
+		? EMutualLaneSwapRole::AdvanceFirst
+		: EMutualLaneSwapRole::HoldAndWait;
+}
+
 void UVehicleLaneChangeProcessor::EvaluateSmootherStep(const float Progress01, float& OutAlpha, float& OutDerivative)
 {
 	const float U = FMath::Clamp(Progress01, 0.0f, 1.0f);
@@ -363,6 +440,7 @@ void UVehicleLaneChangeProcessor::Execute(FMassEntityManager& EntityManager, FMa
 	const bool bDebugLog = (CVarTrafficLaneChangeDebugLog.GetValueOnGameThread() != 0);
 
 	TArray<FLaneChangeNeighborVehicle, TInlineAllocator<32>> NeighborScratch;
+	TArray<FMutualLaneSwapPeer, TInlineAllocator<32>> SwapPeerScratch;
 
 	EntityQuery.ForEachEntityChunk(EntityManager, Context, [&](FMassExecutionContext& ExecContext)
 	{
@@ -374,12 +452,14 @@ void UVehicleLaneChangeProcessor::Execute(FMassEntityManager& EntityManager, FMa
 			FMassVehicleMovementFragment& VM = MoveList[i];
 			if (VM.bPendingDestroy || VM.bHasCollided || VM.bRouteBrokenAtStopLine)
 			{
+				VM.bMutualSwapAdvanceFirst = false;
 				continue;
 			}
 
-			// 默认先清空每帧动态变道控速提示，仅在需要时由本轮决策写入
+			// 默认先清空每帧动态变道控速与互换破锁提示，仅在需要时由本轮决策写入
 			VM.LaneChangeSlowdownGapCm = -1.0f;
 			VM.LaneChangeSpeedCapKmh = -1.0f;
+			VM.bMutualSwapAdvanceFirst = false;
 
 			if (VM.LaneChangeCooldown > 0.0f)
 			{
@@ -497,7 +577,11 @@ void UVehicleLaneChangeProcessor::Execute(FMassEntityManager& EntityManager, FMa
 			const float ProjectedTgtDist = FMath::Clamp(Ratio * TgtLaneLen, 0.0f, TgtLaneLen);
 
 			const FMassEntityHandle SelfHandle = ExecContext.GetEntity(i);
+			const uint64 SelfSerial = (VM.VehicleRunId != INDEX_NONE)
+				? static_cast<uint64>(VM.VehicleRunId)
+				: (static_cast<uint64>(static_cast<uint32>(SelfHandle.Index)) + 0x100000000ull);
 			NeighborScratch.Reset();
+			SwapPeerScratch.Reset();
 			if (const TArray<FLaneVehicle>* TargetVehs = TrafficSimSubsystem->LaneToEntitiesMap.Find(TargetAdjLane))
 			{
 				for (const FLaneVehicle& Other : *TargetVehs)
@@ -511,6 +595,18 @@ void UVehicleLaneChangeProcessor::Execute(FMassEntityManager& EntityManager, FMa
 					N.VehicleLengthCm = Other.VehicleMovementFragment.VehicleLength;
 					N.SpeedKmh = Other.VehicleMovementFragment.Speed;
 					NeighborScratch.Add(N);
+
+					FMutualLaneSwapPeer Peer;
+					Peer.PeerHandle = Other.EntityHandle;
+					Peer.PeerSerial = (Other.VehicleMovementFragment.VehicleRunId != INDEX_NONE)
+						? static_cast<uint64>(Other.VehicleMovementFragment.VehicleRunId)
+						: (static_cast<uint64>(static_cast<uint32>(Other.EntityHandle.Index)) + 0x100000000ull);
+					Peer.DistanceAlongLaneCm = Other.VehicleMovementFragment.LaneLocation.DistanceAlongLane;
+					Peer.HalfLengthCm = FMath::Max(50.0f, Other.VehicleMovementFragment.VehicleLength * 0.5f);
+					Peer.LaneChangeState = Other.VehicleMovementFragment.LaneChangeState;
+					Peer.LaneChangeTargetLane = Other.VehicleMovementFragment.LaneChangeTargetLane;
+					Peer.bIsPlayerHero = Other.VehicleMovementFragment.bIsPlayerHeroVehicle;
+					SwapPeerScratch.Add(Peer);
 				}
 			}
 
@@ -583,14 +679,50 @@ void UVehicleLaneChangeProcessor::Execute(FMassEntityManager& EntityManager, FMa
 				}
 			}
 
-			// 目标车道暂未出现安全空档：在实线起点前柔性减速等隙并压慢后车；若旁边其实安全空旷只是刚起步，绝不压停以免抑制起步
-			if (!GapResult.bIsSafe && DistToSolidStartCm < 1400.0f)
+			// 检测并排双向互换冲突：严格反对称划分「错位先行方」与「留位让行方」，防止两车同时刹停在实线前死锁
+			EMutualLaneSwapRole SwapRole = EMutualLaneSwapRole::None;
+			if (!GapResult.bIsSafe && !SwapPeerScratch.IsEmpty())
 			{
-				const float ReserveForShiftsCm = FMath::Max(0.0f, static_cast<float>(Advice.RequiredLaneChanges - 1) * FTrafficODRoutingTable::GetMinDistPerLaneChangeCm());
-				VM.LaneChangeSlowdownGapCm = FMath::Max(0.0f, DistToSolidStartCm - ReserveForShiftsCm - 40.0f);
+				FMutualLaneSwapEvalInput SwapInput;
+				SwapInput.SelfHandle = SelfHandle;
+				SwapInput.SelfSerial = SelfSerial;
+				SwapInput.SelfLaneIndex = CurLaneIdx;
+				SwapInput.SelfTargetLaneIndex = TargetAdjLane;
+				SwapInput.SelfProjectedDistOnTargetCm = ProjectedTgtDist;
+				SwapInput.SelfHalfLengthCm = FMath::Max(50.0f, VM.VehicleLength * 0.5f);
+				SwapInput.SelfDistToSolidStartCm = DistToSolidStartCm;
+				SwapInput.bSelfIsPlayerHero = VM.bIsPlayerHeroVehicle;
+				SwapRole = EvaluateMutualLaneSwapRole(SwapInput, SwapPeerScratch);
 			}
 
-			// 仅在车辆真正逼近实线起点边界且并非因红灯停车时才累加寻隙等待超时，避免等红灯期间误烧光耐心触发放弃冷却
+			if (SwapRole == EMutualLaneSwapRole::AdvanceFirst)
+			{
+				// 错位先行方：解除实线前刹停与低速压制，利落向前开出 5~6m 拉开纵向空档
+				VM.bMutualSwapAdvanceFirst = true;
+				VM.LaneChangeSlowdownGapCm = -1.0f;
+				VM.LaneChangeSpeedCapKmh = -1.0f;
+				VM.LaneChangeSeekTime = FMath::Max(0.0f, VM.LaneChangeSeekTime - DeltaTime * 0.5f);
+				continue;
+			}
+
+			// 目标车道暂未出现安全空档：在实线起点前柔性减速等隙；
+			// 刹停守位线必须预留全部剩余变道所需的最小虚线长度（RequiredLaneChanges * MinDistPerLaneChangeCm + 25cm），
+			// 确保车辆在等空隙期间绝不会自己滑过禁变边界白白丧失变道资格！
+			const float ReserveForShiftsCm = static_cast<float>(Advice.RequiredLaneChanges) * FTrafficODRoutingTable::GetMinDistPerLaneChangeCm();
+			if (!GapResult.bIsSafe && SwapRole == EMutualLaneSwapRole::HoldAndWait)
+			{
+				VM.LaneChangeSpeedCapKmh = 3.5f;
+				if (DistToSolidStartCm < 1400.0f)
+				{
+					VM.LaneChangeSlowdownGapCm = FMath::Max(0.0f, DistToSolidStartCm - ReserveForShiftsCm - 25.0f);
+				}
+			}
+			else if (!GapResult.bIsSafe && DistToSolidStartCm < 1400.0f)
+			{
+				VM.LaneChangeSlowdownGapCm = FMath::Max(0.0f, DistToSolidStartCm - ReserveForShiftsCm - 25.0f);
+			}
+
+			// 仅在车辆真正逼近实线起点边界且并非因真实红灯停车时才累加寻隙等待超时（bWaitingForSignal 已与变道寻隙严格分离）
 			const bool bActivelyBlockedAtSolidBoundary = !GapResult.bIsSafe
 				&& !VM.bWaitingForSignal
 				&& (VM.LaneChangeSlowdownGapCm >= 0.0f)
@@ -617,14 +749,12 @@ void UVehicleLaneChangeProcessor::Execute(FMassEntityManager& EntityManager, FMa
 				VM.LaneChangeSeekTime = FMath::Max(0.0f, VM.LaneChangeSeekTime - DeltaTime * 0.5f);
 			}
 
-			// 未切入且未放弃，且非红灯完全驻停状态时：向目标相邻车道发布零延迟拉链式礼让请求，供本步 SpeedControlProcessor 驱动后车主动让隙
+			// 未切入且未放弃，且非真实红灯完全驻停状态时：向目标相邻车道发布零延迟拉链式礼让请求，供本步 SpeedControlProcessor 驱动后车主动让隙
 			if (bEnableCoopYield && !bAbortedThisStep && (!VM.bWaitingForSignal || VM.Speed >= 0.5f))
 			{
 				FLaneChangeYieldRequest YieldReq;
 				YieldReq.SeekerHandle = SelfHandle;
-				YieldReq.SeekerSerial = (VM.VehicleRunId != INDEX_NONE)
-					? static_cast<uint64>(VM.VehicleRunId)
-					: (static_cast<uint64>(static_cast<uint32>(SelfHandle.Index)) + 0x100000000ull);
+				YieldReq.SeekerSerial = SelfSerial;
 				YieldReq.SourceLaneIndex = CurLaneIdx;
 				YieldReq.TargetLaneIndex = TargetAdjLane;
 				YieldReq.ProjectedDistOnTargetCm = ProjectedTgtDist;

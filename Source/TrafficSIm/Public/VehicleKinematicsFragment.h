@@ -170,7 +170,7 @@ struct TRAFFICSIM_API FVehicleKinematicsFragment : public FMassFragment
 	/** 阿克曼追踪器当前前轮真实转向角 (rad，左负右正，受真实方向盘打轮角速率约束) */
 	float AckermannSteerAngleRad = 0.0f;
 
-	/** 阿克曼追踪器连续激活计时 (秒，用于收敛保护兜底) */
+	/** 阿克曼追踪器有效行进累计计时 (秒，仅在车辆实际滚行时累加，静止等红灯绝不计时防误踢出) */
 	float AckermannActiveElapsedSec = 0.0f;
 };
 
@@ -183,7 +183,7 @@ struct TRAFFICSIM_API FAckermannLaneChangeStepInput
 	float SpeedCmPerSec = 0.0f;
 	float WheelbaseCm = 280.0f;
 	float MaxSteerAngleRad = 0.610865f; // ~35 deg
-	float MaxSteerRateRadPerSec = 2.0f; // ~115 deg/s 真实方向盘转速限制
+	float MaxSteerRateRadPerSec = 2.88f; // ~165 deg/s 真实方向盘回正角速率限制
 	FVector AimWorldPos = FVector::ZeroVector;
 	FVector LaneCenterWorldPos = FVector::ZeroVector;
 	FVector LaneForwardDir = FVector::ForwardVector;
@@ -199,6 +199,7 @@ struct TRAFFICSIM_API FAckermannLaneChangeStepOutput
 	FTransform BodyGroundTransform = FTransform::Identity;
 	float AppliedSteerAngleRad = 0.0f;
 	float LateralErrorCm = 0.0f;
+	float LongitudinalErrorCm = 0.0f;
 	float HeadingErrorRad = 0.0f;
 	bool bConvergedToLane = false;
 };

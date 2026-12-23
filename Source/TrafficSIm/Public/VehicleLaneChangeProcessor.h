@@ -10,6 +10,42 @@
 class UTrafficSimSubsystem;
 struct FLaneChangeYieldRequest;
 
+/** 并排双车双向互换车道时的协同破锁角色 */
+enum class EMutualLaneSwapRole : uint8
+{
+	/** 非双向互换冲突 */
+	None = 0,
+	/** 错位先行方：解除实线前刹停与低速压制，利落前移拉开纵向空隙腾位 */
+	AdvanceFirst = 1,
+	/** 留位让行方：在虚线区内柔和降速/短停守位，待先行方腾出空隙后立刻切入 */
+	HoldAndWait = 2
+};
+
+/** 双向互换车道协同破锁评估输入（纯结构，支持自动化测试直调） */
+struct TRAFFICSIM_API FMutualLaneSwapEvalInput
+{
+	FMassEntityHandle SelfHandle;
+	uint64 SelfSerial = 0;
+	int32 SelfLaneIndex = INDEX_NONE;
+	int32 SelfTargetLaneIndex = INDEX_NONE;
+	float SelfProjectedDistOnTargetCm = 0.0f;
+	float SelfHalfLengthCm = 210.0f;
+	float SelfDistToSolidStartCm = FLT_MAX;
+	bool bSelfIsPlayerHero = false;
+};
+
+/** 目标相邻车道潜在互换对手快照 */
+struct TRAFFICSIM_API FMutualLaneSwapPeer
+{
+	FMassEntityHandle PeerHandle;
+	uint64 PeerSerial = 0;
+	float DistanceAlongLaneCm = 0.0f;
+	float HalfLengthCm = 210.0f;
+	uint8 LaneChangeState = 0;
+	int32 LaneChangeTargetLane = INDEX_NONE;
+	bool bIsPlayerHero = false;
+};
+
 /** 目标相邻车道安全空隙评估输入（纯数据结构，支持自动化测试直调） */
 struct TRAFFICSIM_API FLaneChangeGapEvalInput
 {
@@ -115,6 +151,11 @@ public:
 	static FCoopLaneChangeYieldEvalResult EvaluateCooperativeYieldForTrailingVehicle(
 		const FCoopLaneChangeYieldEvalInput& Input,
 		TConstArrayView<FLaneChangeYieldRequest> Requests);
+
+	/** 无状态纯函数：检测并排双向互换车道冲突并严格反对称分配「错位先行 / 留位等待」角色 */
+	static EMutualLaneSwapRole EvaluateMutualLaneSwapRole(
+		const FMutualLaneSwapEvalInput& Input,
+		TConstArrayView<FMutualLaneSwapPeer> TargetLanePeers);
 
 	/** 根据驾驶个性标签返回安全净空倍率（爱加塞/老司机 < 1.0，常规 = 1.0，实习车 > 1.0） */
 	static float GetGapMultiplierForBehaviorTags(int32 BehaviorTagFlags);

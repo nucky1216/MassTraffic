@@ -3342,6 +3342,8 @@ bool UTrafficSimSubsystem::SpawnVehiclesBatch(const TArray<FManagedVehicleSpawnS
 						MoveFrag->FreezeTime = 0.0f;
 						MoveFrag->SignalWaitTime = 0.0f;
 						MoveFrag->bWaitingForSignal = false;
+						MoveFrag->bWaitingForLaneChange = false;
+						MoveFrag->bMutualSwapAdvanceFirst = false;
 						MoveFrag->bHasCollided = false;
 						MoveFrag->bDetachedToCrashActor = false;
 						MoveFrag->CollisionTimer = 0.0f;

@@ -313,27 +313,39 @@ FSpeedControlEvalOutput USpeedControlProcessor::EvaluateVehicleSpeedControl(cons
 		&& !Input.bConflictBlockedByAccident
 		&& (Input.MaxYieldWaitBeforeFreezeSec <= 0.0f || Out.NewConflictYieldWaitTime <= Input.MaxYieldWaitBeforeFreezeSec);
 
-	const bool bSignalWait = bStopped && (
+	// 严格区分：真实等红灯/跟停红灯车（记入 SignalWaitTime 与 HUD「等红灯」） vs 变道寻隙/拉链礼让短暂让停（绝不误标等红灯，避免屏蔽 SeekTime 超时破锁）
+	const bool bTrueSignalWait = bStopped && (
 		Out.bStopLineConstrained
 		|| bYieldWithinPermissiveWindow
-		|| (ActiveKind == EConstraintKind::LaneChangeYield)
-		|| Out.bYieldingForLaneChange
 		|| (Input.bHasRealFront && !Out.bStopLineConstrained && Input.bRealFrontWaitingForSignal && Input.RealFrontGapCm <= s0Cm + 300.0f));
 
-	if (bSignalWait)
+	const bool bLaneChangeWait = bStopped && (
+		ActiveKind == EConstraintKind::LaneChangeYield
+		|| Out.bYieldingForLaneChange);
+
+	if (bTrueSignalWait)
 	{
 		Out.bWaitingForSignal = true;
+		Out.bWaitingForLaneChange = false;
 		Out.NewSignalWaitTime = Input.CurrentSignalWaitTime + Input.DeltaTime;
+		Out.NewFreezeTime = 0.0f;
+	}
+	else if (bLaneChangeWait)
+	{
+		Out.bWaitingForSignal = false;
+		Out.bWaitingForLaneChange = true;
 		Out.NewFreezeTime = 0.0f;
 	}
 	else if (bStopped)
 	{
 		Out.bWaitingForSignal = false;
+		Out.bWaitingForLaneChange = false;
 		Out.NewFreezeTime = Input.CurrentFreezeTime + Input.DeltaTime;
 	}
 	else
 	{
 		Out.bWaitingForSignal = false;
+		Out.bWaitingForLaneChange = false;
 		Out.NewFreezeTime = 0.0f;
 	}
 
@@ -956,6 +968,7 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 				float CoopYieldFrontSpeedKmh = 0.0f;
 				const bool bCanConsiderCoopYield = bEnableCoopLaneChangeYield
 					&& VM.LaneChangeCoopYieldCooldown <= KINDA_SMALL_NUMBER
+					&& !VM.bMutualSwapAdvanceFirst
 					&& VM.LaneChangeState != static_cast<uint8>(EVehicleLaneChangeState::Changing)
 					&& !VM.bRouteBrokenAtStopLine;
 
@@ -1058,6 +1071,7 @@ void USpeedControlProcessor::Execute(FMassEntityManager& EntityManager, FMassExe
 				VM.FreezeTime = EvalOut.NewFreezeTime;
 				VM.ConflictYieldWaitTime = EvalOut.NewConflictYieldWaitTime;
 				VM.bWaitingForSignal = EvalOut.bWaitingForSignal;
+				VM.bWaitingForLaneChange = EvalOut.bWaitingForLaneChange;
 				VM.bYieldingAtConflict = EvalOut.bYieldingAtConflict;
 				VM.bYieldingForLaneChange = EvalOut.bYieldingForLaneChange;
 			}

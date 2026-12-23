@@ -46,6 +46,7 @@ struct TRAFFICSIM_API FSpeedControlEvalOutput
 	float NewFreezeTime = 0.0f;
 	float NewConflictYieldWaitTime = 0.0f;
 	bool bWaitingForSignal = false;
+	bool bWaitingForLaneChange = false;
 	bool bStopLineConstrained = false;
 	bool bYieldingAtConflict = false;
 	bool bYieldingForLaneChange = false;

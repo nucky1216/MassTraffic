@@ -81,7 +81,7 @@ static TAutoConsoleVariable<int32> CVarTrafficLaneChangeAckermannMaxLOD(
 
 static TAutoConsoleVariable<float> CVarTrafficLaneChangeAckermannMaxSteerRateDeg(
 	TEXT("TrafficSim.LaneChange.AckermannMaxSteerRateDeg"),
-	125.0f,
+	165.0f,
 	TEXT("近景阿克曼变道时的真实方向盘最大转向角速率 (度/秒)"),
 	ECVF_Default);
 
@@ -387,7 +387,8 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 				// �ȶ���д�룺�ٶȽ�����λ�� / �Ƕȱ仯������ֵʱ����д Transform�����ⶶ��
 				if (VehicleMovementFragment.bHasVisualTransform
 					&& (VehicleMovementFragment.FreezeTime > UE_KINDA_SMALL_NUMBER * 100
-						|| (VehicleMovementFragment.bWaitingForSignal && VehicleMovementFragment.Speed <= KINDA_SMALL_NUMBER)))
+						|| ((VehicleMovementFragment.bWaitingForSignal || VehicleMovementFragment.bWaitingForLaneChange)
+							&& VehicleMovementFragment.Speed <= KINDA_SMALL_NUMBER)))
 				{
 					if (bHasKinematics)
 					{
@@ -470,18 +471,24 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 				FVector FrontAxleTangent = FVector::ZeroVector;
 				FTransform TargetPose = ComputeVehiclePoseWithFrontTangent(Storage, PoseInput, SteeringMode, WheelbaseRatio, FrontAxleTangent);
 
+				const int32 CurEntityLOD = bHasLOD ? static_cast<int32>(LODFragments[EntityIndex].LOD) : 0;
 				const bool bActiveKinematicsLOD = bKinematicsEnabled
-					&& (!bHasLOD || static_cast<int32>(LODFragments[EntityIndex].LOD) <= MaxKinematicsLOD);
-				const bool bNearAckermannLOD = bAckermannEnabled
+					&& (!bHasLOD || CurEntityLOD <= MaxKinematicsLOD);
+				const bool bCanStartAckermannLOD = bAckermannEnabled
 					&& bHasKinematics
 					&& bActiveKinematicsLOD
-					&& (!bHasLOD || static_cast<int32>(LODFragments[EntityIndex].LOD) <= MaxAckermannLOD);
+					&& (!bHasLOD || CurEntityLOD <= MaxAckermannLOD);
+				// 已启动的阿克曼变道给予 1 档 LOD 滞回（至多到 Medium），防止车辆前移跨越 High->Medium 边界时在最后回正一步突然被切断变成绕中心旋转
+				const int32 SustainAckermannMaxLOD = FMath::Min(MaxAckermannLOD + 1, static_cast<int32>(EMassLOD::Medium));
+				const bool bCanSustainAckermannLOD = bAckermannEnabled
+					&& bHasKinematics
+					&& (!bHasLOD || CurEntityLOD <= SustainAckermannMaxLOD);
 				const bool bLogicChanging = (VehicleMovementFragment.LaneChangeState == static_cast<uint8>(EVehicleLaneChangeState::Changing));
 
 				bool bUsedAckermannPose = false;
 				float AckermannAppliedSteerRad = 0.0f;
 
-				if (bNearAckermannLOD)
+				if (bHasKinematics)
 				{
 					FVehicleKinematicsFragment& KinFrag = KinematicsFragments[EntityIndex];
 					const float EffectiveWB = FMath::Clamp(
@@ -489,7 +496,7 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 						120.0f,
 						800.0f);
 
-					if (bLogicChanging && !KinFrag.bAckermannLaneChangeActive)
+					if (bLogicChanging && !KinFrag.bAckermannLaneChangeActive && bCanStartAckermannLOD)
 					{
 						// 零像素跳变切入阿克曼物理追踪：从当前真实视觉地面位姿初始化后轴坐标与航向
 						const FTransform InitGround = KinFrag.bHasGroundTransform
@@ -498,17 +505,23 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 						FVehicleKinematicsSolver::BeginAckermannTrackingFromTransform(KinFrag, InitGround, EffectiveWB);
 					}
 
-					if (KinFrag.bAckermannLaneChangeActive)
+					if (KinFrag.bAckermannLaneChangeActive && bCanSustainAckermannLOD)
 					{
 						const float SpeedCmPerSec = FMath::Max(0.0f, Speed) * 27.777778f;
-						const float CenterLookaheadCm = FMath::Clamp(
-							0.55f * EffectiveWB + 0.45f * SpeedCmPerSec,
-							AckermannMinLookaheadCm,
-							760.0f);
+						const FVector LogicLanePos = TargetPose.GetLocation();
+						const FVector LogicLaneFwd2D = TargetPose.GetUnitAxis(EAxis::X).GetSafeNormal2D(UE_SMALL_NUMBER, FVector::ForwardVector);
+						// 以物理后轴在目标车道上的真实投影弧长为前瞻起点，彻底消除 S 弯弧长滞后引起的反打回正无力
+						const float RearLongOffsetCm = static_cast<float>(FVector::DotProduct(KinFrag.AckermannRearAxlePos - LogicLanePos, LogicLaneFwd2D));
+						const float PhysRearDistOnLaneCm = TargetDist + RearLongOffsetCm;
+						const float MinRearLookaheadCm = FMath::Max(EffectiveWB * 1.15f, AckermannMinLookaheadCm + EffectiveWB * 0.5f);
+						const float RearLookaheadCm = FMath::Clamp(
+							1.28f * EffectiveWB + 0.42f * SpeedCmPerSec,
+							MinRearLookaheadCm,
+							920.0f);
 
-						FVector AimPos = TargetPose.GetLocation();
+						FVector AimPos = LogicLanePos;
 						FVector AimUp = FVector::UpVector;
-						SamplePointAlongLaneChain(Storage, PoseInput, TargetDist + CenterLookaheadCm, AimPos, AimUp);
+						SamplePointAlongLaneChain(Storage, PoseInput, PhysRearDistOnLaneCm + RearLookaheadCm, AimPos, AimUp);
 
 						FAckermannLaneChangeStepInput AckInput;
 						AckInput.DeltaTime = DeltaTime;
@@ -517,7 +530,7 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 						AckInput.MaxSteerAngleRad = FMath::DegreesToRadians(FMath::Clamp(KinFrag.MaxSteerAngleDeg, 10.0f, 55.0f));
 						AckInput.MaxSteerRateRadPerSec = AckermannMaxSteerRateRad;
 						AckInput.AimWorldPos = AimPos;
-						AckInput.LaneCenterWorldPos = TargetPose.GetLocation();
+						AckInput.LaneCenterWorldPos = LogicLanePos;
 						AckInput.LaneForwardDir = TargetPose.GetUnitAxis(EAxis::X);
 						AckInput.LaneUpDir = TargetPose.GetUnitAxis(EAxis::Z);
 						AckInput.MaxLongitudinalLagCm = 140.0f;
@@ -527,19 +540,20 @@ void UVehicleMovementProcessor::Execute(FMassEntityManager& EntityManager, FMass
 						AckermannAppliedSteerRad = AckOut.AppliedSteerAngleRad;
 						bUsedAckermannPose = true;
 
-						// 仅在逻辑层已结束本次变道（且未立刻启动连跨下一道）并稳稳回正中心线后，平滑交还普通车道跟随
-						if (!bLogicChanging && (AckOut.bConvergedToLane || KinFrag.AckermannActiveElapsedSec >= 6.5f))
+						// 仅在逻辑层已结束本次变道，且后轴阿克曼真正滚正贴合目标车道中心线（<2.5cm / <0.7deg / 前轮回正 / 纵向对齐）后无感交接；
+						// 安全兜底采用有效滚行计时 >= 20s（静止等灯不累加），彻底消灭 6.5s 强退导致的绕中心点原地旋转摆正！
+						if (!bLogicChanging && (AckOut.bConvergedToLane || KinFrag.AckermannActiveElapsedSec >= 20.0f))
 						{
 							KinFrag.bAckermannLaneChangeActive = false;
 							KinFrag.AckermannActiveElapsedSec = 0.0f;
 						}
 					}
-				}
-				else if (bHasKinematics && KinematicsFragments[EntityIndex].bAckermannLaneChangeActive)
-				{
-					// 镜头拉远切出近景 LOD：立即清空阿克曼追踪态，零开销回退至轻量 S 曲线
-					KinematicsFragments[EntityIndex].bAckermannLaneChangeActive = false;
-					KinematicsFragments[EntityIndex].AckermannActiveElapsedSec = 0.0f;
+					else if (KinFrag.bAckermannLaneChangeActive)
+					{
+						// 镜头拉远切入远景 Low/Off：立即清空阿克曼追踪态，零开销回退至轻量 S 曲线
+						KinFrag.bAckermannLaneChangeActive = false;
+						KinFrag.AckermannActiveElapsedSec = 0.0f;
+					}
 				}
 
 				// 中远景（或无运动学组件/关闭阿克曼开关）：沿用轻量 S 曲线横向位姿混合

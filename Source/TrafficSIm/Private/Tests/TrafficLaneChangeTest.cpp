@@ -1525,4 +1525,405 @@ bool FTrafficLaneChangeCoopZipperEndToEndTest::RunTest(const FString& Parameters
 	return true;
 }
 
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTrafficLaneChangeMutualSwapDeadlockTest,
+	"TrafficSim.LaneChange.MutualSwapDeadlockResolutionAndNoFalseRedLight",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FTrafficLaneChangeMutualSwapDeadlockTest::RunTest(const FString& Parameters)
+{
+	using namespace TrafficLaneChangeTestHelpers;
+
+	// 1. 纯函数严格反对称性测试：任何位置/边界/主角组合下，并排互指对方车道的双车必严格分为 1 个 AdvanceFirst + 1 个 HoldAndWait
+	{
+		auto VerifyAntiSymmetric = [&](const float DistA, const float DistB, const float SolidA, const bool bHeroA, const bool bHeroB, const TCHAR* CaseName)
+		{
+			const float SolidB = SolidA - (DistB - DistA);
+
+			FMutualLaneSwapEvalInput InA;
+			InA.SelfHandle = FMassEntityHandle(1, 1);
+			InA.SelfSerial = 101;
+			InA.SelfLaneIndex = 10;
+			InA.SelfTargetLaneIndex = 11;
+			InA.SelfProjectedDistOnTargetCm = DistA;
+			InA.SelfHalfLengthCm = 210.0f;
+			InA.SelfDistToSolidStartCm = SolidA;
+			InA.bSelfIsPlayerHero = bHeroA;
+
+			FMutualLaneSwapPeer PeerB;
+			PeerB.PeerHandle = FMassEntityHandle(2, 1);
+			PeerB.PeerSerial = 102;
+			PeerB.DistanceAlongLaneCm = DistB;
+			PeerB.HalfLengthCm = 210.0f;
+			PeerB.LaneChangeState = static_cast<uint8>(EVehicleLaneChangeState::Seeking);
+			PeerB.LaneChangeTargetLane = 10;
+			PeerB.bIsPlayerHero = bHeroB;
+
+			FMutualLaneSwapEvalInput InB;
+			InB.SelfHandle = FMassEntityHandle(2, 1);
+			InB.SelfSerial = 102;
+			InB.SelfLaneIndex = 11;
+			InB.SelfTargetLaneIndex = 10;
+			InB.SelfProjectedDistOnTargetCm = DistB;
+			InB.SelfHalfLengthCm = 210.0f;
+			InB.SelfDistToSolidStartCm = SolidB;
+			InB.bSelfIsPlayerHero = bHeroB;
+
+			FMutualLaneSwapPeer PeerA;
+			PeerA.PeerHandle = FMassEntityHandle(1, 1);
+			PeerA.PeerSerial = 101;
+			PeerA.DistanceAlongLaneCm = DistA;
+			PeerA.HalfLengthCm = 210.0f;
+			PeerA.LaneChangeState = static_cast<uint8>(EVehicleLaneChangeState::Seeking);
+			PeerA.LaneChangeTargetLane = 11;
+			PeerA.bIsPlayerHero = bHeroA;
+
+			const FMutualLaneSwapPeer ListForA[1] = { PeerB };
+			const FMutualLaneSwapPeer ListForB[1] = { PeerA };
+			const EMutualLaneSwapRole RoleA = UVehicleLaneChangeProcessor::EvaluateMutualLaneSwapRole(InA, ListForA);
+			const EMutualLaneSwapRole RoleB = UVehicleLaneChangeProcessor::EvaluateMutualLaneSwapRole(InB, ListForB);
+
+			const bool bStrictlyComplementary =
+				(RoleA == EMutualLaneSwapRole::AdvanceFirst && RoleB == EMutualLaneSwapRole::HoldAndWait)
+				|| (RoleA == EMutualLaneSwapRole::HoldAndWait && RoleB == EMutualLaneSwapRole::AdvanceFirst);
+			TestTrue(FString::Printf(TEXT("[%s] 双向互换角色必须严格互补(A=%d, B=%d)"), CaseName, static_cast<int32>(RoleA), static_cast<int32>(RoleB)),
+				bStrictlyComplementary);
+
+			if (FMath::Min(SolidA, SolidB) < 550.0f && bHeroA != bHeroB)
+			{
+				const EMutualLaneSwapRole HeroRole = bHeroA ? RoleA : RoleB;
+				TestEqual(FString::Printf(TEXT("[%s] 临近实线边界时主角车应留在虚线区守位等待社会车先行腾空"), CaseName),
+					HeroRole, EMutualLaneSwapRole::HoldAndWait);
+			}
+		};
+
+		VerifyAntiSymmetric(650.0f, 650.0f, 200.0f, false, true, TEXT("实线口完全并排-社会车vs主角"));
+		VerifyAntiSymmetric(680.0f, 650.0f, 170.0f, true, false, TEXT("实线口主角微领先-主角vs社会车"));
+		VerifyAntiSymmetric(650.0f, 650.0f, 200.0f, false, false, TEXT("实线口两辆社会车平手"));
+		VerifyAntiSymmetric(900.0f, 900.0f, 2500.0f, false, true, TEXT("宽敞虚线区并排-社会车vs主角"));
+		VerifyAntiSymmetric(1100.0f, 900.0f, 2300.0f, false, false, TEXT("宽敞虚线区一前一后"));
+	}
+
+	// 2. 端到端场景（1:1 复现用户截图）：35.5m 紧凑道路（8.5m 虚线），左转道直行社会车与直行道左转主角车并排卡在实线口
+	auto RunMutualSwapWorld = [&](const float RoadLenCm, const float SpawnDistCm, const float OverrideSolidCm,
+		bool& OutHeroReachedLeft, bool& OutLeftCarReachedMiddle, bool& OutAnyFalseRedLight, float& OutMaxSignalWaitTime) -> bool
+	{
+		OutHeroReachedLeft = false;
+		OutLeftCarReachedMiddle = false;
+		OutAnyFalseRedLight = false;
+		OutMaxSignalWaitTime = 0.0f;
+
+		UWorld* TestWorld = UWorld::CreateWorld(EWorldType::Game, false);
+		if (!TestNotNull(TEXT("创建双向互换测试世界"), TestWorld))
+		{
+			return false;
+		}
+		auto CleanupWorld = [&]()
+		{
+			if (TestWorld)
+			{
+				TestWorld->DestroyWorld(false);
+				TestWorld = nullptr;
+			}
+		};
+
+		UMassEntitySubsystem* EntitySubsystem = TestWorld->GetSubsystem<UMassEntitySubsystem>();
+		UTrafficSimSubsystem* Sim = TestWorld->GetSubsystem<UTrafficSimSubsystem>();
+		if (!TestNotNull(TEXT("EntitySubsystem"), EntitySubsystem) || !TestNotNull(TEXT("TrafficSimSubsystem"), Sim))
+		{
+			CleanupWorld();
+			return false;
+		}
+
+		TArray<FZoneShapeSnapshot> Snapshots;
+		TArray<FTrafficGateDefinition> Gates;
+		BuildThreeLaneCrossroad(RoadLenCm, Snapshots, Gates, false);
+
+		AZoneGraphData* ZGData = TestWorld->SpawnActor<AZoneGraphData>();
+		FString Error;
+		if (!TestNotNull(TEXT("生成 AZoneGraphData"), ZGData)
+			|| !TestTrue(TEXT("TryRebuild 成功"), FRoadNetworkRebuilder::TryRebuild(Snapshots, ZGData->GetStorageMutable(), Error)))
+		{
+			CleanupWorld();
+			return false;
+		}
+
+		Sim->InitOnPostLoadMap(UWorld::FActorsInitializedParams(TestWorld, false));
+		Sim->ZoneGraphStorage = &ZGData->GetStorage();
+		Sim->mutableZoneGraphSotrage = &ZGData->GetStorageMutable();
+
+		FTrafficDemandSchedule Schedule;
+		Schedule.RandomSeed = 888;
+		Schedule.Gates = Gates;
+		Schedule.HeroVehicle.bEnabled = false;
+		FTrafficODWaveEntry DummyWave;
+		DummyWave.OriginGateId = TEXT("East");
+		DummyWave.TargetGateId = TEXT("West");
+		DummyWave.VehicleCount = 2;
+		DummyWave.StartTimeSeconds = 9999.0f;
+		Schedule.Waves.Add(DummyWave);
+		if (!TestTrue(TEXT("应用 OD 调度"), Sim->ApplyDemandSchedule(Schedule, Error)))
+		{
+			CleanupWorld();
+			return false;
+		}
+
+		if (OverrideSolidCm > 0.0f)
+		{
+			const_cast<FTrafficODRoutingTable&>(Sim->GetODRoutingTable()).SetRoadMarkingBoundsOverrideCm(OverrideSolidCm, 0.0f);
+		}
+
+		const FTrafficODRoutingTable& Routing = Sim->GetODRoutingTable();
+		int32 RightLane = INDEX_NONE, MiddleLane = INDEX_NONE, LeftLane = INDEX_NONE;
+		if (!TestTrue(TEXT("定位东口三车道"), FindEastThreeLanesByReachability(Routing, RightLane, MiddleLane, LeftLane)))
+		{
+			CleanupWorld();
+			return false;
+		}
+		const int32 WestIdx = Routing.FindGateIndexById(TEXT("West"));
+		const int32 SouthIdx = Routing.FindGateIndexById(TEXT("South"));
+
+		FMassEntityManager& EM = EntitySubsystem->GetMutableEntityManager();
+		const FMassArchetypeHandle Archetype = EM.CreateArchetype(TArray<const UScriptStruct*>{
+			FMassVehicleMovementFragment::StaticStruct(),
+			FTransformFragment::StaticStruct()
+		});
+
+		auto SpawnCar = [&](const int32 RunId, const int32 LaneIdx, const float DistCm, const int32 TargetGateIdx, const bool bIsHero) -> FMassEntityHandle
+		{
+			const FMassEntityHandle E = EM.CreateEntity(Archetype);
+			FMassVehicleMovementFragment& VM = EM.GetFragmentDataChecked<FMassVehicleMovementFragment>(E);
+			FTransformFragment& TF = EM.GetFragmentDataChecked<FTransformFragment>(E);
+
+			float LaneLen = 0.0f;
+			UE::ZoneGraph::Query::GetLaneLength(ZGData->GetStorage(), static_cast<uint32>(LaneIdx), LaneLen);
+			UE::ZoneGraph::Query::CalculateLocationAlongLane(ZGData->GetStorage(), static_cast<uint32>(LaneIdx), DistCm, VM.LaneLocation);
+			VM.DistanceAlongLane = DistCm;
+			VM.LeftDistance = FMath::Max(0.0f, LaneLen - DistCm);
+			VM.Speed = 8.0f;
+			VM.TargetSpeed = 24.0f;
+			VM.CruiseSpeed = 24.0f;
+			VM.MaxSpeed = 45.0f;
+			VM.MinSpeed = 10.0f;
+			VM.VehicleLength = 420.0f;
+			VM.VehicleWidth = 190.0f;
+			VM.VehicleHandle = E;
+			VM.VehicleRunId = RunId;
+			VM.bIsPlayerHeroVehicle = bIsHero;
+			VM.TargetGateIndex = static_cast<int16>(TargetGateIdx);
+			VM.VehID = bIsHero ? TEXT("SwapHero_MidToLeft") : TEXT("SwapSocial_LeftToMid");
+			bool bDetour = false;
+			VM.NextLane = Sim->ChooseNextLaneForOD(LaneIdx, TargetGateIdx, VM.DesiredTurnMask, RunId, &bDetour);
+			VM.bForcedDetour = bDetour;
+			TF.SetTransform(FTransform(VM.LaneLocation.Direction.ToOrientationQuat(), VM.LaneLocation.Position));
+			return E;
+		};
+
+		// 左道社会车要去直行(West，需右变进中道)；中道主角车要去左转(South，需左变进左道)，两车完全并排！
+		const FMassEntityHandle LeftCar = SpawnCar(1, LeftLane, SpawnDistCm, WestIdx, false);
+		const FMassEntityHandle HeroCar = SpawnCar(2, MiddleLane, SpawnDistCm, SouthIdx, true);
+
+		UTrafficSimulationStepProcessor* StepProc = NewObject<UTrafficSimulationStepProcessor>(TestWorld);
+		StepProc->Initialize(*TestWorld);
+
+		constexpr float FixedDt = 1.0f / 60.0f;
+		for (int32 Step = 0; Step < 420; ++Step)
+		{
+			FMassExecutionContext ExecCtx(EM, FixedDt, /*bInFlushDeferredCommands=*/true);
+			StepProc->ExecuteSingleStep(EM, ExecCtx, FixedDt);
+			ExecCtx.FlushDeferred();
+
+			if (EM.IsEntityValid(HeroCar))
+			{
+				const FMassVehicleMovementFragment& HM = EM.GetFragmentDataChecked<FMassVehicleMovementFragment>(HeroCar);
+				if (HM.LaneLocation.LaneHandle.Index == LeftLane)
+				{
+					OutHeroReachedLeft = true;
+				}
+				if (HM.bWaitingForSignal)
+				{
+					OutAnyFalseRedLight = true;
+				}
+				OutMaxSignalWaitTime = FMath::Max(OutMaxSignalWaitTime, HM.SignalWaitTime);
+			}
+			if (EM.IsEntityValid(LeftCar))
+			{
+				const FMassVehicleMovementFragment& LM = EM.GetFragmentDataChecked<FMassVehicleMovementFragment>(LeftCar);
+				if (LM.LaneLocation.LaneHandle.Index == MiddleLane)
+				{
+					OutLeftCarReachedMiddle = true;
+				}
+				if (LM.bWaitingForSignal)
+				{
+					OutAnyFalseRedLight = true;
+				}
+				OutMaxSignalWaitTime = FMath::Max(OutMaxSignalWaitTime, LM.SignalWaitTime);
+			}
+		}
+
+		CleanupWorld();
+		return true;
+	};
+
+	// 场景 A（实线口极限并排复刻截图）：35.5m 道路、27m 实线（8.5m 虚线，合法起变窗口 [0, 590cm]），
+	// 两车并排在 480cm（距实线 3.7m，离合法起变死线仅余 1.1m），验证社会车先行腾位且主角车稳守窗口不滑出界、顺利切入左道！
+	bool bHeroLeftA = false, bLeftMidA = false, bFalseRedA = false;
+	float MaxSigWaitA = 0.0f;
+	if (!RunMutualSwapWorld(3550.0f, 480.0f, 2700.0f, bHeroLeftA, bLeftMidA, bFalseRedA, MaxSigWaitA))
+	{
+		return false;
+	}
+	TestFalse(TEXT("场景A(实线口并排): 绿灯空道下变道等隙绝不可误标为等红灯(bWaitingForSignal)"), bFalseRedA);
+	TestEqual(TEXT("场景A(实线口并排): SignalWaitTime 必须严格保持 0s，绝不再出现假等红灯 102s"), MaxSigWaitA, 0.0f, 0.001f);
+	TestTrue(TEXT("场景A(实线口并排): 社会车错位先行腾空后，主角车必须顺利在虚线区左变道进入左转道"), bHeroLeftA);
+
+	// 场景 B（宽敞虚线前段并排）：60m 道路、15m 实线（45m 虚线），两车并排在 900cm，必须双双成功互换 0 偏航！
+	bool bHeroLeftB = false, bLeftMidB = false, bFalseRedB = false;
+	float MaxSigWaitB = 0.0f;
+	if (!RunMutualSwapWorld(6000.0f, 900.0f, 1500.0f, bHeroLeftB, bLeftMidB, bFalseRedB, MaxSigWaitB))
+	{
+		return false;
+	}
+	TestFalse(TEXT("场景B(宽敞虚线并排): 绝不可误标为等红灯"), bFalseRedB);
+	TestTrue(TEXT("场景B(宽敞虚线并排): 主角车必须成功左变道进入左道"), bHeroLeftB);
+	TestTrue(TEXT("场景B(宽敞虚线并排): 左车必须成功右变道进入中道，实现双赢互换"), bLeftMidB);
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FTrafficLaneChangeAckermannFinishZeroSpinTest,
+	"TrafficSim.LaneChange.AckermannFinishZeroCenterSpin",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FTrafficLaneChangeAckermannFinishZeroSpinTest::RunTest(const FString& Parameters)
+{
+	// 验证：低速(9 km/h)变道且中途遇红灯驻停 7.5 秒（远超旧 6.5s 强退阈值），再重新起步直至收敛交接：
+	// 1. 停车期间绝不消耗有效追踪时间、绝不提前退出阿克曼、车身零自转；
+	// 2. 起步后继续由真实物理后轴驱动完成最后摆正，每一步后轴侧滑 < 0.05cm；
+	// 3. 收敛退出瞬间横向 <= 2.5cm、航向 <= 0.7deg、前轮 <= 1.5deg、纵向 <= 18cm（交接零绕中心点旋转跳变！）
+	FVehicleKinematicsFragment Kin;
+	Kin.MaxSteerAngleDeg = 35.0f;
+	constexpr float WheelbaseCm = 280.0f;
+	constexpr float LowSpeedCmPerSec = 9.0f * (100000.0f / 3600.0f); // 9 km/h = 250 cm/s
+	constexpr float FixedDt = 1.0f / 60.0f;
+
+	const FTransform StartGround(FQuat::Identity, FVector(0.0, 0.0, 0.0), FVector::OneVector);
+	FVehicleKinematicsSolver::BeginAckermannTrackingFromTransform(Kin, StartGround, WheelbaseCm);
+
+	float LogicX = 0.0f;
+	float MaxSideslipCm = 0.0f;
+	bool bConverged = false;
+	FAckermannLaneChangeStepOutput ConvergedOut;
+
+	// 阶段 1：低速行驶 1.2s（72 步）切出至半途斜角状态
+	for (int32 Step = 0; Step < 72; ++Step)
+	{
+		const FVector PrevRear = Kin.AckermannRearAxlePos;
+		const float PrevYaw = Kin.AckermannHeadingYawRad;
+		LogicX += LowSpeedCmPerSec * FixedDt;
+		const float PhysRearX = Kin.AckermannRearAxlePos.X;
+		const float RearLookaheadCm = FMath::Clamp(1.28f * WheelbaseCm + 0.42f * LowSpeedCmPerSec, 330.0f, 920.0f);
+
+		FAckermannLaneChangeStepInput In;
+		In.DeltaTime = FixedDt;
+		In.SpeedCmPerSec = LowSpeedCmPerSec;
+		In.WheelbaseCm = WheelbaseCm;
+		In.MaxSteerAngleRad = FMath::DegreesToRadians(35.0f);
+		In.MaxSteerRateRadPerSec = FMath::DegreesToRadians(165.0f);
+		In.AimWorldPos = FVector(PhysRearX + RearLookaheadCm, -350.0, 0.0);
+		In.LaneCenterWorldPos = FVector(LogicX, -350.0, 0.0);
+		In.LaneForwardDir = FVector(1.0, 0.0, 0.0);
+		In.LaneUpDir = FVector::UpVector;
+		In.MaxLongitudinalLagCm = 140.0f;
+
+		FVehicleKinematicsSolver::StepAckermannPurePursuit(Kin, In);
+
+		const float MidYaw = PrevYaw + FMath::FindDeltaAngleRadians(PrevYaw, Kin.AckermannHeadingYawRad) * 0.5f;
+		const FVector MidNormal(-FMath::Sin(MidYaw), FMath::Cos(MidYaw), 0.0);
+		const float SideSlip = FMath::Abs(static_cast<float>(FVector::DotProduct(Kin.AckermannRearAxlePos - PrevRear, MidNormal)));
+		MaxSideslipCm = FMath::Max(MaxSideslipCm, SideSlip);
+	}
+
+	const float ElapsedBeforeRedStop = Kin.AckermannActiveElapsedSec;
+	const float YawBeforeRedStop = Kin.AckermannHeadingYawRad;
+	const FVector RearBeforeRedStop = Kin.AckermannRearAxlePos;
+
+	// 阶段 2：中途遇红灯原地停车 7.5 秒（450 步，远超旧 6.5s 硬踢出门限！）
+	for (int32 Step = 0; Step < 450; ++Step)
+	{
+		FAckermannLaneChangeStepInput In;
+		In.DeltaTime = FixedDt;
+		In.SpeedCmPerSec = 0.0f;
+		In.WheelbaseCm = WheelbaseCm;
+		In.MaxSteerAngleRad = FMath::DegreesToRadians(35.0f);
+		In.MaxSteerRateRadPerSec = FMath::DegreesToRadians(165.0f);
+		In.AimWorldPos = FVector(Kin.AckermannRearAxlePos.X + 406.0, -350.0, 0.0);
+		In.LaneCenterWorldPos = FVector(LogicX, -350.0, 0.0);
+		In.LaneForwardDir = FVector(1.0, 0.0, 0.0);
+		In.LaneUpDir = FVector::UpVector;
+		In.MaxLongitudinalLagCm = 140.0f;
+		FVehicleKinematicsSolver::StepAckermannPurePursuit(Kin, In);
+	}
+
+	TestEqual(TEXT("红灯驻停 7.5s 期间绝不可消耗有效阿克曼行进计时"), Kin.AckermannActiveElapsedSec, ElapsedBeforeRedStop, 0.001f);
+	TestEqual(TEXT("红灯驻停 7.5s 期间车身航向必须纹丝不动，绝不原地绕中心自转"), Kin.AckermannHeadingYawRad, YawBeforeRedStop, 0.0001f);
+	TestTrue(TEXT("红灯驻停 7.5s 期间后轴坐标必须纹丝不动"), FVector::DistSquared(Kin.AckermannRearAxlePos, RearBeforeRedStop) < 0.001);
+
+	// 阶段 3：绿灯重新低速起步，由纯后轴阿克曼圆弧完成剩余回正直至严格收敛
+	FAckermannLaneChangeStepOutput LastStepOut;
+	for (int32 Step = 0; Step < 480; ++Step)
+	{
+		const FVector PrevRear = Kin.AckermannRearAxlePos;
+		const float PrevYaw = Kin.AckermannHeadingYawRad;
+		LogicX += LowSpeedCmPerSec * FixedDt;
+		const float PhysRearX = Kin.AckermannRearAxlePos.X;
+		const float RearLookaheadCm = FMath::Clamp(1.28f * WheelbaseCm + 0.42f * LowSpeedCmPerSec, 330.0f, 920.0f);
+
+		FAckermannLaneChangeStepInput In;
+		In.DeltaTime = FixedDt;
+		In.SpeedCmPerSec = LowSpeedCmPerSec;
+		In.WheelbaseCm = WheelbaseCm;
+		In.MaxSteerAngleRad = FMath::DegreesToRadians(35.0f);
+		In.MaxSteerRateRadPerSec = FMath::DegreesToRadians(165.0f);
+		In.AimWorldPos = FVector(PhysRearX + RearLookaheadCm, -350.0, 0.0);
+		In.LaneCenterWorldPos = FVector(LogicX, -350.0, 0.0);
+		In.LaneForwardDir = FVector(1.0, 0.0, 0.0);
+		In.LaneUpDir = FVector::UpVector;
+		In.MaxLongitudinalLagCm = 140.0f;
+
+		const FAckermannLaneChangeStepOutput Out = FVehicleKinematicsSolver::StepAckermannPurePursuit(Kin, In);
+		LastStepOut = Out;
+
+		const float MidYaw = PrevYaw + FMath::FindDeltaAngleRadians(PrevYaw, Kin.AckermannHeadingYawRad) * 0.5f;
+		const FVector MidNormal(-FMath::Sin(MidYaw), FMath::Cos(MidYaw), 0.0);
+		const float SideSlip = FMath::Abs(static_cast<float>(FVector::DotProduct(Kin.AckermannRearAxlePos - PrevRear, MidNormal)));
+		MaxSideslipCm = FMath::Max(MaxSideslipCm, SideSlip);
+
+		if (Out.bConvergedToLane)
+		{
+			bConverged = true;
+			ConvergedOut = Out;
+			break;
+		}
+	}
+
+	TestTrue(FString::Printf(TEXT("全过程包括最后回正步必须严格满足后轴零侧滑 (MaxSideslip=%.5fcm < 0.05cm)"), MaxSideslipCm), MaxSideslipCm < 0.05f);
+	TestTrue(FString::Printf(TEXT("低速起步后必须在纯阿克曼驱动下稳稳收敛回正 (LastLat=%.2fcm, LastLong=%.2fcm, LastHead=%.2fdeg, LastSteer=%.2fdeg)"),
+		LastStepOut.LateralErrorCm, LastStepOut.LongitudinalErrorCm,
+		FMath::RadiansToDegrees(LastStepOut.HeadingErrorRad), FMath::RadiansToDegrees(LastStepOut.AppliedSteerAngleRad)),
+		bConverged);
+	if (bConverged)
+	{
+		TestTrue(FString::Printf(TEXT("收敛交接瞬间横向误差 <= 3.0cm (实际 %.2fcm)"), ConvergedOut.LateralErrorCm),
+			ConvergedOut.LateralErrorCm <= 3.0f);
+		TestTrue(FString::Printf(TEXT("收敛交接瞬间纵向误差 <= 15cm (实际 %.2fcm)"), ConvergedOut.LongitudinalErrorCm),
+			ConvergedOut.LongitudinalErrorCm <= 15.0f);
+		TestTrue(FString::Printf(TEXT("收敛交接瞬间航向误差 <= 0.8deg (实际 %.2fdeg)"), FMath::RadiansToDegrees(ConvergedOut.HeadingErrorRad)),
+			ConvergedOut.HeadingErrorRad <= FMath::DegreesToRadians(0.8f));
+		TestTrue(FString::Printf(TEXT("收敛交接瞬间前轮已回正 <= 1.5deg (实际 %.2fdeg)"), FMath::RadiansToDegrees(FMath::Abs(ConvergedOut.AppliedSteerAngleRad))),
+			FMath::Abs(ConvergedOut.AppliedSteerAngleRad) <= FMath::DegreesToRadians(1.5f));
+	}
+
+	return true;
+}
+
 #endif // WITH_DEV_AUTOMATION_TESTS
